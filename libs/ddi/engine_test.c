@@ -37,6 +37,9 @@
  *     adapter without such linear images SKIPS a shape with a "SKIP" line; the default run still passes then.
  * --linear-layouts runs only the V15 case on a THREADED device and ends with "LINEAR-LAYOUTS PASS|SKIP|FAIL":
  *   exit code 0 PASS, 4 SKIP (an adapter without the linear shape, so nothing was proven), 1 FAIL.
+ * --cpu-visible-textures runs only the V16 case (textures on CPU-visible heaps over the shell's memory) on a
+ *   THREADED device with the Vulkan wrapper in front, and ends with "CPU-VISIBLE-TEXTURES PASS|SKIP|FAIL": exit
+ *   codes as --linear-layouts. SKIP: the adapter's optimal images accept no host-visible memory type (NVIDIA).
  * Default run, ABI 1.0 and the THREADED queue mode (V3), as a 1.0 shell uses it:
  *   - CreateDevice with a 1.0-sized CreateInfo over a caller-supplied Vulkan entry point, adapter chosen by LUID
  *     (V1, V2), an unknown LUID refused, two calls giving two devices (independent);
@@ -84,7 +87,8 @@
  *   It waits about 10 s, and vkd3d-proton logs the timeout as an error.
  *
  * Usage: amdgpu_wddm_vkd3d_engine_test.exe <path to amdgpu_wddm_vkd3d.dll> [adapter substring] [--icd <path>]
- *        [--fl <hex>] [--abi-only | --inline | --hang | --linear-layouts | --diagnostics-only <new log file>]
+ *        [--fl <hex>] [--abi-only | --inline | --hang | --linear-layouts | --cpu-visible-textures
+ *        | --diagnostics-only <new log file>]
  *   adapter substring  picks the DXGI adapter whose description contains it (default: first hardware adapter)
  *   --icd              loads that Vulkan driver DLL directly (entry vk_icdGetInstanceProcAddr), as the shell
  *                      loads hosted RADV, instead of the Vulkan loader (vulkan-1.dll)
@@ -94,6 +98,7 @@
  *   --diagnostics-only checks WARN capture from the loaded lab DLL with an invalid queue mode; creates a new
  *                      log file, loads no Vulkan driver, enumerates no adapters and makes no GPU calls
  *   --linear-layouts   runs only the V15 case (exit codes above)
+ *   --cpu-visible-textures  runs only the V16 case (exit codes above)
  * Exit code 0 = all checks passed. "icd:" lines name every loaded Vulkan driver and its SHA-256.
  */
 
@@ -332,6 +337,12 @@ static struct
     PFN_vkGetPhysicalDeviceQueueFamilyProperties2 queue_family_properties2;
     volatile LONG graphics_queue_cap;   /* nonzero: graphics families report at most this queueCount */
     volatile LONG device_creates;       /* successful vkCreateDevice calls */
+    PFN_vkAllocateMemory allocate_memory;
+    PFN_vkBindImageMemory bind_image_memory;
+    PFN_vkBindImageMemory2 bind_image_memory2;
+    volatile LONG memory_allocations;   /* vkAllocateMemory calls (V16: the engine allocates none for an image) */
+    VkDeviceMemory last_image_memory;   /* the memory of the last image bind */
+    VkDeviceSize last_image_offset;     /* and its offset */
 } vkw;
 
 static VKAPI_ATTR VkResult VKAPI_CALL vkw_ResetCommandPool(VkDevice device, VkCommandPool pool,
@@ -339,6 +350,36 @@ static VKAPI_ATTR VkResult VKAPI_CALL vkw_ResetCommandPool(VkDevice device, VkCo
 {
     InterlockedIncrement(&vkw.pool_resets);
     return vkw.reset_command_pool(device, pool, flags);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vkw_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *info,
+        const VkAllocationCallbacks *allocator, VkDeviceMemory *memory)
+{
+    InterlockedIncrement(&vkw.memory_allocations);
+    return vkw.allocate_memory(device, info, allocator, memory);
+}
+
+static void vkw_record_image_bind(VkDeviceMemory memory, VkDeviceSize offset)
+{
+    EnterCriticalSection(&vkw.lock);
+    vkw.last_image_memory = memory;
+    vkw.last_image_offset = offset;
+    LeaveCriticalSection(&vkw.lock);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vkw_BindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
+        VkDeviceSize offset)
+{
+    vkw_record_image_bind(memory, offset);
+    return vkw.bind_image_memory(device, image, memory, offset);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vkw_BindImageMemory2(VkDevice device, uint32_t count,
+        const VkBindImageMemoryInfo *infos)
+{
+    if (count)
+        vkw_record_image_bind(infos[count - 1].memory, infos[count - 1].memoryOffset);
+    return vkw.bind_image_memory2(device, count, infos);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL vkw_AllocateCommandBuffers(VkDevice device,
@@ -482,6 +523,21 @@ static PFN_vkVoidFunction vkw_wrap(const char *name, PFN_vkVoidFunction real)
     {
         vkw.queue_submit2 = (PFN_vkQueueSubmit2)real;
         return (PFN_vkVoidFunction)vkw_QueueSubmit2;
+    }
+    if (!strcmp(name, "vkAllocateMemory"))
+    {
+        vkw.allocate_memory = (PFN_vkAllocateMemory)real;
+        return (PFN_vkVoidFunction)vkw_AllocateMemory;
+    }
+    if (!strcmp(name, "vkBindImageMemory"))
+    {
+        vkw.bind_image_memory = (PFN_vkBindImageMemory)real;
+        return (PFN_vkVoidFunction)vkw_BindImageMemory;
+    }
+    if (!strcmp(name, "vkBindImageMemory2") || !strcmp(name, "vkBindImageMemory2KHR"))
+    {
+        vkw.bind_image_memory2 = (PFN_vkBindImageMemory2)real;
+        return (PFN_vkVoidFunction)vkw_BindImageMemory2;
     }
     return real;
 }
@@ -1436,20 +1492,22 @@ struct import_ctx
     PFN_vkAllocateMemory allocate_memory;
     PFN_vkFreeMemory free_memory;
     uint32_t allowed_types;         /* 0: every memory type may be tried */
+    PFN_vkGetDeviceProcAddr get_device_proc_addr;   /* V16 only */
 };
 
 struct import_heap
 {
     ID3D12Heap *heap;
     VkDeviceMemory memory;
+    uint32_t memory_type;
 };
 
 /* A heap of IMPORT_HEAP_SIZE bytes over a VkDeviceMemory of its own, allocated with
  * VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT. The engine takes only a memory type it would pick for such a heap itself
  * (V10), so the test offers the types with the wanted properties first, then the others, and keeps the first
  * that CreateHeapFromMemory takes; a refused allocation is freed at once. */
-static BOOL import_heap_create(const struct import_ctx *ctx, D3D12_HEAP_TYPE type, D3D12_HEAP_FLAGS flags,
-        VkMemoryPropertyFlags wanted, struct import_heap *out, const char *what)
+static BOOL import_heap_create_properties(const struct import_ctx *ctx, const D3D12_HEAP_PROPERTIES *heap_properties,
+        D3D12_HEAP_FLAGS flags, VkMemoryPropertyFlags wanted, struct import_heap *out, const char *what)
 {
     BC250_VKD3D_IMPORTED_MEMORY imported;
     VkMemoryAllocateFlagsInfo flags_info;
@@ -1464,7 +1522,7 @@ static BOOL import_heap_create(const struct import_ctx *ctx, D3D12_HEAP_TYPE typ
     flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     memset(&desc, 0, sizeof(desc));
     desc.SizeInBytes = IMPORT_HEAP_SIZE;
-    desc.Properties.Type = type;
+    desc.Properties = *heap_properties;
     desc.Flags = flags;
 
     for (pass = 0; pass < 2; ++pass)
@@ -1493,6 +1551,7 @@ static BOOL import_heap_create(const struct import_ctx *ctx, D3D12_HEAP_TYPE typ
             if (SUCCEEDED(ctx->funcs->CreateHeapFromMemory(ctx->device, &imported, &desc, &IID_ID3D12Heap,
                     (void **)&out->heap)) && out->heap)
             {
+                out->memory_type = i;
                 printf("import: %s heap %p over VkDeviceMemory %p, memory type %u (property flags %#x)\n", what,
                         (void *)out->heap, (void *)out->memory, i, (unsigned int)properties);
                 return TRUE;
@@ -1504,6 +1563,16 @@ static BOOL import_heap_create(const struct import_ctx *ctx, D3D12_HEAP_TYPE typ
     }
     printf("import: no memory type makes a %s heap\n", what);
     return FALSE;
+}
+
+static BOOL import_heap_create(const struct import_ctx *ctx, D3D12_HEAP_TYPE type, D3D12_HEAP_FLAGS flags,
+        VkMemoryPropertyFlags wanted, struct import_heap *out, const char *what)
+{
+    D3D12_HEAP_PROPERTIES properties;
+
+    memset(&properties, 0, sizeof(properties));
+    properties.Type = type;
+    return import_heap_create_properties(ctx, &properties, flags, wanted, out, what);
 }
 
 static ID3D12Resource *place_resource(ID3D12Device *device, const struct import_heap *heap, UINT64 offset,
@@ -2695,6 +2764,316 @@ static enum linear_layouts_result linear_layouts(const BC250_VKD3D_ENGINE_FUNCS 
     if (failures != failures_before)
         return LINEAR_LAYOUTS_FAIL;
     return skipped ? LINEAR_LAYOUTS_SKIP : LINEAR_LAYOUTS_PASS;
+}
+
+/* V16: textures on CPU-visible heaps over the shell's memory. For a CUSTOM heap in L0 of each CPU page property
+ * (WRITE_COMBINE, WRITE_BACK), over memory of the type the shell picks for it, a 128 x 128 R8G8B8A8_UINT render
+ * target placed at offset 0 is the image itself in the heap's memory:
+ *   - the create allocates no memory and binds the image to the heap's VkDeviceMemory at offset 0;
+ *   - a copy of 16384 distinct words into it puts each word exactly once in the heap's bytes of the texture, as
+ *     MapHeap shows, whatever the tiling;
+ *   - the copy back to a READBACK buffer is word-exact;
+ *   - the engine's own WriteToSubresource of it is E_NOTIMPL: the D3D12 runtime does that copy itself;
+ *   - a texture of 4 samples on the same heap is refused.
+ * The Vulkan wrapper must be in front of the entry point. An adapter whose optimal images do not accept the heap's
+ * memory type (the NVIDIA driver accepts no host-visible type for them) SKIPS that heap with a "SKIP" line. */
+#define CPU_TEXTURE_EDGE 128u
+#define CPU_TEXTURE_WORDS (CPU_TEXTURE_EDGE * CPU_TEXTURE_EDGE)
+#define CPU_TEXTURE_TAG 0x5a000000u         /* the top byte of every word of the copy; the low bytes count texels */
+
+enum cpu_textures_result
+{
+    CPU_TEXTURES_PASS,
+    CPU_TEXTURES_SKIP,
+    CPU_TEXTURES_FAIL,
+};
+
+static enum cpu_textures_result cpu_visible_texture_heap(const struct import_ctx *ctx, ID3D12CommandQueue *queue,
+        enum wait_mode mode, D3D12_CPU_PAGE_PROPERTY page, ID3D12Resource *src, ID3D12Resource *dst,
+        const struct import_heap *readback, const char *tag)
+{
+    const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | (page == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+            ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const char *name = page == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK ? "WRITE_BACK" : "WRITE_COMBINE";
+    PFN_vkGetDeviceImageMemoryRequirements image_requirements;
+    ID3D12Resource *texture = NULL, *msaa = NULL;
+    unsigned int failures_before = failures, i;
+    D3D12_TEXTURE_COPY_LOCATION copy_dst, copy_src;
+    D3D12_RESOURCE_ALLOCATION_INFO allocation;
+    unsigned int tagged = 0, twice = 0, missing = 0, bad = 0;
+    VkDeviceImageMemoryRequirements image_query;
+    ID3D12CommandAllocator *allocator = NULL;
+    ID3D12GraphicsCommandList *list = NULL;
+    D3D12_RESOURCE_DESC texture_desc, msaa_desc;
+    VkMemoryRequirements2 image_needs;
+    D3D12_HEAP_PROPERTIES properties;
+    D3D12_RESOURCE_BARRIER barrier;
+    VkImageCreateInfo image_info;
+    struct import_heap heap;
+    unsigned char *seen = NULL;
+    const UINT32 *words;
+    LONG allocations;
+    void *address;
+    BOOL done = FALSE;
+    HRESULT hr;
+
+    memset(&properties, 0, sizeof(properties));
+    properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+    properties.CPUPageProperty = page;
+    properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    if (!import_heap_create_properties(ctx, &properties, D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES, wanted,
+            &heap, name))
+    {
+        checkf(FALSE, "%sCreateHeapFromMemory: a CUSTOM %s heap in L0 for buffers and textures", tag, name);
+        return CPU_TEXTURES_FAIL;
+    }
+
+    /* Whether this adapter's optimal images accept the heap's memory type at all. */
+    memset(&image_info, 0, sizeof(image_info));
+    image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = VK_FORMAT_R8G8B8A8_UINT;
+    image_info.extent.width = image_info.extent.height = CPU_TEXTURE_EDGE;
+    image_info.extent.depth = 1;
+    image_info.mipLevels = image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+            | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    memset(&image_query, 0, sizeof(image_query));
+    image_query.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS;
+    image_query.pCreateInfo = &image_info;
+    memset(&image_needs, 0, sizeof(image_needs));
+    image_needs.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    image_requirements = (PFN_vkGetDeviceImageMemoryRequirements)ctx->get_device_proc_addr(ctx->vk_device,
+            "vkGetDeviceImageMemoryRequirements");
+    if (!image_requirements)
+    {
+        checkf(FALSE, "%svkGetDeviceImageMemoryRequirements of the engine's VkDevice", tag);
+        goto release;
+    }
+    image_requirements(ctx->vk_device, &image_query, &image_needs);
+    if (!(image_needs.memoryRequirements.memoryTypeBits & (1u << heap.memory_type)))
+    {
+        printf("%sSKIP %s: optimal images accept memory types %#x, not the heap's type %u (property flags %#x)\n",
+                tag, name, image_needs.memoryRequirements.memoryTypeBits, heap.memory_type,
+                ctx->memory_properties.memoryTypes[heap.memory_type].propertyFlags);
+        ID3D12Heap_Release(heap.heap);
+        ctx->free_memory(ctx->vk_device, heap.memory, NULL);
+        return CPU_TEXTURES_SKIP;
+    }
+
+    memset(&texture_desc, 0, sizeof(texture_desc));
+    texture_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    texture_desc.Width = CPU_TEXTURE_EDGE;
+    texture_desc.Height = CPU_TEXTURE_EDGE;
+    texture_desc.DepthOrArraySize = 1;
+    texture_desc.MipLevels = 1;
+    texture_desc.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+    texture_desc.SampleDesc.Count = 1;
+    texture_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    texture_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ID3D12Device_GetResourceAllocationInfo(ctx->device, &allocation, 0, 1, &texture_desc);
+    allocations = vkw.memory_allocations;
+    vkw_record_image_bind(VK_NULL_HANDLE, ~(VkDeviceSize)0);
+    texture = place_resource(ctx->device, &heap, 0, &texture_desc, D3D12_RESOURCE_STATE_COPY_DEST);
+    printf("%s%s: texture %p, %llu bytes, %ld memory allocations in the create, image bound to %p at %llu (heap "
+            "memory %p, type %u)\n", tag, name, (void *)texture, (unsigned long long)allocation.SizeInBytes,
+            vkw.memory_allocations - allocations, (void *)vkw.last_image_memory,
+            (unsigned long long)vkw.last_image_offset, (void *)heap.memory, heap.memory_type);
+    checkf(texture != NULL, "%s%s: CreatePlacedResource of a render target at offset 0", tag, name);
+    if (!texture)
+        goto release;
+    checkf(vkw.memory_allocations == allocations && vkw.last_image_memory == heap.memory && !vkw.last_image_offset,
+            "%s%s: the create allocates no memory and binds the image to the heap's memory at offset 0", tag, name);
+    checkf(allocation.SizeInBytes >= CPU_TEXTURE_WORDS * sizeof(UINT32) && allocation.SizeInBytes <= IMPORT_HEAP_SIZE,
+            "%s%s: the texture fits the heap", tag, name);
+    checkf(ID3D12Resource_WriteToSubresource(texture, 0, NULL, &allocation, 4, 4) == E_NOTIMPL,
+            "%s%s: the engine's WriteToSubresource of the texture is E_NOTIMPL", tag, name);
+
+    /* Upload -> texture -> READBACK. */
+    if (FAILED(ID3D12Device_CreateCommandAllocator(ctx->device, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &IID_ID3D12CommandAllocator, (void **)&allocator))
+            || FAILED(ID3D12Device_CreateCommandList(ctx->device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, NULL,
+            &IID_ID3D12GraphicsCommandList, (void **)&list)))
+    {
+        checkf(FALSE, "%s%s: create a command allocator and list", tag, name);
+        goto release;
+    }
+    memset(&copy_dst, 0, sizeof(copy_dst));
+    copy_dst.pResource = texture;
+    copy_dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    set_footprint(&copy_src, src);
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, &copy_dst, 0, 0, 0, &copy_src, NULL);
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = texture;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &barrier);
+    set_footprint(&copy_dst, dst);
+    memset(&copy_src, 0, sizeof(copy_src));
+    copy_src.pResource = texture;
+    copy_src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    ID3D12GraphicsCommandList_CopyTextureRegion(list, &copy_dst, 0, 0, 0, &copy_src, NULL);
+    checkf(SUCCEEDED(ID3D12GraphicsCommandList_Close(list)), "%s%s: record the copies", tag, name);
+    if (!(done = execute_and_wait(ctx->device, queue, list, mode, tag)))
+        goto release;
+
+    /* Each word of the copy once in the heap's bytes of the texture. */
+    address = NULL;
+    hr = ctx->funcs->MapHeap(heap.heap, &address);
+    checkf(hr == S_OK && address && (seen = calloc(CPU_TEXTURE_WORDS, 1)), "%s%s: MapHeap", tag, name);
+    if (hr == S_OK && address && seen)
+    {
+        words = address;
+        for (i = 0; i < min(allocation.SizeInBytes, IMPORT_HEAP_SIZE) / sizeof(UINT32); ++i)
+        {
+            if ((words[i] & 0xff000000u) != CPU_TEXTURE_TAG || (words[i] & 0xffffffu) >= CPU_TEXTURE_WORDS)
+                continue;
+            ++tagged;
+            twice += seen[words[i] & 0xffffffu]++ != 0;
+        }
+        for (i = 0; i < CPU_TEXTURE_WORDS; ++i)
+            missing += !seen[i];
+    }
+    if (hr == S_OK)
+        checkf(ctx->funcs->UnmapHeap(heap.heap) == S_OK, "%s%s: UnmapHeap", tag, name);
+    printf("%s%s: heap bytes of the texture hold %u words of the copy, %u of them twice, %u missing\n", tag, name,
+            tagged, twice, missing);
+    checkf(seen && tagged == CPU_TEXTURE_WORDS && !twice && !missing,
+            "%s%s: the heap's memory holds every word of the copy once (the image is in place)", tag, name);
+    address = NULL;
+    if (SUCCEEDED(hr = ctx->funcs->MapHeap(readback->heap, &address)) && address)
+    {
+        words = address;
+        for (i = 0; i < CPU_TEXTURE_WORDS; ++i)
+            bad += words[i] != (CPU_TEXTURE_TAG | i);
+        ctx->funcs->UnmapHeap(readback->heap);
+    }
+    printf("%s%s: copy back, %u of %u words differ\n", tag, name, bad, CPU_TEXTURE_WORDS);
+    checkf(SUCCEEDED(hr) && address && !bad, "%s%s: texture -> READBACK is word-exact", tag, name);
+
+    /* Four samples: FMASK and CMASK would hold state the CPU cannot read. */
+    msaa_desc = texture_desc;
+    msaa_desc.Width = msaa_desc.Height = 64;
+    msaa_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    msaa_desc.SampleDesc.Count = 4;
+    msaa = place_resource(ctx->device, &heap, 0, &msaa_desc, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    checkf(!msaa, "%s%s: a texture of 4 samples on the heap is refused", tag, name);
+
+release:
+    free(seen);
+    if (msaa)
+        ID3D12Resource_Release(msaa);
+    if (list)
+        ID3D12GraphicsCommandList_Release(list);
+    if (allocator)
+        ID3D12CommandAllocator_Release(allocator);
+    if (list && !done)
+    {
+        checkf(FALSE, "%s%s: the imported memory stays allocated: its work did not complete", tag, name);
+        return CPU_TEXTURES_FAIL;
+    }
+    if (texture)
+        checkf(!ID3D12Resource_Release(texture), "%s%s: the texture's final Release returns 0", tag, name);
+    checkf(!ID3D12Heap_Release(heap.heap), "%s%s: the heap's final Release returns 0", tag, name);
+    ctx->free_memory(ctx->vk_device, heap.memory, NULL);
+    return failures == failures_before ? CPU_TEXTURES_PASS : CPU_TEXTURES_FAIL;
+}
+
+static enum cpu_textures_result cpu_visible_textures(const BC250_VKD3D_ENGINE_FUNCS *funcs, ID3D12Device *device,
+        PFN_vkGetInstanceProcAddr gipa, enum wait_mode mode, const char *tag)
+{
+    static const D3D12_CPU_PAGE_PROPERTY pages[] = {D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+            D3D12_CPU_PAGE_PROPERTY_WRITE_BACK};
+    PFN_vkGetPhysicalDeviceMemoryProperties get_memory_properties;
+    unsigned int failures_before = failures, i, skipped = 0;
+    struct import_heap upload, readback;
+    D3D12_COMMAND_QUEUE_DESC queue_desc;
+    VkPhysicalDevice vk_physical_device;
+    ID3D12Resource *src = NULL, *dst = NULL;
+    ID3D12CommandQueue *queue = NULL;
+    D3D12_RESOURCE_DESC buffer_desc;
+    struct import_ctx ctx;
+    VkInstance vk_instance;
+    UINT32 family = ~0u;
+    void *address = NULL;
+    HRESULT hr;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(&upload, 0, sizeof(upload));
+    memset(&readback, 0, sizeof(readback));
+    hr = funcs->GetVulkanHandles(device, &vk_instance, &vk_physical_device, &ctx.vk_device, &family);
+    get_memory_properties = hr == S_OK ? (PFN_vkGetPhysicalDeviceMemoryProperties)gipa(vk_instance,
+            "vkGetPhysicalDeviceMemoryProperties") : NULL;
+    ctx.get_device_proc_addr = hr == S_OK ? (PFN_vkGetDeviceProcAddr)gipa(vk_instance, "vkGetDeviceProcAddr") : NULL;
+    if (!get_memory_properties || !ctx.get_device_proc_addr || !vkw.gdpa)
+    {
+        checkf(FALSE, "%sGetVulkanHandles, the Vulkan entry points of the engine's instance and the wrapper in front "
+                "(hr %08lx)", tag, (unsigned long)hr);
+        return CPU_TEXTURES_FAIL;
+    }
+    ctx.funcs = funcs;
+    ctx.device = device;
+    get_memory_properties(vk_physical_device, &ctx.memory_properties);
+    ctx.allocate_memory = (PFN_vkAllocateMemory)ctx.get_device_proc_addr(ctx.vk_device, "vkAllocateMemory");
+    ctx.free_memory = (PFN_vkFreeMemory)ctx.get_device_proc_addr(ctx.vk_device, "vkFreeMemory");
+    memset(&queue_desc, 0, sizeof(queue_desc));
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12Device_CreateCommandQueue(device, &queue_desc, &IID_ID3D12CommandQueue, (void **)&queue);
+
+    memset(&buffer_desc, 0, sizeof(buffer_desc));
+    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer_desc.Width = CPU_TEXTURE_WORDS * sizeof(UINT32);
+    buffer_desc.Height = 1;
+    buffer_desc.DepthOrArraySize = 1;
+    buffer_desc.MipLevels = 1;
+    buffer_desc.SampleDesc.Count = 1;
+    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (ctx.allocate_memory && ctx.free_memory && queue
+            && import_heap_create(&ctx, D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &upload, "UPLOAD")
+            && import_heap_create(&ctx, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &readback, "READBACK"))
+    {
+        src = place_resource(device, &upload, 0, &buffer_desc, D3D12_RESOURCE_STATE_GENERIC_READ);
+        dst = place_resource(device, &readback, 0, &buffer_desc, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    if (src && dst && SUCCEEDED(funcs->MapHeap(upload.heap, &address)) && address)
+    {
+        for (i = 0; i < CPU_TEXTURE_WORDS; ++i)
+            ((UINT32 *)address)[i] = CPU_TEXTURE_TAG | i;
+        funcs->UnmapHeap(upload.heap);
+    }
+    checkf(queue && src && dst && address, "%sa DIRECT queue, an UPLOAD buffer of %u distinct words and a READBACK "
+            "buffer on imported heaps", tag, CPU_TEXTURE_WORDS);
+
+    for (i = 0; address && i < ARRAYSIZE(pages); ++i)
+        skipped += cpu_visible_texture_heap(&ctx, queue, mode, pages[i], src, dst, &readback, tag)
+                == CPU_TEXTURES_SKIP;
+
+    /* The copies of every heap completed (execute_and_wait), so the buffers and their heaps can go. */
+    if (src)
+        ID3D12Resource_Release(src);
+    if (dst)
+        ID3D12Resource_Release(dst);
+    if (queue)
+        ID3D12CommandQueue_Release(queue);
+    if (upload.heap)
+        ID3D12Heap_Release(upload.heap);
+    if (readback.heap)
+        ID3D12Heap_Release(readback.heap);
+    if (upload.memory)
+        ctx.free_memory(ctx.vk_device, upload.memory, NULL);
+    if (readback.memory)
+        ctx.free_memory(ctx.vk_device, readback.memory, NULL);
+
+    if (failures != failures_before)
+        return CPU_TEXTURES_FAIL;
+    return skipped ? CPU_TEXTURES_SKIP : CPU_TEXTURES_PASS;
 }
 
 /* V11: QueryAdapterCaps against CheckFeatureSupport of a device made from the same CreateInfo. Every feature that
@@ -4574,7 +4953,8 @@ int main(int argc, char **argv)
     ID3D12Device *device = NULL;
     UINT32 min_fl = 0xb000;
     HMODULE engine, driver;
-    BOOL inline_mode = FALSE, hang_mode = FALSE, abi_only = FALSE, linear_mode = FALSE, tail_kept;
+    BOOL inline_mode = FALSE, hang_mode = FALSE, abi_only = FALSE, linear_mode = FALSE, cpu_textures_mode = FALSE;
+    BOOL tail_kept;
     HRESULT hr;
     char full[MAX_PATH];
     unsigned int k;
@@ -4584,7 +4964,7 @@ int main(int argc, char **argv)
     if (argc < 2)
     {
         printf("usage: amdgpu_wddm_vkd3d_engine_test <amdgpu_wddm_vkd3d.dll> [adapter substring] [--icd <path>]"
-                " [--fl <hex>] [--abi-only | --inline | --hang | --linear-layouts"
+                " [--fl <hex>] [--abi-only | --inline | --hang | --linear-layouts | --cpu-visible-textures"
                 " | --diagnostics-only <new log file>]\n");
         return 2;
     }
@@ -4604,6 +4984,8 @@ int main(int argc, char **argv)
             hang_mode = TRUE;
         else if (!strcmp(argv[i], "--linear-layouts"))
             linear_mode = TRUE;
+        else if (!strcmp(argv[i], "--cpu-visible-textures"))
+            cpu_textures_mode = TRUE;
         else if (!strcmp(argv[i], "--diagnostics-only") && i + 1 < argc)
             diagnostic_log = argv[++i];
         else if (argv[i][0] == '-')
@@ -4614,11 +4996,13 @@ int main(int argc, char **argv)
         else
             filter = argv[i];
     }
-    if ((inline_mode + hang_mode + linear_mode > 1)
-            || (abi_only && (inline_mode || hang_mode || linear_mode || diagnostic_log || icd || filter))
-            || (linear_mode && diagnostic_log))
+    if ((inline_mode + hang_mode + linear_mode + cpu_textures_mode > 1)
+            || (abi_only && (inline_mode || hang_mode || linear_mode || cpu_textures_mode || diagnostic_log || icd
+                    || filter))
+            || ((linear_mode || cpu_textures_mode) && diagnostic_log))
     {
-        printf("FAIL  --inline, --hang and --linear-layouts are separate runs; --abi-only cannot use GPU or "
+        printf("FAIL  --inline, --hang, --linear-layouts and --cpu-visible-textures are separate runs; --abi-only cannot "
+                "use GPU or "
                 "diagnostic options\n");
         return 2;
     }
@@ -4878,6 +5262,30 @@ int main(int argc, char **argv)
         /* A SKIP is not a PASS: it has an exit code of its own. */
         printf("LINEAR-LAYOUTS %s (%u failures)\n", names[result], failures);
         return result == LINEAR_LAYOUTS_PASS ? 0 : result == LINEAR_LAYOUTS_SKIP ? 4 : 1;
+    }
+    if (cpu_textures_mode)
+    {
+        enum cpu_textures_result result = CPU_TEXTURES_FAIL;
+        static const char *const names[] = {"PASS", "SKIP", "FAIL"};
+
+        /* The Vulkan wrapper sits in front of the entry point: it sees the engine's allocations and binds. */
+        info.GetInstanceProcAddr = vkw_GetInstanceProcAddr;
+        printf("mode: %u-byte CreateInfo, AbiVersion 1.1, THREADED, V16 CPU-visible textures only\n",
+                (unsigned int)sizeof(info));
+        hr = funcs.CreateDevice(&info, &IID_ID3D12Device, (void **)&device);
+        checkf(SUCCEEDED(hr) && device, "CreateDevice on the adapter's LUID (hr %08lx)", (unsigned long)hr);
+        print_icd_modules();
+        if (SUCCEEDED(hr) && device)
+        {
+            result = cpu_visible_textures(&funcs, device, info.GetInstanceProcAddr, WAIT_EVENT,
+                    "CPU-visible textures: ");
+            check(ID3D12Device_Release(device) == 0, "device final Release returns 0");
+        }
+        if (failures)
+            result = CPU_TEXTURES_FAIL;
+        /* A SKIP is not a PASS: it has an exit code of its own. */
+        printf("CPU-VISIBLE-TEXTURES %s (%u failures)\n", names[result], failures);
+        return result == CPU_TEXTURES_PASS ? 0 : result == CPU_TEXTURES_SKIP ? 4 : 1;
     }
     if (inline_mode || hang_mode)
     {
