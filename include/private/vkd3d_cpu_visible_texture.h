@@ -37,14 +37,19 @@ enum vkd3d_cpu_visible_texture
 };
 
 /* A texture of sample_count samples, depth_stencil for a depth or stencil format, on a CPU-visible heap;
- * borrowed_heap for a heap over the shell's memory (CreateHeapFromMemory, bc250_vkd3d_engine.h V10). A borrowed
- * heap has no memory of the engine's own for the image of a staging copy, so the engine refuses the texture. */
+ * borrowed_heap for a heap over the shell's memory (CreateHeapFromMemory, bc250_vkd3d_engine.h V10).
+ * Rule V16: a borrowed heap has no memory of the engine's own for the image of a staging copy, so the image itself
+ * is bound to the heap's memory, without compression, and the bytes the CPU sees through MapHeap are the image in
+ * the device's tiling. Only a single-sample colour image has all of its state in those bytes: more than one sample
+ * adds FMASK and CMASK, and depth or stencil adds HTILE, so these are refused. */
 static inline enum vkd3d_cpu_visible_texture vkd3d_cpu_visible_texture_placement(bool borrowed_heap,
         unsigned int sample_count, bool depth_stencil)
 {
-    (void)sample_count;
-    (void)depth_stencil;
-    return borrowed_heap ? VKD3D_CPU_VISIBLE_TEXTURE_REFUSED : VKD3D_CPU_VISIBLE_TEXTURE_STAGING_COPY;
+    if (!borrowed_heap)
+        return VKD3D_CPU_VISIBLE_TEXTURE_STAGING_COPY;
+    if (sample_count > 1 || depth_stencil)
+        return VKD3D_CPU_VISIBLE_TEXTURE_REFUSED;
+    return VKD3D_CPU_VISIBLE_TEXTURE_IN_PLACE;
 }
 
 #endif

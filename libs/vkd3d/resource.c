@@ -26,6 +26,7 @@
 #include "vkd3d_d3dkmt.h"
 #include "vkd3d_rw_spinlock.h"
 #include "vkd3d_descriptor_debug.h"
+#include "vkd3d_cpu_visible_texture.h"
 #include "hashmap.h"
 
 #define VKD3D_NULL_SRV_FORMAT DXGI_FORMAT_R8G8B8A8_UNORM
@@ -780,6 +781,11 @@ static HRESULT vkd3d_get_image_create_info_tiling(struct d3d12_device *device,
      * What we really "want" here is a way to say that layouts don't matter, and disabling compression
      * is the pragmatic way to work around this, but there's only so much we can do when faced with bugged apps. */
     if (!(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)))
+        disable_compression = true;
+
+    /* amdgpu-wddm fork (rule V16): the CPU reads and writes the bytes of an image in place through MapHeap; DCC
+     * metadata would hold state that those bytes do not show. */
+    if (resource && (resource->flags & VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE))
         disable_compression = true;
 
     /* Can be a performance tweak, or app workaround.
@@ -2830,6 +2836,14 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_WriteToSubresource(d3d12_resourc
         return E_NOTIMPL;
     }
 
+    /* amdgpu-wddm fork (rule V16): an image in place has the device's tiling and no packed layouts. The D3D12
+     * runtime copies the bytes itself, with the layout the embedder reports for the texture. */
+    if (resource->flags & VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE)
+    {
+        WARN("No CPU copy of a texture in place on a borrowed heap.\n");
+        return E_NOTIMPL;
+    }
+
     plane_idx = dst_sub_resource / d3d12_resource_desc_get_sub_resource_count_per_plane(&resource->desc);
     footprint = vkd3d_format_footprint_for_plane(resource->format, plane_idx);
     format = vkd3d_format_from_d3d12_resource_desc(device, &resource->desc, footprint.dxgi_format);
@@ -2919,6 +2933,14 @@ static HRESULT STDMETHODCALLTYPE d3d12_resource_ReadFromSubresource(d3d12_resour
     if (!d3d12_resource_is_cpu_accessible(resource))
     {
         FIXME_ONCE("Not implemented for this resource type.\n");
+        return E_NOTIMPL;
+    }
+
+    /* amdgpu-wddm fork (rule V16): an image in place has the device's tiling and no packed layouts. The D3D12
+     * runtime copies the bytes itself, with the layout the embedder reports for the texture. */
+    if (resource->flags & VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE)
+    {
+        WARN("No CPU copy of a texture in place on a borrowed heap.\n");
         return E_NOTIMPL;
     }
 
@@ -4386,11 +4408,20 @@ static HRESULT d3d12_resource_create(struct d3d12_device *device, uint32_t flags
     {
         const UINT unsupported_flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-        object->flags |= VKD3D_RESOURCE_LINEAR_STAGING_COPY | VKD3D_RESOURCE_GENERAL_LAYOUT;
-        d3d12_resource_init_subresource_layouts(object, device);
+        /* amdgpu-wddm fork (rule V16): an image in place in a borrowed heap's memory has no staging copy and
+         * no packed layouts; the CPU sees the image's own bytes. */
+        if (flags & VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE)
+        {
+            object->flags |= VKD3D_RESOURCE_GENERAL_LAYOUT;
+        }
+        else
+        {
+            object->flags |= VKD3D_RESOURCE_LINEAR_STAGING_COPY | VKD3D_RESOURCE_GENERAL_LAYOUT;
+            d3d12_resource_init_subresource_layouts(object, device);
 
-        if ((desc->Flags & unsupported_flags) == unsupported_flags)
-            FIXME_ONCE("ReadFromSubresource may be buggy on host-visible images with ALLOW_SIMULTANEOUS_ACCESS | ALLOW_UNORDERED_ACCESS.\n");
+            if ((desc->Flags & unsupported_flags) == unsupported_flags)
+                FIXME_ONCE("ReadFromSubresource may be buggy on host-visible images with ALLOW_SIMULTANEOUS_ACCESS | ALLOW_UNORDERED_ACCESS.\n");
+        }
     }
 
     if ((flags & VKD3D_RESOURCE_COMMITTED) &&
@@ -4971,13 +5002,24 @@ static HRESULT d3d12_resource_create_placed_flags(struct d3d12_device *device, u
     if (FAILED(hr = d3d12_resource_validate_heap(desc, heap)))
         return hr;
 
-    /* amdgpu-wddm fork: a texture on a CPU-visible heap lives in memory of its own (LINEAR_STAGING_COPY),
-     * which a borrowed heap cannot provide; see vkd3d_create_heap_from_memory(). */
+    /* amdgpu-wddm fork (rule V16): a borrowed heap has no memory of the engine's own for the image of a staging
+     * copy, so a texture on a CPU-visible borrowed heap is the image itself in the heap's memory, or refused; see
+     * vkd3d_cpu_visible_texture.h. */
     if (d3d12_heap_is_borrowed(heap) && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
             is_cpu_accessible_heap(&heap->desc.Properties))
     {
-        WARN("Cannot place a texture on a CPU-visible borrowed heap.\n");
-        return E_INVALIDARG;
+        const struct vkd3d_format *format = vkd3d_format_from_d3d12_resource_desc(device, desc, 0);
+        bool depth_stencil = (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+                (format && (format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)));
+
+        if (vkd3d_cpu_visible_texture_placement(true, desc->SampleDesc.Count, depth_stencil)
+                != VKD3D_CPU_VISIBLE_TEXTURE_IN_PLACE)
+        {
+            WARN("Cannot place a texture of %u samples%s on a CPU-visible borrowed heap.\n",
+                    desc->SampleDesc.Count, depth_stencil ? " with depth or stencil" : "");
+            return E_INVALIDARG;
+        }
+        extra_flags |= VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE;
     }
 
     if (heap->allocation.device_allocation.vk_memory == VK_NULL_HANDLE)
@@ -5069,6 +5111,17 @@ static HRESULT d3d12_resource_create_placed_flags(struct d3d12_device *device, u
             /* Unclear if this is our bug or app bug, so FIXME seems appropriate. */
             FIXME("Application attempts to place small aligned resource at heap offset %"PRIu64", but it is not possible (requirement %u).\n",
                     heap_offset, (unsigned int)memory_requirements.alignment);
+            hr = E_INVALIDARG;
+            goto fail;
+        }
+
+        /* amdgpu-wddm fork (rule V16): the D3D12 runtime finds the bytes of an image in place at HeapOffset, so the
+         * image cannot move to a larger alignment. */
+        if ((object->flags & VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE) &&
+                ((heap->allocation.offset + heap_offset) & (memory_requirements.alignment - 1)))
+        {
+            WARN("Heap offset %#"PRIx64" is not a multiple of the image's alignment %#"PRIx64".\n",
+                    heap_offset, (uint64_t)memory_requirements.alignment);
             hr = E_INVALIDARG;
             goto fail;
         }

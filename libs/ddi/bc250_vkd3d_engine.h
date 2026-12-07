@@ -5,7 +5,9 @@
  * amdgpu_wddm_vkd3d.dll, vkd3d-proton fork branch amdgpu-wddm/ddi-engine). The DLL was bc250vkd3d.dll before
  * its file names took the project's amdgpu_wddm prefix; code identifiers keep their BC250 names.
  *
- * Revision r8-draft, ABI 1.11: NOT FROZEN. r8 adds 1.11, linear mip chains and arrays (V15): two functions appended
+ * Revision r9-draft, ABI 1.11: NOT FROZEN. r9 places a texture on a CPU-visible heap over the shell's memory as the
+ * image itself in that memory (V16), with no new function, structure field or minor.
+ * r8 adds 1.11, linear mip chains and arrays (V15): two functions appended
  * to the table, and changes nothing of 1.10. r7 adds urgent creations (V14), private data of the engine device with
  * no new function, structure field or minor. r6 appends partial graphics library functions.
  * r5 adds 1.3, linear images (V13), and changes nothing of 1.2.
@@ -206,8 +208,8 @@
  *         reports TIER_2 when bufferImageGranularity is at most 64 KiB (OPTIONS.ResourceHeapTier, through
  *         CheckFeatureSupport and V11), and its CreateDevice fails when no memory type holds all three
  *         categories at once. A CPU-visible heap (UPLOAD, READBACK, GPU_UPLOAD or a CPU-visible CUSTOM heap) must
- *         allow buffers and holds buffers only: the engine puts no texture in CPU-visible memory and refuses to
- *         place one on such a heap.
+ *         allow buffers. Before r9 it held buffers only, and the engine refused to place a texture on it; from r9
+ *         V16 says which textures it holds and how.
  *       - Placed resources. CreatePlacedResource, CreatePlacedResource1 and CreatePlacedResource2 on such a heap
  *         behave as on an engine heap: the resource uses the heap's memory at HeapOffset, which must be a
  *         multiple of the resource's placement alignment and keep it within SizeInBytes, and it holds a reference
@@ -356,6 +358,27 @@
  *         creator's record (S26R). On failure create keeps its Size and is zero otherwise.
  *       - Order and layout as V13: the query is an unbound image, the create returns the bound image's answer,
  *         and the shell compares the two. Every subresource is used in VK_IMAGE_LAYOUT_GENERAL.
+ *   V16 Textures on CPU-visible heaps over the shell's memory (r9-draft, no minor). An engine heap keeps a texture
+ *       on a CPU-visible heap as an image in memory of its own and a packed linear copy in the heap, which its
+ *       command lists keep in agreement (upstream vkd3d-proton). A heap from CreateHeapFromMemory (V10) has no memory
+ *       of the engine's own, so from r9 the texture is the image itself in the heap's memory.
+ *       - Admission. A texture of one sample with a colour format, at the placement rules of V10: the image must
+ *         accept the heap's memory type (its memoryTypeBits), else E_INVALIDARG. More than one sample (FMASK and
+ *         CMASK) and depth or stencil (HTILE) hold state outside the bytes of the image and are E_INVALIDARG. The
+ *         engine creates the image without compression (VK_EXT_image_compression_control where the device has it)
+ *         and uses it in VK_IMAGE_LAYOUT_GENERAL; it allocates no memory for it.
+ *       - Bytes. Through MapHeap the CPU sees the image's bytes in the device's tiling, from HeapOffset. A
+ *         HeapOffset that is not a multiple of the image's own alignment (its VkMemoryRequirements) is E_INVALIDARG:
+ *         the image cannot move. The engine's ID3D12Resource::WriteToSubresource and ReadFromSubresource of such a
+ *         texture are E_NOTIMPL: the D3D12 runtime copies the bytes itself, with the layout the shell reports for
+ *         the texture (CheckResourceAllocationInfo and CheckSubresourceInfo of the D3D12 DDI). Map with a NULL
+ *         pointer works.
+ *       - Coherency. The rules of a buffer on the same heap: every submission of the engine ends with a memory
+ *         barrier to the host, so the GPU's writes are visible to the CPU after the fence of the queue that made
+ *         them (and MapHeap on memory that is not host-coherent); the CPU's writes before ExecuteCommandLists are
+ *         visible to that submission.
+ *       - Older engines. An engine before r9 refuses every texture on such a heap with E_INVALIDARG. The shell pins
+ *         the engine build; it does not probe for V16.
  */
 #ifndef BC250_VKD3D_ENGINE_H
 #define BC250_VKD3D_ENGINE_H

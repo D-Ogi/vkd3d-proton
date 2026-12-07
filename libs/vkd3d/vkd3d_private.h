@@ -1138,7 +1138,10 @@ enum vkd3d_resource_flag
     VKD3D_RESOURCE_LINEAR_IMAGE           = (1u << 12),
     /* amdgpu-wddm fork (engine ABI 1.11, rule V15): with LINEAR_IMAGE, the linear image may have mip levels and
      * array layers. */
-    VKD3D_RESOURCE_LINEAR_SUBRESOURCES    = (1u << 13)
+    VKD3D_RESOURCE_LINEAR_SUBRESOURCES    = (1u << 13),
+    /* amdgpu-wddm fork (rule V16): a texture on a CPU-visible borrowed heap. The image itself is bound to the heap's
+     * memory, without compression and without LINEAR_STAGING_COPY (vkd3d_cpu_visible_texture.h). */
+    VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE   = (1u << 14)
 };
 
 #define VKD3D_INVALID_TILE_INDEX (~0u)

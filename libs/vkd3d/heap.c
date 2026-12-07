@@ -502,8 +502,9 @@ static HRESULT d3d12_heap_validate_borrowed_memory(struct d3d12_device *device,
         return E_INVALIDARG;
     }
 
-    /* This library places no textures on CPU-visible memory (they go through a staging copy with memory
-     * of their own), so a CPU-visible borrowed heap is for buffers. */
+    /* The memory types of a CPU-visible heap are those of buffers that the CPU can see (cpu_accessible_domain).
+     * A texture on such a heap is the image in place (rule V16; d3d12_resource_create_placed_flags() checks that
+     * the image accepts the memory type), and the heap must allow buffers as well. */
     if (is_cpu_accessible_heap(properties) && !buffers)
     {
         WARN("A CPU-visible borrowed heap must allow buffers.\n");
