@@ -20,8 +20,24 @@
  * (rasterizerDiscardEnable), without a device, so that a host test (libs/ddi/rasterizer_discard_test.c) can drive
  * it. d3d12_pipeline_state_init_graphics_create_info calls it.
  *
- * The rule: a pipeline with no fragment shader and no attachment discards (upstream vkd3d fa0f6f58, an
- * optimization), and so does a pipeline whose stream output has no rasterized stream. */
+ * The D3D rule (D3D11.3 functional specification 15.2 and 16.9, kept by D3D12): rasterization is disabled when the
+ * pixel shader is NULL and DepthEnable and StencilEnable are both FALSE, whatever views are bound. Then CInvocations
+ * and CPrimitives of the pipeline statistics do not count, and no sample reaches the output merger.
+ *
+ * Before BD-433 the engine discarded only a pipeline with no fragment shader and no attachment (upstream vkd3d
+ * fa0f6f58, an optimization). A null pixel shader with a render target format was rasterized, and the clipper
+ * counted its primitives: HLK "WGF11 Pixel Shader", group PipelineStats, "CInvocation (3) is not the expected
+ * value (0)".
+ *
+ * The rule here keeps that optimization and adds the D3D rule:
+ * - It reads the application's DepthEnable and StencilEnable, not the state after the engine drops the tests that
+ *   the DSV format cannot do. So only the D3D case changes; a pipeline that the application gave a test keeps its
+ *   rasterization.
+ * - A depth bounds test keeps rasterization. The D3D11 rule has no depth bounds test (it did not exist then), and an
+ *   occlusion query counts the samples that pass it.
+ * - A partial graphics program keeps the old rule. Its pre-rasterization library is compiled with rasterization on
+ *   (d3d12_partial_graphics_library_create_single), and the link adds the empty fragment-shader library only when
+ *   the linked state does not discard; a discard decided at the link would not match the library. */
 
 #ifndef __VKD3D_RASTERIZER_DISCARD_H
 #define __VKD3D_RASTERIZER_DISCARD_H
@@ -47,7 +63,15 @@ struct vkd3d_rasterizer_discard_inputs
 
 static inline bool vkd3d_rasterizer_discard(const struct vkd3d_rasterizer_discard_inputs *in)
 {
-    return (!in->attachment && !in->fragment_shader) || in->stream_output_only;
+    if (in->stream_output_only)
+        return true;
+    if (in->fragment_shader)
+        return false;
+    if (!in->attachment)
+        return true;
+    if (in->partial_program)
+        return false;
+    return !in->depth_enable && !in->stencil_enable && !in->depth_bounds_test_enable;
 }
 
 #endif /* __VKD3D_RASTERIZER_DISCARD_H */
