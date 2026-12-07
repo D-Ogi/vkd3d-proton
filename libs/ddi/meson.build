@@ -55,3 +55,10 @@ amdgpu_wddm_vkd3d_shader_test = executable('amdgpu_wddm_vkd3d_shader_test', 'eng
   dependencies        : [ vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-shader-compile', amdgpu_wddm_vkd3d_shader_test, timeout : 30)
+
+# The rasterizer discard rule of a graphics pipeline (vkd3d_rasterizer_discard.h, BD-433); no GPU, no device.
+amdgpu_wddm_vkd3d_rasterizer_discard_test = executable('amdgpu_wddm_vkd3d_rasterizer_discard_test',
+  'rasterizer_discard_test.c',
+  include_directories : vkd3d_private_includes,
+  install             : false)
+test('ddi-rasterizer-discard', amdgpu_wddm_vkd3d_rasterizer_discard_test, timeout : 30)

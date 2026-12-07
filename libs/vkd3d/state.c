@@ -26,6 +26,7 @@
 #include "vkd3d_shader_diagnostics.h"
 #include "vkd3d_pipeline_link.h"
 #include "vkd3d_tir.h"
+#include "vkd3d_rasterizer_discard.h"
 #include <stdio.h>
 
 /* ID3D12RootSignature */
@@ -5562,6 +5563,23 @@ static bool d3d12_graphics_pipeline_state_needs_noop_fs(
             device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV;
 }
 
+/* amdgpu-wddm fork: the inputs of vkd3d_rasterizer_discard (vkd3d_rasterizer_discard.h, host test
+ * libs/ddi/rasterizer_discard_test.c). */
+static bool d3d12_graphics_pipeline_state_discards_primitives(const struct d3d12_graphics_pipeline_state *graphics,
+        const struct d3d12_pipeline_state_desc *desc, const D3D12_STREAM_OUTPUT_DESC *so_desc, bool have_attachment)
+{
+    struct vkd3d_rasterizer_discard_inputs in;
+
+    in.fragment_shader = !!(graphics->stage_flags & VK_SHADER_STAGE_FRAGMENT_BIT);
+    in.attachment = have_attachment;
+    in.depth_enable = !!desc->depth_stencil_state.DepthEnable;
+    in.stencil_enable = !!desc->depth_stencil_state.StencilEnable;
+    in.depth_bounds_test_enable = !!desc->depth_stencil_state.DepthBoundsTestEnable;
+    in.stream_output_only = graphics->xfb_buffer_count && so_desc->RasterizedStream == D3D12_SO_NO_RASTERIZED_STREAM;
+    in.partial_program = graphics->partial_pipeline;
+    return vkd3d_rasterizer_discard(&in);
+}
+
 /* Inspect every graphics output, because the converter also sees outputs in
  * non-final stages. A parse failure takes the general path; shader validation
  * still rejects malformed bytecode later. */
@@ -6386,8 +6404,7 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     rs_desc_from_d3d12(&graphics->rs_desc, &desc->rasterizer_state);
     have_attachment = graphics->rt_count || graphics->dsv_format ||
             d3d12_graphics_pipeline_state_has_unknown_dsv_format_with_test(graphics);
-    if ((!have_attachment && !(graphics->stage_flags & VK_SHADER_STAGE_FRAGMENT_BIT))
-            || (graphics->xfb_buffer_count && so_desc->RasterizedStream == D3D12_SO_NO_RASTERIZED_STREAM))
+    if (d3d12_graphics_pipeline_state_discards_primitives(graphics, desc, so_desc, have_attachment))
         graphics->rs_desc.rasterizerDiscardEnable = VK_TRUE;
 
     rs_line_info_from_d3d12(device, &graphics->rs_line_info, &graphics->rs_desc, &desc->rasterizer_state);
