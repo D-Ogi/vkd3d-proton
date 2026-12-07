@@ -135,8 +135,11 @@ enum vkd3d_bc250_surface_check
 static inline enum vkd3d_bc250_surface_check vkd3d_bc250_surface_check(const struct bc250_image_surface *described,
         const struct bc250_image_surface *bound)
 {
-    (void)described;
-    (void)bound;
+    if (bound->metadata & VKD3D_BC250_SURFACE_REFUSED_METADATA)
+        return VKD3D_BC250_SURFACE_METADATA;
+    /* The structure has no padding (the static asserts above), and both answers are complete: every byte counts. */
+    if (memcmp(described, bound, sizeof(*bound)))
+        return VKD3D_BC250_SURFACE_DIFFERS;
     return VKD3D_BC250_SURFACE_SAME;
 }
 
