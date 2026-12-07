@@ -42,6 +42,13 @@ amdgpu_wddm_vkd3d_physical_device_test = executable('amdgpu_wddm_vkd3d_physical_
   install             : false)
 test('ddi-physical-device', amdgpu_wddm_vkd3d_physical_device_test, timeout : 30)
 
+# The placement rule of a texture on a CPU-visible heap (vkd3d_cpu_visible_texture.h, V16); no GPU, no device.
+amdgpu_wddm_vkd3d_cpu_visible_texture_test = executable('amdgpu_wddm_vkd3d_cpu_visible_texture_test',
+  'cpu_visible_texture_test.c',
+  include_directories : vkd3d_private_includes,
+  install             : false)
+test('ddi-cpu-visible-texture', amdgpu_wddm_vkd3d_cpu_visible_texture_test, timeout : 30)
+
 # Shader translation has no Vulkan/device dependency and runs in both driver flavours.
 amdgpu_wddm_vkd3d_shader_test = executable('amdgpu_wddm_vkd3d_shader_test', 'engine_test_shader.c',
   include_directories : vkd3d_private_includes,
