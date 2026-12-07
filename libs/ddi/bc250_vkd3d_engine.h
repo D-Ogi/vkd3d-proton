@@ -5,7 +5,9 @@
  * amdgpu_wddm_vkd3d.dll, vkd3d-proton fork branch amdgpu-wddm/ddi-engine). The DLL was bc250vkd3d.dll before
  * its file names took the project's amdgpu_wddm prefix; code identifiers keep their BC250 names.
  *
- * Revision r9-draft, ABI 1.11: NOT FROZEN. r9 places a texture on a CPU-visible heap over the shell's memory as the
+ * Revision r10-draft, ABI 1.12: NOT FROZEN. r10 adds 1.12, the surfaces of such textures (V16): the engine query
+ * BC250_VKD3D_FEATURE_SURFACE_EQUATIONS and one function appended to the table, and changes nothing of 1.11.
+ * r9 places a texture on a CPU-visible heap over the shell's memory as the
  * image itself in that memory (V16), with no new function, structure field or minor.
  * r8 adds 1.11, linear mip chains and arrays (V15): two functions appended
  * to the table, and changes nothing of 1.10. r7 adds urgent creations (V14), private data of the engine device with
@@ -33,6 +35,8 @@
  *        BC250_VKD3D_LINEAR_IMAGE_INFO.
  *   1.11 r8-draft: linear mip chains and arrays (V15): ENGINE_FUNCS.QueryLinearImageLayouts and
  *        CreateLinearPlacedResource2, BC250_VKD3D_SUBRESOURCE_LAYOUT, BC250_VKD3D_LINEAR_IMAGE_CREATE.
+ *   1.12 r10-draft: surfaces of textures on CPU-visible heaps (V16): ENGINE_FUNCS.QueryImageSurface,
+ *        BC250_VKD3D_FEATURE_SURFACE_EQUATIONS, BC250_VKD3D_SURFACE_EQUATIONS, BC250_VKD3D_IMAGE_SURFACE.
  *
  * Sizes. Every structure starts with its Size, so a shell built against an older header passes a smaller one.
  * The engine reads a field only when Size covers it (fields of minor n also need AbiVersion 1.n or later). It
@@ -379,6 +383,18 @@
  *         visible to that submission.
  *       - Older engines. An engine before r9 refuses every texture on such a heap with E_INVALIDARG. The shell pins
  *         the engine build; it does not probe for V16.
+ *       - Surfaces (1.12, r10-draft). The D3D12 runtime finds the bytes of such a texture with a swizzle pattern
+ *         that the shell describes, so the shell needs the image's surface as the hosted ICD lays it out. Two
+ *         queries give it, from the private queries of the ICD (bc250GetSurfaceEquations and
+ *         bc250GetImageSurface of the Mesa fork, through GetInstanceProcAddr with a NULL instance):
+ *         BC250_VKD3D_FEATURE_SURFACE_EQUATIONS in QueryAdapterCaps, the address equations of the adapter, since
+ *         GetCaps comes before any device; and ENGINE_FUNCS.QueryImageSurface, the surface of the image that a
+ *         placed resource of a description on a CPU-visible heap binds. An ICD without them gives E_NOTIMPL for
+ *         both; the shell then reports no layout, as before 1.12.
+ *       - Check at create (1.12). When the ICD has bc250GetImageSurface, a texture on a CPU-visible borrowed heap
+ *         is E_INVALIDARG unless the surface of its image equals the answer of QueryImageSurface for its
+ *         description and the image has no DCC, FMASK or HTILE; an image that the ICD gives no surface for is
+ *         refused too. So the layout the shell reported for the description is the layout of the bytes.
  */
 #ifndef BC250_VKD3D_ENGINE_H
 #define BC250_VKD3D_ENGINE_H
@@ -407,7 +423,8 @@ extern "C" {
  * capability is queried explicitly and absence fails closed. Table layouts and
  * the entrypoints requested by ABI 1.0 through 1.9 remain unchanged. */
 /* 1.11 appends QueryLinearImageLayouts and CreateLinearPlacedResource2 (V15). */
-#define BC250_VKD3D_ENGINE_ABI_MINOR 11u
+/* 1.12 appends QueryImageSurface and answers BC250_VKD3D_FEATURE_SURFACE_EQUATIONS (V16). */
+#define BC250_VKD3D_ENGINE_ABI_MINOR 12u
 #define BC250_VKD3D_ENGINE_ABI_VERSION ((BC250_VKD3D_ENGINE_ABI_MAJOR << 16) | BC250_VKD3D_ENGINE_ABI_MINOR)
 
 #define BC250_VKD3D_QUEUE_MODE_THREADED 0u         /* V3; also the mode when the 1.1 fields are absent */
@@ -511,6 +528,94 @@ typedef struct BC250_VKD3D_VIEW_INSTANCING_CONTRACT
     UINT32 Revision;
     UINT32 ViewInstancingTier;
 } BC250_VKD3D_VIEW_INSTANCING_CONTRACT;
+
+/* 1.12, V16. Engine-only query carried by QueryAdapterCaps, never CheckFeatureSupport (as the view-instancing
+ * contract above): the address equations of the adapter's swizzle modes, as the hosted ICD computes them. An engine
+ * before 1.12 answers DXGI_ERROR_UNSUPPORTED, as for every Feature it does not answer without a device. Result: S_OK
+ * with Count <= Capacity and Count entries written;
+ * S_FALSE with Capacity entries written when Count is larger; E_NOTIMPL, with Count 0, when the ICD has no such
+ * query or no equations for the adapter; E_INVALIDARG for a DataSize, Revision or Reserved that the engine does not
+ * know, or no Equations for a Capacity. */
+#define BC250_VKD3D_FEATURE_SURFACE_EQUATIONS 0x7f250002u
+
+#define BC250_VKD3D_SURFACE_REVISION 1u
+#define BC250_VKD3D_SURFACE_EQUATION_BITS 20u      /* address bits of a swizzle block, at most */
+#define BC250_VKD3D_SURFACE_EQUATION_TERMS 5u      /* the bit and four XOR terms */
+#define BC250_VKD3D_SURFACE_MAX_LEVELS 17u
+#define BC250_VKD3D_SURFACE_NO_EQUATION 0xffffffffu
+#define BC250_VKD3D_SURFACE_EQUATION_STACKED_DEPTH_SLICES 0x1u
+#define BC250_VKD3D_SURFACE_METADATA_DCC 0x1u
+#define BC250_VKD3D_SURFACE_METADATA_CMASK 0x2u
+#define BC250_VKD3D_SURFACE_METADATA_FMASK 0x4u
+#define BC250_VKD3D_SURFACE_METADATA_HTILE 0x8u
+
+/* 1.12, V16. One source bit of an address bit. Channel 0 is X in bytes, 1 Y in element rows, 2 Z (the array layer
+ * of a 1D or 2D surface, the depth slice of a 3D surface), 3 the sample. */
+typedef struct BC250_VKD3D_SURFACE_TERM
+{
+    UINT8 Valid;
+    UINT8 Channel;
+    UINT8 Index;
+    UINT8 Reserved;
+} BC250_VKD3D_SURFACE_TERM;
+
+/* 1.12, V16. Address bit b (b < NumBits) of an offset in a swizzle block is the XOR of the valid Terms[0..4][b]. */
+typedef struct BC250_VKD3D_SURFACE_EQUATION
+{
+    UINT32 NumBits;
+    UINT32 Flags;                                  /* BC250_VKD3D_SURFACE_EQUATION_* */
+    BC250_VKD3D_SURFACE_TERM Terms[BC250_VKD3D_SURFACE_EQUATION_TERMS][BC250_VKD3D_SURFACE_EQUATION_BITS];
+} BC250_VKD3D_SURFACE_EQUATION;
+
+/* 1.12, V16. The pData of BC250_VKD3D_FEATURE_SURFACE_EQUATIONS. Equations is the caller's, for this call only. */
+typedef struct BC250_VKD3D_SURFACE_EQUATIONS
+{
+    UINT32 Revision;                               /* BC250_VKD3D_SURFACE_REVISION */
+    UINT32 Capacity;                               /* entries of Equations */
+    UINT32 Count;                                  /* filled: the equations of the adapter */
+    UINT32 Reserved;                               /* 0 */
+    BC250_VKD3D_SURFACE_EQUATION *Equations;
+} BC250_VKD3D_SURFACE_EQUATIONS;
+
+/* 1.12, V16. One mip level of a surface, as addrlib gives it (ADDR2_MIP_INFO). */
+typedef struct BC250_VKD3D_SURFACE_LEVEL
+{
+    UINT64 Offset;                                 /* of the level in the surface (LINEAR) */
+    UINT64 MacroBlockOffset;                       /* of the swizzle block of the level, or of its mip tail */
+    UINT32 Pitch;                                  /* elements */
+    UINT32 Height;                                 /* elements */
+    UINT32 Depth;
+    UINT32 MipTailOffset;                          /* of the level in the mip tail */
+    UINT32 MipTailX;                               /* the level's place in the mip tail, elements */
+    UINT32 MipTailY;
+    UINT32 MipTailZ;
+    UINT32 Reserved;
+} BC250_VKD3D_SURFACE_LEVEL;
+
+/* 1.12, V16. The main surface of an image. Size and Revision are set by the caller. */
+typedef struct BC250_VKD3D_IMAGE_SURFACE
+{
+    UINT32 Size;                                   /* sizeof(BC250_VKD3D_IMAGE_SURFACE) */
+    UINT32 Revision;                               /* BC250_VKD3D_SURFACE_REVISION */
+    UINT32 SwizzleMode;                            /* addrlib AddrSwizzleMode; 0 is LINEAR */
+    UINT32 ResourceType;                           /* addrlib AddrResourceType: 0 1D, 1 2D, 2 3D */
+    UINT32 ElementBytes;
+    UINT32 ElementWidth;                           /* texels of one element: 4 for BC formats, else 1 */
+    UINT32 ElementHeight;
+    UINT32 EquationIndex;                          /* BC250_VKD3D_SURFACE_NO_EQUATION for LINEAR */
+    UINT32 TileSwizzle;                            /* the pipe and bank XOR of the surface */
+    UINT32 BlockWidth;                             /* the swizzle block, elements */
+    UINT32 BlockHeight;
+    UINT32 BlockSlices;
+    UINT32 FirstMipInTail;                         /* LevelCount when no level is in a mip tail */
+    UINT32 LevelCount;
+    UINT32 SliceCount;                             /* array layers, or the depth of a 3D surface */
+    UINT32 Metadata;                               /* BC250_VKD3D_SURFACE_METADATA_* of the image */
+    UINT64 SurfaceSize;
+    UINT64 SliceSize;
+    UINT64 SurfaceOffset;                          /* of the main surface in the image's memory */
+    BC250_VKD3D_SURFACE_LEVEL Levels[BC250_VKD3D_SURFACE_MAX_LEVELS];
+} BC250_VKD3D_IMAGE_SURFACE;
 
 /* 1.2, V11. One CheckFeatureSupport call (or the optional engine query above). */
 typedef struct BC250_VKD3D_FEATURE_QUERY
@@ -686,11 +791,22 @@ typedef struct BC250_VKD3D_ENGINE_FUNCS
             const struct D3D12_CLEAR_VALUE *optimizedClearValue, REFIID riid, void **resource,
             BC250_VKD3D_LINEAR_IMAGE_INFO *info, BC250_VKD3D_LINEAR_IMAGE_CREATE *create, UINT32 layoutCount,
             BC250_VKD3D_SUBRESOURCE_LAYOUT *layouts);
+
+    /* 1.12, V16. The surface of the image that CreatePlacedResource1 of desc (a D3D12_RESOURCE_DESC1, no castable
+     * formats) on a CPU-visible heap of device binds, from an image that the engine creates unbound and destroys
+     * before it returns. E_INVALIDARG for a surface->Size or Revision that the engine does not know (nothing is
+     * written then), a NULL pointer, or a description outside V16's shape (a texture of one sample, no depth or
+     * stencil); E_NOTIMPL when the hosted ICD gives no surface for it. On failure surface keeps Size and Revision
+     * and is zero otherwise. device as for CreateCommandQueue, in either queue mode. */
+    HRESULT (APIENTRY *QueryImageSurface)(void *device, const struct D3D12_RESOURCE_DESC1 *desc,
+            BC250_VKD3D_IMAGE_SURFACE *surface);
 } BC250_VKD3D_ENGINE_FUNCS;
 
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_3 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, CreatePartialGraphicsLibrary))
 /* The 1.10 layout of the function table ends with CreateLinkedGraphicsPipeline; a 1.4 to 1.10 shell passes it. */
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_10 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryLinearImageLayouts))
+/* The 1.11 layout of the function table ends with CreateLinearPlacedResource2; a 1.11 shell passes it. */
+#define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryImageSurface))
 
 typedef struct BC250_VKD3D_ENGINE_FUNCS_1_0
 {
@@ -764,7 +880,17 @@ BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_4_tail,
 BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_11_tail,
         offsetof(BC250_VKD3D_ENGINE_FUNCS, CreateLinearPlacedResource2)
                 == offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryLinearImageLayouts) + sizeof(void *)
-        && sizeof(BC250_VKD3D_ENGINE_FUNCS) == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_10 + 2 * sizeof(void *));
+        && BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_10 + 2 * sizeof(void *));
+BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_12_tail,
+        sizeof(BC250_VKD3D_ENGINE_FUNCS) == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 + sizeof(void *));
+/* The surface structures have one layout on x86 and x64 (no pointer, 8-byte members at 8-byte offsets). */
+BC250_VKD3D_STATIC_ASSERT(surface_layout,
+        sizeof(BC250_VKD3D_SURFACE_TERM) == 4 && sizeof(BC250_VKD3D_SURFACE_EQUATION) == 408
+        && sizeof(BC250_VKD3D_SURFACE_LEVEL) == 48 && offsetof(BC250_VKD3D_SURFACE_LEVEL, Pitch) == 16
+        && offsetof(BC250_VKD3D_IMAGE_SURFACE, SurfaceSize) == 64
+        && offsetof(BC250_VKD3D_IMAGE_SURFACE, Levels) == 88
+        && sizeof(BC250_VKD3D_IMAGE_SURFACE) == 88 + 17 * 48
+        && offsetof(BC250_VKD3D_SURFACE_EQUATIONS, Equations) == 16);
 BC250_VKD3D_STATIC_ASSERT(subresource_layout,
         sizeof(BC250_VKD3D_SUBRESOURCE_LAYOUT) == 40 && offsetof(BC250_VKD3D_SUBRESOURCE_LAYOUT, Size) == 8
         && offsetof(BC250_VKD3D_SUBRESOURCE_LAYOUT, RowPitch) == 16

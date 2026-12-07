@@ -4,9 +4,9 @@
  * D3D12 shell will use it, without the Microsoft runtime.
  *
  * Both runs:
- *   - the export and its version rules (E_NOINTERFACE, E_INVALIDARG); 1.0- and 1.1-sized function tables, whose
- *     tails the engine must leave alone; GetFuncs(1.1) leaves the 1.2 entries NULL, GetFuncs(1.2) fills them, and
- *     the suites use that table;
+ *   - the export and its version rules (E_NOINTERFACE, E_INVALIDARG); function tables of the sizes of 1.0, 1.1,
+ *     1.2, 1.3, 1.10 and 1.11, whose tails the engine must leave alone; GetFuncs(1.n) fills the entries up to 1.n
+ *     and leaves the later ones NULL; the suites use the table of GetFuncs(1.12);
  *   - CreateInfo checks that create nothing: sizes, queue modes, missing services, InstanceMode 7 and PRIVATE
  *     with AbiVersion 1.1 (V12, also through QueryAdapterCaps); QueryAdapterCaps with no query array and
  *     MapHeap(NULL) fail with E_INVALIDARG.
@@ -40,6 +40,23 @@
  * --cpu-visible-textures runs only the V16 case (textures on CPU-visible heaps over the shell's memory) on a
  *   THREADED device with the Vulkan wrapper in front, and ends with "CPU-VISIBLE-TEXTURES PASS|SKIP|FAIL": exit
  *   codes as --linear-layouts. SKIP: the adapter's optimal images accept no host-visible memory type (NVIDIA).
+ *   With an ICD that has bc250GetImageSurface (1.12), QueryImageSurface describes the texture and every word of
+ *   the copy is at the address of that surface and its equation; without, QueryImageSurface is E_NOTIMPL.
+ * --surface-queries runs only the 1.12 surface queries (V16) on a THREADED device, and ends with
+ *   "SURFACE-QUERIES PASS|SKIP|FAIL", exit codes as --linear-layouts. The Vulkan wrapper gives canned answers for
+ *   the ICD's bc250GetSurfaceEquations and bc250GetImageSurface, so any adapter runs it:
+ *   - QueryAdapterCaps of BC250_VKD3D_FEATURE_SURFACE_EQUATIONS: first the ICD's own answer (E_NOTIMPL without the
+ *     query, S_FALSE with a count with it), then the count with Capacity 0, a short and a long array (S_FALSE,
+ *     S_OK, the spare entries untouched, every field as the ICD gave it), the refusals that do not call the ICD,
+ *     and E_NOTIMPL when the ICD has no equations; while a device lives, the ICD is asked with its
+ *     VkPhysicalDevice;
+ *   - QueryImageSurface of a 2D texture of 3 mips, a 2D array, a 3D texture and a full mip chain: every field as
+ *     the ICD gave it for an optimal, aliasable image of the description, created and destroyed in the call; the
+ *     refusals (Size, Revision, no argument, a buffer, 4 samples, depth) that do not call the ICD; E_NOTIMPL when
+ *     the ICD gives no surface;
+ *   - the create-time check on a CUSTOM WRITE_BACK heap in L0: the texture is created when the description and the
+ *     bound image have the same surface, and refused with E_INVALIDARG when the bound image's surface differs, when
+ *     it has DCC and when the ICD gives none, with no image left behind. SKIP: as --cpu-visible-textures.
  * Default run, ABI 1.0 and the THREADED queue mode (V3), as a 1.0 shell uses it:
  *   - CreateDevice with a 1.0-sized CreateInfo over a caller-supplied Vulkan entry point, adapter chosen by LUID
  *     (V1, V2), an unknown LUID refused, two calls giving two devices (independent);
@@ -88,7 +105,7 @@
  *
  * Usage: amdgpu_wddm_vkd3d_engine_test.exe <path to amdgpu_wddm_vkd3d.dll> [adapter substring] [--icd <path>]
  *        [--fl <hex>] [--abi-only | --inline | --hang | --linear-layouts | --cpu-visible-textures
- *        | --diagnostics-only <new log file>]
+ *        | --surface-queries | --diagnostics-only <new log file>]
  *   adapter substring  picks the DXGI adapter whose description contains it (default: first hardware adapter)
  *   --icd              loads that Vulkan driver DLL directly (entry vk_icdGetInstanceProcAddr), as the shell
  *                      loads hosted RADV, instead of the Vulkan loader (vulkan-1.dll)
@@ -99,6 +116,7 @@
  *                      log file, loads no Vulkan driver, enumerates no adapters and makes no GPU calls
  *   --linear-layouts   runs only the V15 case (exit codes above)
  *   --cpu-visible-textures  runs only the V16 case (exit codes above)
+ *   --surface-queries  runs only the 1.12 surface queries (exit codes above)
  * Exit code 0 = all checks passed. "icd:" lines name every loaded Vulkan driver and its SHA-256.
  */
 
@@ -118,6 +136,7 @@
 #include <string.h>
 
 #include "bc250_vkd3d_engine.h"
+#include "../../include/private/vkd3d_bc250_surface.h"
 #include "engine_test_cs.h"
 #include "engine_test_load_cs.h"
 
@@ -126,6 +145,7 @@
 #define ABI_1_2 0x00010002u
 #define ABI_1_3 0x00010003u
 #define ABI_1_11 0x0001000bu
+#define ABI_1_12 0x0001000cu
 
 static unsigned int failures;
 
@@ -343,7 +363,219 @@ static struct
     volatile LONG memory_allocations;   /* vkAllocateMemory calls (V16: the engine allocates none for an image) */
     VkDeviceMemory last_image_memory;   /* the memory of the last image bind */
     VkDeviceSize last_image_offset;     /* and its offset */
+    /* V16 1.12: the private surface queries of the hosted ICD. With canned_surfaces set, the wrapper gives
+     * bc250GetSurfaceEquations and bc250GetImageSurface for a NULL instance, with canned answers, in front of the
+     * driver's own (the Mesa fork has them, other drivers do not); the engine of a device resolves them at
+     * CreateDevice, QueryAdapterCaps at each call. */
+    BOOL canned_surfaces;
+    VkResult equations_result;          /* VK_SUCCESS, or the answer of bc250GetSurfaceEquations instead */
+    VkResult surface_result;            /* VK_SUCCESS, or the answer of bc250GetImageSurface instead */
+    enum vkw_surface_alter
+    {
+        VKW_SURFACE_SAME,               /* every image gets the canned surface of its create info */
+        VKW_SURFACE_DIFFERS,            /* the second and later images get another tile swizzle */
+        VKW_SURFACE_DCC,                /* the second and later images also report DCC */
+    } surface_alter;
+    VkImage surface_reference;          /* the first image answered since surface_alter was set */
+    volatile LONG equation_calls, surface_calls;
+    VkPhysicalDevice equations_physical_device;
+    VkImage surface_image;              /* the image of the last bc250GetImageSurface */
+    struct bc250_image_surface last_surface; /* and its canned answer */
+    PFN_vkCreateImage create_image;
+    PFN_vkDestroyImage destroy_image;
+    volatile LONG images_created, images_destroyed;
+    /* The create infos (without pNext) of the last images created, newest at images[(next_image - 1) % 16]. */
+    struct vkw_image
+    {
+        VkImage image;
+        VkImageCreateInfo info;
+        BOOL uncompressed;              /* VK_IMAGE_COMPRESSION_DISABLED_EXT in its chain */
+    } images[16];
+    unsigned int next_image;
 } vkw;
+
+static VKAPI_ATTR VkResult VKAPI_CALL vkw_CreateImage(VkDevice device, const VkImageCreateInfo *info,
+        const VkAllocationCallbacks *allocator, VkImage *image)
+{
+    const VkBaseInStructure *next;
+    struct vkw_image *entry;
+    VkResult vr = vkw.create_image(device, info, allocator, image);
+
+    if (vr == VK_SUCCESS)
+    {
+        EnterCriticalSection(&vkw.lock);
+        entry = &vkw.images[vkw.next_image++ % ARRAYSIZE(vkw.images)];
+        entry->image = *image;
+        entry->info = *info;
+        entry->info.pNext = NULL;
+        entry->uncompressed = FALSE;
+        for (next = info->pNext; next; next = next->pNext)
+        {
+            if (next->sType == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT
+                    && ((const VkImageCompressionControlEXT *)next)->flags == VK_IMAGE_COMPRESSION_DISABLED_EXT)
+                entry->uncompressed = TRUE;
+        }
+        LeaveCriticalSection(&vkw.lock);
+        InterlockedIncrement(&vkw.images_created);
+    }
+    return vr;
+}
+
+/* The record of a live image, newest first (a destroyed image's handle can come back). FALSE when the image is not
+ * among the last 16 created. Takes the lock. */
+static BOOL vkw_find_image(VkImage image, struct vkw_image *out)
+{
+    unsigned int i;
+    BOOL found = FALSE;
+
+    EnterCriticalSection(&vkw.lock);
+    for (i = 1; i <= ARRAYSIZE(vkw.images) && i <= vkw.next_image && !found; ++i)
+    {
+        const struct vkw_image *entry = &vkw.images[(vkw.next_image - i) % ARRAYSIZE(vkw.images)];
+        if (entry->image == image)
+        {
+            *out = *entry;
+            found = TRUE;
+        }
+    }
+    LeaveCriticalSection(&vkw.lock);
+    return found;
+}
+
+static VKAPI_ATTR void VKAPI_CALL vkw_DestroyImage(VkDevice device, VkImage image,
+        const VkAllocationCallbacks *allocator)
+{
+    if (image)
+        InterlockedIncrement(&vkw.images_destroyed);
+    vkw.destroy_image(device, image, allocator);
+}
+
+/* Canned equation i of 3: 8, 12 and 16 bits; X, Y and Z terms that differ from equation to equation. */
+static void canned_equation(uint32_t i, struct bc250_surface_equation *e)
+{
+    uint32_t b, c;
+
+    memset(e, 0, sizeof(*e));
+    e->num_bits = 8 + 4 * i;
+    e->flags = i == 2 ? BC250_SURFACE_EQUATION_STACKED_DEPTH_SLICES : 0;
+    for (b = 0; b < e->num_bits; ++b)
+    {
+        e->terms[0][b].valid = 1;
+        e->terms[0][b].channel = (uint8_t)((b + i) % 3);
+        e->terms[0][b].index = (uint8_t)(b / 2 + i);
+        for (c = 1; c < BC250_SURFACE_EQUATION_TERMS; ++c)
+        {
+            if ((b + c + i) % 4)
+                continue;
+            e->terms[c][b].valid = 1;
+            e->terms[c][b].channel = (uint8_t)((b + c) % 3);
+            e->terms[c][b].index = (uint8_t)(b + c);
+        }
+    }
+}
+
+#define CANNED_EQUATION_COUNT 3u
+
+static VKAPI_ATTR VkResult VKAPI_CALL canned_get_surface_equations(VkPhysicalDevice physical_device,
+        struct bc250_surface_equations *info, struct bc250_surface_equation *equations)
+{
+    uint32_t i;
+
+    InterlockedIncrement(&vkw.equation_calls);
+    vkw.equations_physical_device = physical_device;
+    if (!physical_device || !info || info->revision != BC250_SURFACE_REVISION || info->size != sizeof(*info)
+            || (info->capacity && !equations))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (vkw.equations_result != VK_SUCCESS)
+    {
+        info->count = 0;
+        return vkw.equations_result;
+    }
+    for (i = 0; i < CANNED_EQUATION_COUNT && i < info->capacity; ++i)
+        canned_equation(i, &equations[i]);
+    info->count = CANNED_EQUATION_COUNT;
+    return info->capacity < CANNED_EQUATION_COUNT ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+/* The canned surface of an image from its create info: every value tells the create info apart, and every field of
+ * the structure is nonzero somewhere, so that a copy that drops or swaps a field is seen. */
+static void canned_surface(const VkImageCreateInfo *info, struct bc250_image_surface *s)
+{
+    uint32_t i;
+
+    memset(s, 0, sizeof(*s));
+    s->revision = BC250_SURFACE_REVISION;
+    s->size = sizeof(*s);
+    s->swizzle_mode = 25;
+    s->resource_type = info->imageType == VK_IMAGE_TYPE_1D ? 0 : info->imageType == VK_IMAGE_TYPE_2D ? 1 : 2;
+    s->bpe = 4;
+    s->element_width = 1;
+    s->element_height = 1;
+    s->equation_index = 1;
+    s->tile_swizzle = 5;
+    s->block_width = 64;
+    s->block_height = 64;
+    s->block_slices = info->imageType == VK_IMAGE_TYPE_3D ? 4 : 1;
+    s->first_mip_in_tail = info->mipLevels > 2 ? 2 : info->mipLevels;
+    s->level_count = info->mipLevels;
+    s->slice_count = info->imageType == VK_IMAGE_TYPE_3D ? info->extent.depth : info->arrayLayers;
+    s->metadata = BC250_SURFACE_METADATA_CMASK;
+    s->surface_size = 0x10000ull * info->mipLevels * s->slice_count;
+    s->slice_size = 0x10000ull * info->mipLevels;
+    s->surface_offset = 0x100;
+    for (i = 0; i < info->mipLevels && i < BC250_SURFACE_MAX_LEVELS; ++i)
+    {
+        s->levels[i].offset = 0x1000ull * i + 7;
+        s->levels[i].macro_block_offset = 0x10000ull * i + 0x100000000ull;
+        s->levels[i].pitch = max(info->extent.width >> i, 1u);
+        s->levels[i].height = max(info->extent.height >> i, 1u);
+        s->levels[i].depth = max(info->extent.depth >> i, 1u);
+        s->levels[i].mip_tail_offset = 0x100u * i + 3;
+        s->levels[i].mip_tail_x = i + 1;
+        s->levels[i].mip_tail_y = i + 2;
+        s->levels[i].mip_tail_z = i + 3;
+        s->levels[i].reserved = 0;
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL canned_get_image_surface(VkDevice device, VkImage image,
+        struct bc250_image_surface *out)
+{
+    struct vkw_image record;
+    BOOL known, alter;
+
+    InterlockedIncrement(&vkw.surface_calls);
+    if (!device || !image || !out || out->revision != BC250_SURFACE_REVISION || out->size != sizeof(*out))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    known = vkw_find_image(image, &record);
+    EnterCriticalSection(&vkw.lock);
+    vkw.surface_image = image;
+    if (!vkw.surface_reference)
+        vkw.surface_reference = image;
+    alter = vkw.surface_alter != VKW_SURFACE_SAME && image != vkw.surface_reference;
+    LeaveCriticalSection(&vkw.lock);
+    memset((uint8_t *)out + offsetof(struct bc250_image_surface, swizzle_mode), 0,
+            sizeof(*out) - offsetof(struct bc250_image_surface, swizzle_mode));
+    if (!known || vkw.surface_result != VK_SUCCESS)
+        return known ? vkw.surface_result : VK_ERROR_FEATURE_NOT_PRESENT;
+    canned_surface(&record.info, out);
+    if (alter)
+        out->tile_swizzle = 3;
+    if (alter && vkw.surface_alter == VKW_SURFACE_DCC)
+        out->metadata |= BC250_SURFACE_METADATA_DCC;
+    vkw.last_surface = *out;
+    return VK_SUCCESS;
+}
+
+/* Arms the canned answers: result for every bc250GetImageSurface, alter for those after the first. */
+static void vkw_set_surfaces(VkResult result, enum vkw_surface_alter alter)
+{
+    EnterCriticalSection(&vkw.lock);
+    vkw.surface_result = result;
+    vkw.surface_alter = alter;
+    vkw.surface_reference = VK_NULL_HANDLE;
+    LeaveCriticalSection(&vkw.lock);
+}
 
 static VKAPI_ATTR VkResult VKAPI_CALL vkw_ResetCommandPool(VkDevice device, VkCommandPool pool,
         VkCommandPoolResetFlags flags)
@@ -539,6 +771,16 @@ static PFN_vkVoidFunction vkw_wrap(const char *name, PFN_vkVoidFunction real)
         vkw.bind_image_memory2 = (PFN_vkBindImageMemory2)real;
         return (PFN_vkVoidFunction)vkw_BindImageMemory2;
     }
+    if (!strcmp(name, "vkCreateImage"))
+    {
+        vkw.create_image = (PFN_vkCreateImage)real;
+        return (PFN_vkVoidFunction)vkw_CreateImage;
+    }
+    if (!strcmp(name, "vkDestroyImage"))
+    {
+        vkw.destroy_image = (PFN_vkDestroyImage)real;
+        return (PFN_vkVoidFunction)vkw_DestroyImage;
+    }
     return real;
 }
 
@@ -549,9 +791,13 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkw_GetDeviceProcAddr(VkDevice d
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkw_GetInstanceProcAddr(VkInstance instance, const char *name)
 {
-    PFN_vkVoidFunction real = vkw.gipa(instance, name);
+    PFN_vkVoidFunction real;
 
-    if (!real)
+    if (!instance && vkw.canned_surfaces && !strcmp(name, BC250_SURFACE_EQUATIONS_QUERY_NAME))
+        return (PFN_vkVoidFunction)canned_get_surface_equations;
+    if (!instance && vkw.canned_surfaces && !strcmp(name, BC250_IMAGE_SURFACE_QUERY_NAME))
+        return (PFN_vkVoidFunction)canned_get_image_surface;
+    if (!(real = vkw.gipa(instance, name)))
         return NULL;
     if (!strcmp(name, "vkGetDeviceProcAddr"))
     {
@@ -2788,47 +3034,149 @@ enum cpu_textures_result
     CPU_TEXTURES_FAIL,
 };
 
-static enum cpu_textures_result cpu_visible_texture_heap(const struct import_ctx *ctx, ID3D12CommandQueue *queue,
-        enum wait_mode mode, D3D12_CPU_PAGE_PROPERTY page, ID3D12Resource *src, ID3D12Resource *dst,
-        const struct import_heap *readback, const char *tag)
+/* 1.12: the surface of the texture of the V16 case and its address equation, when the ICD describes it. */
+struct cpu_texture_surface
 {
-    const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | (page == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
-            ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    const char *name = page == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK ? "WRITE_BACK" : "WRITE_COMBINE";
-    PFN_vkGetDeviceImageMemoryRequirements image_requirements;
-    ID3D12Resource *texture = NULL, *msaa = NULL;
-    unsigned int failures_before = failures, i;
-    D3D12_TEXTURE_COPY_LOCATION copy_dst, copy_src;
-    D3D12_RESOURCE_ALLOCATION_INFO allocation;
-    unsigned int tagged = 0, twice = 0, missing = 0, bad = 0;
-    VkDeviceImageMemoryRequirements image_query;
-    ID3D12CommandAllocator *allocator = NULL;
-    ID3D12GraphicsCommandList *list = NULL;
-    D3D12_RESOURCE_DESC texture_desc, msaa_desc;
-    VkMemoryRequirements2 image_needs;
-    D3D12_HEAP_PROPERTIES properties;
-    D3D12_RESOURCE_BARRIER barrier;
-    VkImageCreateInfo image_info;
-    struct import_heap heap;
-    unsigned char *seen = NULL;
-    const UINT32 *words;
-    LONG allocations;
-    void *address;
-    BOOL done = FALSE;
+    BOOL known;
+    BC250_VKD3D_IMAGE_SURFACE surface;
+    BC250_VKD3D_SURFACE_EQUATION equation;
+};
+
+static void cpu_texture_desc(D3D12_RESOURCE_DESC1 *desc)
+{
+    memset(desc, 0, sizeof(*desc));
+    desc->Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc->Width = CPU_TEXTURE_EDGE;
+    desc->Height = CPU_TEXTURE_EDGE;
+    desc->DepthOrArraySize = 1;
+    desc->MipLevels = 1;
+    desc->Format = DXGI_FORMAT_R8G8B8A8_UINT;
+    desc->SampleDesc.Count = 1;
+    desc->Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc->Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+}
+
+/* 1.12: the byte offset in the image's memory of element (x, y) of level 0, layer 0 of a 2D surface, by the rule of
+ * the ICD's queries (vkd3d_bc250_surface.h): the swizzle block of the element, then the address bits of the
+ * equation in the block (X in bytes), then the pipe and bank XOR in 256-byte units. */
+static UINT64 surface_address_2d(const BC250_VKD3D_IMAGE_SURFACE *s, const BC250_VKD3D_SURFACE_EQUATION *e,
+        UINT32 x, UINT32 y)
+{
+    const BC250_VKD3D_SURFACE_LEVEL *l = &s->Levels[0];
+    const UINT32 source[3] = {(x + l->MipTailX) * s->ElementBytes, y + l->MipTailY, l->MipTailZ};
+    UINT64 block_bytes, row_stride, in_block = 0;
+    UINT32 b, c, bit;
+
+    if (!s->SwizzleMode)
+        return s->SurfaceOffset + l->Offset + ((UINT64)y * l->Pitch + x) * s->ElementBytes;
+    block_bytes = 1ull << e->NumBits;
+    row_stride = (UINT64)(l->Pitch / s->BlockWidth) * block_bytes;
+    for (b = 0; b < e->NumBits; ++b)
+    {
+        for (c = 0, bit = 0; c < BC250_VKD3D_SURFACE_EQUATION_TERMS; ++c)
+        {
+            const BC250_VKD3D_SURFACE_TERM *t = &e->Terms[c][b];
+            if (t->Valid && t->Channel < 3)
+                bit ^= (source[t->Channel] >> t->Index) & 1u;
+        }
+        in_block |= (UINT64)bit << b;
+    }
+    return s->SurfaceOffset + l->MacroBlockOffset + (source[0] / s->ElementBytes / s->BlockWidth) * block_bytes
+            + (source[1] / s->BlockHeight) * row_stride + (in_block ^ ((UINT64)s->TileSwizzle << 8));
+}
+
+/* 1.12: one BC250_VKD3D_FEATURE_SURFACE_EQUATIONS query through QueryAdapterCaps; its Result, or the call's failure. */
+static HRESULT query_surface_equations(const BC250_VKD3D_ENGINE_FUNCS *funcs,
+        const BC250_VKD3D_DEVICE_CREATE_INFO *info, void *data, UINT32 data_size, UINT32 reserved)
+{
+    BC250_VKD3D_FEATURE_QUERY query;
     HRESULT hr;
 
-    memset(&properties, 0, sizeof(properties));
-    properties.Type = D3D12_HEAP_TYPE_CUSTOM;
-    properties.CPUPageProperty = page;
-    properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
-    if (!import_heap_create_properties(ctx, &properties, D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES, wanted,
-            &heap, name))
-    {
-        checkf(FALSE, "%sCreateHeapFromMemory: a CUSTOM %s heap in L0 for buffers and textures", tag, name);
-        return CPU_TEXTURES_FAIL;
-    }
+    memset(&query, 0, sizeof(query));
+    query.Feature = BC250_VKD3D_FEATURE_SURFACE_EQUATIONS;
+    query.DataSize = data_size;
+    query.pData = data;
+    query.Reserved = reserved;
+    hr = funcs->QueryAdapterCaps(info, 1, &query);
+    return FAILED(hr) ? hr : query.Result;
+}
 
-    /* Whether this adapter's optimal images accept the heap's memory type at all. */
+/* 1.12: whether the ICD that the wrapper is in front of has the private query name (a NULL instance). */
+static BOOL icd_has_query(const char *name)
+{
+    return vkw.gipa && vkw.gipa(VK_NULL_HANDLE, name) != NULL;
+}
+
+/* 1.12, for the V16 case: QueryImageSurface of the case's texture and the equation of its answer. An ICD without
+ * bc250GetImageSurface gives E_NOTIMPL, and the case checks no address; one with it must describe the texture,
+ * without DCC, FMASK or HTILE, and give the equation through QueryAdapterCaps. */
+static void cpu_texture_surface(const BC250_VKD3D_ENGINE_FUNCS *funcs, const BC250_VKD3D_DEVICE_CREATE_INFO *info,
+        ID3D12Device *device, struct cpu_texture_surface *out, const char *tag)
+{
+    BC250_VKD3D_SURFACE_EQUATION *equations = NULL;
+    BC250_VKD3D_SURFACE_EQUATIONS data;
+    D3D12_RESOURCE_DESC1 desc;
+    const BC250_VKD3D_IMAGE_SURFACE *s = &out->surface;
+    HRESULT hr;
+
+    memset(out, 0, sizeof(*out));
+    out->surface.Size = sizeof(out->surface);
+    out->surface.Revision = BC250_VKD3D_SURFACE_REVISION;
+    cpu_texture_desc(&desc);
+    hr = funcs->QueryImageSurface(device, &desc, &out->surface);
+    if (!icd_has_query(BC250_IMAGE_SURFACE_QUERY_NAME))
+    {
+        checkf(hr == E_NOTIMPL, "%sQueryImageSurface is E_NOTIMPL: the ICD has no %s (hr %08lx)", tag,
+                BC250_IMAGE_SURFACE_QUERY_NAME, (unsigned long)hr);
+        return;
+    }
+    printf("%ssurface of the texture: hr %08lx, mode %u, type %u, %u bytes per element, equation %u, tile swizzle "
+            "%u, block %ux%ux%u, first mip in tail %u, %u levels, %u slices, metadata %#x, size %llu, offset %llu; "
+            "level 0: pitch %u, height %u, macro block offset %llu, tail (%u, %u, %u)\n", tag, (unsigned long)hr,
+            s->SwizzleMode, s->ResourceType, s->ElementBytes, s->EquationIndex, s->TileSwizzle, s->BlockWidth,
+            s->BlockHeight, s->BlockSlices, s->FirstMipInTail, s->LevelCount, s->SliceCount, s->Metadata,
+            (unsigned long long)s->SurfaceSize, (unsigned long long)s->SurfaceOffset, s->Levels[0].Pitch,
+            s->Levels[0].Height, (unsigned long long)s->Levels[0].MacroBlockOffset, s->Levels[0].MipTailX,
+            s->Levels[0].MipTailY, s->Levels[0].MipTailZ);
+    checkf(hr == S_OK && s->LevelCount == 1 && s->SliceCount == 1 && s->ElementBytes == 4 && !(s->Metadata
+            & (BC250_VKD3D_SURFACE_METADATA_DCC | BC250_VKD3D_SURFACE_METADATA_FMASK
+            | BC250_VKD3D_SURFACE_METADATA_HTILE)),
+            "%sQueryImageSurface describes the texture: one level, one slice, 4-byte elements, no DCC, FMASK or HTILE",
+            tag);
+    if (hr != S_OK)
+        return;
+
+    memset(&data, 0, sizeof(data));
+    data.Revision = BC250_VKD3D_SURFACE_REVISION;
+    hr = query_surface_equations(funcs, info, &data, sizeof(data), 0);
+    if ((hr == S_OK || hr == S_FALSE) && data.Count && (equations = calloc(data.Count, sizeof(*equations))))
+    {
+        data.Capacity = data.Count;
+        data.Equations = equations;
+        hr = query_surface_equations(funcs, info, &data, sizeof(data), 0);
+    }
+    printf("%sequations of the adapter: hr %08lx, %u\n", tag, (unsigned long)hr, data.Count);
+    if (!s->SwizzleMode)
+        out->known = s->EquationIndex == BC250_VKD3D_SURFACE_NO_EQUATION;
+    else if (hr == S_OK && equations && s->EquationIndex < data.Count)
+    {
+        out->equation = equations[s->EquationIndex];
+        out->known = TRUE;
+    }
+    checkf(out->known, "%sthe equations through QueryAdapterCaps (S_OK) include the texture's", tag);
+    free(equations);
+}
+
+/* Whether the adapter's optimal images of the V16 case accept the memory type of heap at all: CPU_TEXTURES_PASS,
+ * CPU_TEXTURES_SKIP after a "SKIP" line, or CPU_TEXTURES_FAIL when the entry point is missing. */
+static enum cpu_textures_result optimal_images_accept(const struct import_ctx *ctx, const struct import_heap *heap,
+        const char *name, const char *tag)
+{
+    PFN_vkGetDeviceImageMemoryRequirements image_requirements;
+    VkDeviceImageMemoryRequirements image_query;
+    VkMemoryRequirements2 image_needs;
+    VkImageCreateInfo image_info;
+
     memset(&image_info, 0, sizeof(image_info));
     image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     image_info.flags = VK_IMAGE_CREATE_ALIAS_BIT;
@@ -2851,17 +3199,60 @@ static enum cpu_textures_result cpu_visible_texture_heap(const struct import_ctx
     if (!image_requirements)
     {
         checkf(FALSE, "%svkGetDeviceImageMemoryRequirements of the engine's VkDevice", tag);
-        goto release;
+        return CPU_TEXTURES_FAIL;
     }
     image_requirements(ctx->vk_device, &image_query, &image_needs);
-    if (!(image_needs.memoryRequirements.memoryTypeBits & (1u << heap.memory_type)))
+    if (!(image_needs.memoryRequirements.memoryTypeBits & (1u << heap->memory_type)))
     {
         printf("%sSKIP %s: optimal images accept memory types %#x, not the heap's type %u (property flags %#x)\n",
-                tag, name, image_needs.memoryRequirements.memoryTypeBits, heap.memory_type,
-                ctx->memory_properties.memoryTypes[heap.memory_type].propertyFlags);
+                tag, name, image_needs.memoryRequirements.memoryTypeBits, heap->memory_type,
+                ctx->memory_properties.memoryTypes[heap->memory_type].propertyFlags);
+        return CPU_TEXTURES_SKIP;
+    }
+    return CPU_TEXTURES_PASS;
+}
+
+static enum cpu_textures_result cpu_visible_texture_heap(const struct import_ctx *ctx, ID3D12CommandQueue *queue,
+        enum wait_mode mode, D3D12_CPU_PAGE_PROPERTY page, ID3D12Resource *src, ID3D12Resource *dst,
+        const struct import_heap *readback, const struct cpu_texture_surface *surface, const char *tag)
+{
+    const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | (page == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+            ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const char *name = page == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK ? "WRITE_BACK" : "WRITE_COMBINE";
+    unsigned int tagged = 0, twice = 0, missing = 0, bad = 0, addressed = 0;
+    ID3D12Resource *texture = NULL, *msaa = NULL;
+    unsigned int failures_before = failures, i;
+    D3D12_TEXTURE_COPY_LOCATION copy_dst, copy_src;
+    D3D12_RESOURCE_ALLOCATION_INFO allocation;
+    ID3D12CommandAllocator *allocator = NULL;
+    ID3D12GraphicsCommandList *list = NULL;
+    D3D12_RESOURCE_DESC texture_desc, msaa_desc;
+    enum cpu_textures_result accepted;
+    D3D12_HEAP_PROPERTIES properties;
+    D3D12_RESOURCE_BARRIER barrier;
+    struct import_heap heap;
+    unsigned char *seen = NULL;
+    const UINT32 *words;
+    LONG allocations;
+    void *address;
+    BOOL done = FALSE;
+    HRESULT hr;
+
+    memset(&properties, 0, sizeof(properties));
+    properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+    properties.CPUPageProperty = page;
+    properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    if (!import_heap_create_properties(ctx, &properties, D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES, wanted,
+            &heap, name))
+    {
+        checkf(FALSE, "%sCreateHeapFromMemory: a CUSTOM %s heap in L0 for buffers and textures", tag, name);
+        return CPU_TEXTURES_FAIL;
+    }
+    if ((accepted = optimal_images_accept(ctx, &heap, name, tag)) != CPU_TEXTURES_PASS)
+    {
         ID3D12Heap_Release(heap.heap);
         ctx->free_memory(ctx->vk_device, heap.memory, NULL);
-        return CPU_TEXTURES_SKIP;
+        return accepted;
     }
 
     memset(&texture_desc, 0, sizeof(texture_desc));
@@ -2931,10 +3322,16 @@ static enum cpu_textures_result cpu_visible_texture_heap(const struct import_ctx
         words = address;
         for (i = 0; i < min(allocation.SizeInBytes, IMPORT_HEAP_SIZE) / sizeof(UINT32); ++i)
         {
+            UINT32 texel;
+
             if ((words[i] & 0xff000000u) != CPU_TEXTURE_TAG || (words[i] & 0xffffffu) >= CPU_TEXTURE_WORDS)
                 continue;
             ++tagged;
-            twice += seen[words[i] & 0xffffffu]++ != 0;
+            texel = words[i] & 0xffffffu;
+            twice += seen[texel]++ != 0;
+            /* 1.12: the word of texel (x, y) is at the address that the ICD's surface and equation give. */
+            addressed += surface->known && surface_address_2d(&surface->surface, &surface->equation,
+                    texel % CPU_TEXTURE_EDGE, texel / CPU_TEXTURE_EDGE) == (UINT64)i * sizeof(UINT32);
         }
         for (i = 0; i < CPU_TEXTURE_WORDS; ++i)
             missing += !seen[i];
@@ -2945,6 +3342,13 @@ static enum cpu_textures_result cpu_visible_texture_heap(const struct import_ctx
             tagged, twice, missing);
     checkf(seen && tagged == CPU_TEXTURE_WORDS && !twice && !missing,
             "%s%s: the heap's memory holds every word of the copy once (the image is in place)", tag, name);
+    if (surface->known)
+    {
+        printf("%s%s: %u of %u words at the address of the surface that QueryImageSurface gave\n", tag, name,
+                addressed, CPU_TEXTURE_WORDS);
+        checkf(addressed == CPU_TEXTURE_WORDS,
+                "%s%s: every word of the copy is at the address of the surface's equation", tag, name);
+    }
     address = NULL;
     if (SUCCEEDED(hr = ctx->funcs->MapHeap(readback->heap, &address)) && address)
     {
@@ -2984,13 +3388,15 @@ release:
     return failures == failures_before ? CPU_TEXTURES_PASS : CPU_TEXTURES_FAIL;
 }
 
-static enum cpu_textures_result cpu_visible_textures(const BC250_VKD3D_ENGINE_FUNCS *funcs, ID3D12Device *device,
-        PFN_vkGetInstanceProcAddr gipa, enum wait_mode mode, const char *tag)
+static enum cpu_textures_result cpu_visible_textures(const BC250_VKD3D_ENGINE_FUNCS *funcs,
+        const BC250_VKD3D_DEVICE_CREATE_INFO *info, ID3D12Device *device, enum wait_mode mode, const char *tag)
 {
     static const D3D12_CPU_PAGE_PROPERTY pages[] = {D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
             D3D12_CPU_PAGE_PROPERTY_WRITE_BACK};
+    const PFN_vkGetInstanceProcAddr gipa = info->GetInstanceProcAddr;
     PFN_vkGetPhysicalDeviceMemoryProperties get_memory_properties;
     unsigned int failures_before = failures, i, skipped = 0;
+    struct cpu_texture_surface surface;
     struct import_heap upload, readback;
     D3D12_COMMAND_QUEUE_DESC queue_desc;
     VkPhysicalDevice vk_physical_device;
@@ -3051,8 +3457,9 @@ static enum cpu_textures_result cpu_visible_textures(const BC250_VKD3D_ENGINE_FU
     checkf(queue && src && dst && address, "%sa DIRECT queue, an UPLOAD buffer of %u distinct words and a READBACK "
             "buffer on imported heaps", tag, CPU_TEXTURE_WORDS);
 
+    cpu_texture_surface(funcs, info, device, &surface, tag);
     for (i = 0; address && i < ARRAYSIZE(pages); ++i)
-        skipped += cpu_visible_texture_heap(&ctx, queue, mode, pages[i], src, dst, &readback, tag)
+        skipped += cpu_visible_texture_heap(&ctx, queue, mode, pages[i], src, dst, &readback, &surface, tag)
                 == CPU_TEXTURES_SKIP;
 
     /* The copies of every heap completed (execute_and_wait), so the buffers and their heaps can go. */
@@ -3074,6 +3481,429 @@ static enum cpu_textures_result cpu_visible_textures(const BC250_VKD3D_ENGINE_FU
     if (failures != failures_before)
         return CPU_TEXTURES_FAIL;
     return skipped ? CPU_TEXTURES_SKIP : CPU_TEXTURES_PASS;
+}
+
+/* 1.12: every field of the engine's equation is that of the canned equation i (vkw). */
+static BOOL equation_is_canned(const BC250_VKD3D_SURFACE_EQUATION *got, UINT32 i)
+{
+    struct bc250_surface_equation e;
+    UINT32 b, c;
+
+    canned_equation(i, &e);
+    if (got->NumBits != e.num_bits || got->Flags != e.flags)
+        return FALSE;
+    for (c = 0; c < BC250_VKD3D_SURFACE_EQUATION_TERMS; ++c)
+    {
+        for (b = 0; b < BC250_VKD3D_SURFACE_EQUATION_BITS; ++b)
+        {
+            if (got->Terms[c][b].Valid != e.terms[c][b].valid || got->Terms[c][b].Channel != e.terms[c][b].channel
+                    || got->Terms[c][b].Index != e.terms[c][b].index || got->Terms[c][b].Reserved)
+                return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* 1.12: every field of the engine's answer is that of the ICD's answer s. */
+static BOOL surface_is(const BC250_VKD3D_IMAGE_SURFACE *got, const struct bc250_image_surface *s)
+{
+    UINT32 i;
+
+    if (got->Size != sizeof(*got) || got->Revision != BC250_VKD3D_SURFACE_REVISION
+            || got->SwizzleMode != s->swizzle_mode || got->ResourceType != s->resource_type
+            || got->ElementBytes != s->bpe || got->ElementWidth != s->element_width
+            || got->ElementHeight != s->element_height || got->EquationIndex != s->equation_index
+            || got->TileSwizzle != s->tile_swizzle || got->BlockWidth != s->block_width
+            || got->BlockHeight != s->block_height || got->BlockSlices != s->block_slices
+            || got->FirstMipInTail != s->first_mip_in_tail || got->LevelCount != s->level_count
+            || got->SliceCount != s->slice_count || got->Metadata != s->metadata
+            || got->SurfaceSize != s->surface_size || got->SliceSize != s->slice_size
+            || got->SurfaceOffset != s->surface_offset)
+        return FALSE;
+    for (i = 0; i < BC250_VKD3D_SURFACE_MAX_LEVELS; ++i)
+    {
+        const BC250_VKD3D_SURFACE_LEVEL *l = &got->Levels[i];
+        const struct bc250_surface_level *m = &s->levels[i];
+
+        if (l->Offset != m->offset || l->MacroBlockOffset != m->macro_block_offset || l->Pitch != m->pitch
+                || l->Height != m->height || l->Depth != m->depth || l->MipTailOffset != m->mip_tail_offset
+                || l->MipTailX != m->mip_tail_x || l->MipTailY != m->mip_tail_y || l->MipTailZ != m->mip_tail_z
+                || l->Reserved)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* 1.12: an answer after a failure: Size and Revision as the caller set them, every other byte 0. */
+static BOOL surface_is_zero(const BC250_VKD3D_IMAGE_SURFACE *got)
+{
+    const BYTE *bytes = (const BYTE *)got;
+    size_t i;
+
+    if (got->Size != sizeof(*got) || got->Revision != BC250_VKD3D_SURFACE_REVISION)
+        return FALSE;
+    for (i = offsetof(BC250_VKD3D_IMAGE_SURFACE, SwizzleMode); i < sizeof(*got); ++i)
+    {
+        if (bytes[i])
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static void surface_prepare(BC250_VKD3D_IMAGE_SURFACE *surface)
+{
+    memset(surface, 0x5e, sizeof(*surface));
+    surface->Size = sizeof(*surface);
+    surface->Revision = BC250_VKD3D_SURFACE_REVISION;
+}
+
+/* 1.12, BC250_VKD3D_FEATURE_SURFACE_EQUATIONS with the canned answers: counts, conversion and refusals. */
+static void surface_equations_canned(const BC250_VKD3D_ENGINE_FUNCS *funcs,
+        const BC250_VKD3D_DEVICE_CREATE_INFO *info, const char *tag)
+{
+    BC250_VKD3D_SURFACE_EQUATION equations[CANNED_EQUATION_COUNT + 1];
+    BC250_VKD3D_SURFACE_EQUATIONS data;
+    BOOL converted, tail_kept;
+    LONG calls;
+    HRESULT hr;
+    UINT32 i;
+
+    memset(&data, 0, sizeof(data));
+    data.Revision = BC250_VKD3D_SURFACE_REVISION;
+    hr = query_surface_equations(funcs, info, &data, sizeof(data), 0);
+    checkf(hr == S_FALSE && data.Count == CANNED_EQUATION_COUNT,
+            "%sSURFACE_EQUATIONS with Capacity 0 -> S_FALSE and Count %u (hr %08lx, Count %u)", tag,
+            CANNED_EQUATION_COUNT, (unsigned long)hr, data.Count);
+
+    memset(equations, 0x5e, sizeof(equations));
+    data.Capacity = 2;
+    data.Count = 0;
+    data.Equations = equations;
+    hr = query_surface_equations(funcs, info, &data, sizeof(data), 0);
+    converted = equation_is_canned(&equations[0], 0) && equation_is_canned(&equations[1], 1);
+    for (i = 0, tail_kept = TRUE; i < sizeof(equations[2]); ++i)
+        tail_kept &= ((const BYTE *)&equations[2])[i] == 0x5e;
+    checkf(hr == S_FALSE && data.Count == CANNED_EQUATION_COUNT && converted && tail_kept,
+            "%sSURFACE_EQUATIONS with Capacity 2 -> S_FALSE, Count %u, two equations as the ICD gave them, the third "
+            "entry untouched", tag, CANNED_EQUATION_COUNT);
+
+    memset(equations, 0x5e, sizeof(equations));
+    data.Capacity = CANNED_EQUATION_COUNT + 1;
+    data.Count = 0;
+    hr = query_surface_equations(funcs, info, &data, sizeof(data), 0);
+    for (i = 0, converted = TRUE; i < CANNED_EQUATION_COUNT; ++i)
+        converted &= equation_is_canned(&equations[i], i);
+    for (i = 0, tail_kept = TRUE; i < sizeof(equations[CANNED_EQUATION_COUNT]); ++i)
+        tail_kept &= ((const BYTE *)&equations[CANNED_EQUATION_COUNT])[i] == 0x5e;
+    checkf(hr == S_OK && data.Count == CANNED_EQUATION_COUNT && converted && tail_kept && vkw.equations_physical_device,
+            "%sSURFACE_EQUATIONS with Capacity %u -> S_OK, every field of every equation as the ICD gave it (flags "
+            "included), the spare entry untouched, the ICD asked with a VkPhysicalDevice", tag,
+            CANNED_EQUATION_COUNT + 1);
+
+    /* Refusals that do not call the ICD. */
+    calls = vkw.equation_calls;
+    data.Capacity = 1;
+    checkf(query_surface_equations(funcs, info, &data, sizeof(data) - 1, 0) == E_INVALIDARG
+            && query_surface_equations(funcs, info, &data, sizeof(data) + 1, 0) == E_INVALIDARG
+            && query_surface_equations(funcs, info, &data, sizeof(data), 1) == E_INVALIDARG
+            && query_surface_equations(funcs, info, NULL, sizeof(data), 0) == E_INVALIDARG,
+            "%sSURFACE_EQUATIONS with another DataSize, a query Reserved or no pData -> E_INVALIDARG", tag);
+    data.Revision = BC250_VKD3D_SURFACE_REVISION + 1;
+    hr = query_surface_equations(funcs, info, &data, sizeof(data), 0);
+    data.Revision = BC250_VKD3D_SURFACE_REVISION;
+    data.Reserved = 1;
+    checkf(hr == E_INVALIDARG && query_surface_equations(funcs, info, &data, sizeof(data), 0) == E_INVALIDARG,
+            "%sSURFACE_EQUATIONS with another Revision or a Reserved -> E_INVALIDARG", tag);
+    data.Reserved = 0;
+    data.Equations = NULL;
+    checkf(query_surface_equations(funcs, info, &data, sizeof(data), 0) == E_INVALIDARG,
+            "%sSURFACE_EQUATIONS with Capacity 1 and no Equations -> E_INVALIDARG", tag);
+    checkf(vkw.equation_calls == calls, "%sthe refusals do not call the ICD", tag);
+
+    /* The ICD has no equations for the adapter. */
+    vkw.equations_result = VK_ERROR_FEATURE_NOT_PRESENT;
+    data.Capacity = 0;
+    data.Count = 7;
+    hr = query_surface_equations(funcs, info, &data, sizeof(data), 0);
+    vkw.equations_result = VK_SUCCESS;
+    checkf(hr == E_NOTIMPL && !data.Count,
+            "%sSURFACE_EQUATIONS when the ICD answers VK_ERROR_FEATURE_NOT_PRESENT -> E_NOTIMPL, Count 0", tag);
+}
+
+/* 1.12, QueryImageSurface with the canned answers: conversion, the image it asks about, refusals. */
+static void image_surface_canned(const BC250_VKD3D_ENGINE_FUNCS *funcs, ID3D12Device *device, const char *tag)
+{
+    static const struct
+    {
+        D3D12_RESOURCE_DIMENSION dimension;
+        UINT32 width, height, depth_or_layers, mips, expected_levels;
+        const char *name;
+    }
+    shapes[] =
+    {
+        {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 256, 256, 1, 3, 3, "2D 256x256, 3 mips"},
+        {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64, 32, 5, 1, 1, "2D array 64x32, 5 layers"},
+        {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 32, 32, 8, 2, 2, "3D 32x32x8, 2 mips"},
+        {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 256, 256, 1, 0, 9, "2D 256x256, the full mip chain"},
+    };
+    struct bc250_image_surface expected;
+    BC250_VKD3D_IMAGE_SURFACE surface;
+    D3D12_RESOURCE_DESC1 desc, bad;
+    LONG created, destroyed, calls;
+    struct vkw_image record;
+    unsigned int i;
+    BOOL found;
+    HRESULT hr;
+
+    for (i = 0; i < ARRAYSIZE(shapes); ++i)
+    {
+        cpu_texture_desc(&desc);
+        desc.Dimension = shapes[i].dimension;
+        desc.Width = shapes[i].width;
+        desc.Height = shapes[i].height;
+        desc.DepthOrArraySize = (UINT16)shapes[i].depth_or_layers;
+        desc.MipLevels = (UINT16)shapes[i].mips;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        surface_prepare(&surface);
+        created = vkw.images_created;
+        destroyed = vkw.images_destroyed;
+        calls = vkw.surface_calls;
+        hr = funcs->QueryImageSurface(device, &desc, &surface);
+        found = vkw_find_image(vkw.surface_image, &record);
+        if (found)
+            canned_surface(&record.info, &expected);
+        checkf(hr == S_OK && found && surface_is(&surface, &expected) && surface.LevelCount == shapes[i].expected_levels,
+                "%sQueryImageSurface of %s -> S_OK, every field as the ICD gave it for the engine's image (hr %08lx, "
+                "%u levels)", tag, shapes[i].name, (unsigned long)hr, surface.LevelCount);
+        checkf(found && record.info.tiling == VK_IMAGE_TILING_OPTIMAL && (record.info.flags & VK_IMAGE_CREATE_ALIAS_BIT)
+                && record.info.samples == VK_SAMPLE_COUNT_1_BIT && record.info.extent.width == shapes[i].width
+                && record.info.extent.height == shapes[i].height && record.info.mipLevels == shapes[i].expected_levels,
+                "%s%s: the ICD was asked about an optimal, aliasable image of the description (compression %s)", tag,
+                shapes[i].name, record.uncompressed ? "disabled" : "not disabled by the create info");
+        checkf(vkw.images_created - created == 1 && vkw.images_destroyed - destroyed == 1
+                && vkw.surface_calls - calls == 1,
+                "%s%s: one image created and destroyed, one ICD call", tag, shapes[i].name);
+    }
+
+    /* Refusals. A Size or Revision the engine does not know: nothing written. */
+    cpu_texture_desc(&desc);
+    calls = vkw.surface_calls;
+    surface_prepare(&surface);
+    surface.Size = sizeof(surface) - 1;
+    hr = funcs->QueryImageSurface(device, &desc, &surface);
+    checkf(hr == E_INVALIDARG && surface.Size == sizeof(surface) - 1 && surface.SwizzleMode == 0x5e5e5e5eu,
+            "%sQueryImageSurface with another Size -> E_INVALIDARG, nothing written", tag);
+    surface_prepare(&surface);
+    surface.Revision = BC250_VKD3D_SURFACE_REVISION + 1;
+    hr = funcs->QueryImageSurface(device, &desc, &surface);
+    checkf(hr == E_INVALIDARG && surface.SwizzleMode == 0x5e5e5e5eu,
+            "%sQueryImageSurface with another Revision -> E_INVALIDARG, nothing written", tag);
+    checkf(funcs->QueryImageSurface(device, &desc, NULL) == E_INVALIDARG,
+            "%sQueryImageSurface without a surface -> E_INVALIDARG", tag);
+    surface_prepare(&surface);
+    hr = funcs->QueryImageSurface(NULL, &desc, &surface);
+    checkf(hr == E_INVALIDARG && surface_is_zero(&surface),
+            "%sQueryImageSurface without a device -> E_INVALIDARG, the answer zero", tag);
+    surface_prepare(&surface);
+    hr = funcs->QueryImageSurface(device, NULL, &surface);
+    checkf(hr == E_INVALIDARG && surface_is_zero(&surface),
+            "%sQueryImageSurface without a description -> E_INVALIDARG, the answer zero", tag);
+    for (i = 0; i < 4; ++i)
+    {
+        static const char *const names[] = {"a buffer", "4 samples", "a depth target", "a depth format"};
+
+        bad = desc;
+        if (!i)
+        {
+            bad.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bad.Width = 65536;
+            bad.Height = 1;
+            bad.Format = DXGI_FORMAT_UNKNOWN;
+            bad.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            bad.Flags = D3D12_RESOURCE_FLAG_NONE;
+        }
+        else if (i == 1)
+        {
+            bad.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            bad.SampleDesc.Count = 4;
+        }
+        else
+        {
+            bad.Format = DXGI_FORMAT_D32_FLOAT;
+            bad.Flags = i == 2 ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE;
+        }
+        surface_prepare(&surface);
+        hr = funcs->QueryImageSurface(device, &bad, &surface);
+        checkf(hr == E_INVALIDARG && surface_is_zero(&surface),
+                "%sQueryImageSurface of %s -> E_INVALIDARG, the answer zero (hr %08lx)", tag, names[i],
+                (unsigned long)hr);
+    }
+    checkf(vkw.surface_calls == calls, "%sthe refusals do not call the ICD", tag);
+
+    /* The ICD gives no surface for the image. */
+    vkw_set_surfaces(VK_ERROR_FEATURE_NOT_PRESENT, VKW_SURFACE_SAME);
+    created = vkw.images_created;
+    destroyed = vkw.images_destroyed;
+    surface_prepare(&surface);
+    hr = funcs->QueryImageSurface(device, &desc, &surface);
+    vkw_set_surfaces(VK_SUCCESS, VKW_SURFACE_SAME);
+    checkf(hr == E_NOTIMPL && surface_is_zero(&surface) && vkw.images_created - created == vkw.images_destroyed - destroyed,
+            "%sQueryImageSurface when the ICD answers VK_ERROR_FEATURE_NOT_PRESENT -> E_NOTIMPL, the answer zero, "
+            "the image destroyed", tag);
+}
+
+/* 1.12, the create-time check of a texture on a CPU-visible borrowed heap, with the canned answers. */
+static enum cpu_textures_result surface_create_check(const struct import_ctx *ctx, const char *tag)
+{
+    static const struct
+    {
+        VkResult result;
+        enum vkw_surface_alter alter;
+        HRESULT expected;
+        const char *name;
+    }
+    cases[] =
+    {
+        {VK_SUCCESS, VKW_SURFACE_SAME, S_OK, "the same surface for the description and the bound image"},
+        {VK_SUCCESS, VKW_SURFACE_DIFFERS, E_INVALIDARG, "a bound image whose surface differs"},
+        {VK_SUCCESS, VKW_SURFACE_DCC, E_INVALIDARG, "a bound image with DCC"},
+        {VK_ERROR_FEATURE_NOT_PRESENT, VKW_SURFACE_SAME, E_INVALIDARG, "no surface from the ICD"},
+        {VK_SUCCESS, VKW_SURFACE_SAME, S_OK, "the same surface again, after the refusals"},
+    };
+    unsigned int failures_before = failures, i;
+    enum cpu_textures_result accepted;
+    D3D12_HEAP_PROPERTIES properties;
+    ID3D12Resource *texture;
+    D3D12_RESOURCE_DESC desc;
+    struct import_heap heap;
+    LONG created, destroyed;
+    HRESULT hr;
+
+    memset(&properties, 0, sizeof(properties));
+    properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+    properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    if (!import_heap_create_properties(ctx, &properties, D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &heap, "WRITE_BACK"))
+    {
+        checkf(FALSE, "%sCreateHeapFromMemory: a CUSTOM WRITE_BACK heap in L0 for buffers and textures", tag);
+        return CPU_TEXTURES_FAIL;
+    }
+    if ((accepted = optimal_images_accept(ctx, &heap, "WRITE_BACK", tag)) != CPU_TEXTURES_PASS)
+    {
+        ID3D12Heap_Release(heap.heap);
+        ctx->free_memory(ctx->vk_device, heap.memory, NULL);
+        return accepted;
+    }
+
+    memset(&desc, 0, sizeof(desc));
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = CPU_TEXTURE_EDGE;
+    desc.Height = CPU_TEXTURE_EDGE;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UINT;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    for (i = 0; i < ARRAYSIZE(cases); ++i)
+    {
+        texture = NULL;
+        vkw_set_surfaces(cases[i].result, cases[i].alter);
+        created = vkw.images_created;
+        destroyed = vkw.images_destroyed;
+        hr = ID3D12Device_CreatePlacedResource(ctx->device, heap.heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, NULL,
+                &IID_ID3D12Resource, (void **)&texture);
+        checkf(hr == cases[i].expected && !texture == FAILED(cases[i].expected),
+                "%sCreatePlacedResource with %s -> %08lx (hr %08lx)", tag, cases[i].name,
+                (unsigned long)cases[i].expected, (unsigned long)hr);
+        if (texture)
+            checkf(!ID3D12Resource_Release(texture), "%s%s: the texture's final Release returns 0", tag, cases[i].name);
+        checkf(vkw.images_created - created == vkw.images_destroyed - destroyed,
+                "%s%s: every image of the create is destroyed again (%ld created, %ld destroyed)", tag, cases[i].name,
+                vkw.images_created - created, vkw.images_destroyed - destroyed);
+    }
+    vkw_set_surfaces(VK_SUCCESS, VKW_SURFACE_SAME);
+    checkf(!ID3D12Heap_Release(heap.heap), "%sthe heap's final Release returns 0", tag);
+    ctx->free_memory(ctx->vk_device, heap.memory, NULL);
+    return failures == failures_before ? CPU_TEXTURES_PASS : CPU_TEXTURES_FAIL;
+}
+
+/* V16 1.12, the surface queries (--surface-queries). The Vulkan wrapper gives canned answers for the ICD's private
+ * queries (vkw.canned_surfaces), so that any adapter runs this; see the comment at the top of the file. */
+static enum cpu_textures_result surface_queries(const BC250_VKD3D_ENGINE_FUNCS *funcs,
+        BC250_VKD3D_DEVICE_CREATE_INFO *info, const char *tag)
+{
+    PFN_vkGetPhysicalDeviceMemoryProperties get_memory_properties;
+    BC250_VKD3D_SURFACE_EQUATIONS data;
+    enum cpu_textures_result result = CPU_TEXTURES_FAIL;
+    VkPhysicalDevice vk_physical_device;
+    ID3D12Device *device = NULL;
+    struct import_ctx ctx;
+    VkInstance vk_instance;
+    UINT32 family = ~0u;
+    BOOL icd_has;
+    HRESULT hr;
+
+    /* The driver's own answer first: E_NOTIMPL without the query, the adapter's equations with it. */
+    info->GetInstanceProcAddr = vkw_GetInstanceProcAddr;
+    vkw.canned_surfaces = FALSE;
+    icd_has = icd_has_query(BC250_SURFACE_EQUATIONS_QUERY_NAME);
+    memset(&data, 0, sizeof(data));
+    data.Revision = BC250_VKD3D_SURFACE_REVISION;
+    hr = query_surface_equations(funcs, info, &data, sizeof(data), 0);
+    printf("%sthe ICD's own %s: %s; SURFACE_EQUATIONS hr %08lx, Count %u\n", tag, BC250_SURFACE_EQUATIONS_QUERY_NAME,
+            icd_has ? "present" : "absent", (unsigned long)hr, data.Count);
+    checkf(icd_has ? (hr == S_FALSE && data.Count) : (hr == E_NOTIMPL && !data.Count),
+            "%sSURFACE_EQUATIONS without the canned answers -> %s", tag,
+            icd_has ? "S_FALSE with the ICD's count" : "E_NOTIMPL, Count 0");
+
+    vkw.canned_surfaces = TRUE;
+    vkw_set_surfaces(VK_SUCCESS, VKW_SURFACE_SAME);
+    surface_equations_canned(funcs, info, tag);
+
+    hr = funcs->CreateDevice(info, &IID_ID3D12Device, (void **)&device);
+    checkf(SUCCEEDED(hr) && device, "%sCreateDevice on the adapter's LUID with the canned answers (hr %08lx)", tag,
+            (unsigned long)hr);
+    print_icd_modules();
+    if (FAILED(hr) || !device)
+        goto done;
+
+    /* While the device lives, QueryAdapterCaps asks the ICD with the device's VkPhysicalDevice. */
+    memset(&ctx, 0, sizeof(ctx));
+    hr = funcs->GetVulkanHandles(device, &vk_instance, &vk_physical_device, &ctx.vk_device, &family);
+    vkw.equations_physical_device = VK_NULL_HANDLE;
+    memset(&data, 0, sizeof(data));
+    data.Revision = BC250_VKD3D_SURFACE_REVISION;
+    checkf(hr == S_OK && query_surface_equations(funcs, info, &data, sizeof(data), 0) == S_FALSE
+            && vkw.equations_physical_device == vk_physical_device,
+            "%sSURFACE_EQUATIONS while the device lives asks the ICD about the device's VkPhysicalDevice", tag);
+
+    image_surface_canned(funcs, device, tag);
+
+    get_memory_properties = hr == S_OK ? (PFN_vkGetPhysicalDeviceMemoryProperties)info->GetInstanceProcAddr(
+            vk_instance, "vkGetPhysicalDeviceMemoryProperties") : NULL;
+    ctx.get_device_proc_addr = hr == S_OK ? (PFN_vkGetDeviceProcAddr)info->GetInstanceProcAddr(vk_instance,
+            "vkGetDeviceProcAddr") : NULL;
+    if (get_memory_properties && ctx.get_device_proc_addr)
+    {
+        ctx.funcs = funcs;
+        ctx.device = device;
+        get_memory_properties(vk_physical_device, &ctx.memory_properties);
+        ctx.allocate_memory = (PFN_vkAllocateMemory)ctx.get_device_proc_addr(ctx.vk_device, "vkAllocateMemory");
+        ctx.free_memory = (PFN_vkFreeMemory)ctx.get_device_proc_addr(ctx.vk_device, "vkFreeMemory");
+    }
+    if (ctx.allocate_memory && ctx.free_memory)
+        result = surface_create_check(&ctx, tag);
+    else
+        checkf(FALSE, "%sthe Vulkan entry points of the engine's device", tag);
+
+    check(ID3D12Device_Release(device) == 0, "device final Release returns 0");
+done:
+    vkw.canned_surfaces = FALSE;
+    if (failures)
+        return CPU_TEXTURES_FAIL;
+    return result;
 }
 
 /* V11: QueryAdapterCaps against CheckFeatureSupport of a device made from the same CreateInfo. Every feature that
@@ -4954,6 +5784,7 @@ int main(int argc, char **argv)
     UINT32 min_fl = 0xb000;
     HMODULE engine, driver;
     BOOL inline_mode = FALSE, hang_mode = FALSE, abi_only = FALSE, linear_mode = FALSE, cpu_textures_mode = FALSE;
+    BOOL surface_mode = FALSE;
     BOOL tail_kept;
     HRESULT hr;
     char full[MAX_PATH];
@@ -4965,7 +5796,7 @@ int main(int argc, char **argv)
     {
         printf("usage: amdgpu_wddm_vkd3d_engine_test <amdgpu_wddm_vkd3d.dll> [adapter substring] [--icd <path>]"
                 " [--fl <hex>] [--abi-only | --inline | --hang | --linear-layouts | --cpu-visible-textures"
-                " | --diagnostics-only <new log file>]\n");
+                " | --surface-queries | --diagnostics-only <new log file>]\n");
         return 2;
     }
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -4986,6 +5817,8 @@ int main(int argc, char **argv)
             linear_mode = TRUE;
         else if (!strcmp(argv[i], "--cpu-visible-textures"))
             cpu_textures_mode = TRUE;
+        else if (!strcmp(argv[i], "--surface-queries"))
+            surface_mode = TRUE;
         else if (!strcmp(argv[i], "--diagnostics-only") && i + 1 < argc)
             diagnostic_log = argv[++i];
         else if (argv[i][0] == '-')
@@ -4996,14 +5829,13 @@ int main(int argc, char **argv)
         else
             filter = argv[i];
     }
-    if ((inline_mode + hang_mode + linear_mode + cpu_textures_mode > 1)
-            || (abi_only && (inline_mode || hang_mode || linear_mode || cpu_textures_mode || diagnostic_log || icd
-                    || filter))
-            || ((linear_mode || cpu_textures_mode) && diagnostic_log))
+    if ((inline_mode + hang_mode + linear_mode + cpu_textures_mode + surface_mode > 1)
+            || (abi_only && (inline_mode || hang_mode || linear_mode || cpu_textures_mode || surface_mode
+                    || diagnostic_log || icd || filter))
+            || ((linear_mode || cpu_textures_mode || surface_mode) && diagnostic_log))
     {
-        printf("FAIL  --inline, --hang, --linear-layouts and --cpu-visible-textures are separate runs; --abi-only cannot "
-                "use GPU or "
-                "diagnostic options\n");
+        printf("FAIL  --inline, --hang, --linear-layouts, --cpu-visible-textures and --surface-queries are separate "
+                "runs; --abi-only cannot use GPU or diagnostic options\n");
         return 2;
     }
     if (diagnostic_log)
@@ -5131,9 +5963,10 @@ int main(int argc, char **argv)
                 && funcs.CreatePartialGraphicsLibrary && funcs.AddRefPartialGraphicsLibrary
                 && funcs.ReleasePartialGraphicsLibrary && funcs.CreateLinkedGraphicsPipeline
                 && (funcs.QueryLinearImageLayouts == NULL) == (k < 11)
-                && (funcs.CreateLinearPlacedResource2 == NULL) == (k < 11),
-                "GetFuncs(1.%u) fills the entries up to 1.%u, the 1.11 entries %s, and reports provider ABI", k, k,
-                k < 11 ? "NULL" : "set");
+                && (funcs.CreateLinearPlacedResource2 == NULL) == (k < 11)
+                && (funcs.QueryImageSurface == NULL) == (k < 12),
+                "GetFuncs(1.%u) fills the entries up to 1.%u, the 1.11 entries %s, the 1.12 entry %s, and reports "
+                "provider ABI", k, k, k < 11 ? "NULL" : "set", k < 12 ? "NULL" : "set");
     }
     /* A 1.10 shell's table ends before QueryLinearImageLayouts; the engine fills that much and no more. */
     memset(&funcs, 0x5e, sizeof(funcs));
@@ -5147,8 +5980,22 @@ int main(int argc, char **argv)
             (unsigned int)BC250_VKD3D_ENGINE_FUNCS_SIZE_1_10);
     memset(&funcs, 0, sizeof(funcs));
     funcs.Size = sizeof(funcs);
-    check(get_funcs(ABI_1_11, &funcs) == S_OK && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2,
-            "GetFuncs(1.11) fills the 1.11 entries; the suites use this table");
+    check(get_funcs(ABI_1_11, &funcs) == S_OK && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
+            && !funcs.QueryImageSurface, "GetFuncs(1.11) fills the 1.11 entries and leaves the 1.12 entry NULL");
+    /* A 1.11 shell's table ends before QueryImageSurface; the engine fills that much and no more. */
+    memset(&funcs, 0x5e, sizeof(funcs));
+    funcs.Size = BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11;
+    check(get_funcs(ABI_1_12, &funcs) == S_OK && funcs.CreateLinearPlacedResource2,
+            "GetFuncs(1.12) with the 1.11 Size");
+    for (k = BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11, tail_kept = TRUE; k < sizeof(funcs); ++k)
+        tail_kept &= ((const BYTE *)&funcs)[k] == 0x5e;
+    checkf(funcs.Size == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 && tail_kept,
+            "GetFuncs(1.12) with the 1.11 Size (%u) writes nothing past it",
+            (unsigned int)BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11);
+    memset(&funcs, 0, sizeof(funcs));
+    funcs.Size = sizeof(funcs);
+    check(get_funcs(ABI_1_12, &funcs) == S_OK && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
+            && funcs.QueryImageSurface, "GetFuncs(1.12) fills the 1.12 entry; the suites use this table");
     if (!funcs.CreateDevice || !funcs.CreateCommandQueue || !funcs.GetVulkanHandles || !funcs.CreateHeapFromMemory
             || !funcs.MapHeap || !funcs.UnmapHeap || !funcs.QueryAdapterCaps || !funcs.QueryLinearImage
             || !funcs.CreateLinearPlacedResource)
@@ -5277,14 +6124,25 @@ int main(int argc, char **argv)
         print_icd_modules();
         if (SUCCEEDED(hr) && device)
         {
-            result = cpu_visible_textures(&funcs, device, info.GetInstanceProcAddr, WAIT_EVENT,
-                    "CPU-visible textures: ");
+            result = cpu_visible_textures(&funcs, &info, device, WAIT_EVENT, "CPU-visible textures: ");
             check(ID3D12Device_Release(device) == 0, "device final Release returns 0");
         }
         if (failures)
             result = CPU_TEXTURES_FAIL;
         /* A SKIP is not a PASS: it has an exit code of its own. */
         printf("CPU-VISIBLE-TEXTURES %s (%u failures)\n", names[result], failures);
+        return result == CPU_TEXTURES_PASS ? 0 : result == CPU_TEXTURES_SKIP ? 4 : 1;
+    }
+    if (surface_mode)
+    {
+        enum cpu_textures_result result;
+        static const char *const names[] = {"PASS", "SKIP", "FAIL"};
+
+        printf("mode: %u-byte CreateInfo, AbiVersion 1.1, THREADED, V16 1.12 surface queries only\n",
+                (unsigned int)sizeof(info));
+        result = surface_queries(&funcs, &info, "surface queries: ");
+        /* A SKIP is not a PASS: it has an exit code of its own. */
+        printf("SURFACE-QUERIES %s (%u failures)\n", names[result], failures);
         return result == CPU_TEXTURES_PASS ? 0 : result == CPU_TEXTURES_SKIP ? 4 : 1;
     }
     if (inline_mode || hang_mode)
