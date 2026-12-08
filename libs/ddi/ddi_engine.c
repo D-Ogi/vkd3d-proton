@@ -604,6 +604,31 @@ static HRESULT bc250_surface_equations(struct vkd3d_adapter_caps *caps, const BC
     return count > data->Capacity ? S_FALSE : S_OK;
 }
 
+/* 1.13, V17: BC250_VKD3D_FEATURE_VRS_CONTRACT (M922 native VRS provenance guard). */
+static HRESULT bc250_vrs_contract(struct vkd3d_adapter_caps *caps, const BC250_VKD3D_FEATURE_QUERY *query)
+{
+    BC250_VKD3D_VRS_CONTRACT value;
+    struct vkd3d_vrs_contract raw;
+    HRESULT hr;
+
+    if (query->Reserved || !query->pData || query->DataSize != sizeof(value))
+        return E_INVALIDARG;
+    if (FAILED(hr = vkd3d_adapter_caps_get_vrs_contract(caps, &raw)))
+        return hr;
+
+    memset(&value, 0, sizeof(value));
+    value.Revision = BC250_VKD3D_VRS_CONTRACT_REVISION;
+    value.NativePipelineShadingRate = raw.native_pipeline_shading_rate;
+    value.NativePrimitiveShadingRate = raw.native_primitive_shading_rate;
+    value.NativeAttachmentShadingRate = raw.native_attachment_shading_rate;
+    value.NonTrivialCombinerOps = raw.non_trivial_combiner_ops;
+    value.ShadingRateImageTileSize = raw.shading_rate_image_tile_size;
+    value.EmulatedVrs = raw.emulated_vrs;
+    value.Reserved = 0u;
+    memcpy(query->pData, &value, sizeof(value));
+    return S_OK;
+}
+
 static HRESULT APIENTRY bc250_query_adapter_caps(const BC250_VKD3D_DEVICE_CREATE_INFO *info, UINT32 count,
         BC250_VKD3D_FEATURE_QUERY *queries)
 {
@@ -654,6 +679,11 @@ static HRESULT APIENTRY bc250_query_adapter_caps(const BC250_VKD3D_DEVICE_CREATE
         if (queries[i].Feature == BC250_VKD3D_FEATURE_SURFACE_EQUATIONS)
         {
             queries[i].Result = bc250_surface_equations(caps, &queries[i]);
+            continue;
+        }
+        if (queries[i].Feature == BC250_VKD3D_FEATURE_VRS_CONTRACT)
+        {
+            queries[i].Result = bc250_vrs_contract(caps, &queries[i]);
             continue;
         }
         queries[i].Result = queries[i].Reserved ? E_INVALIDARG : vkd3d_adapter_caps_check_feature_support(caps,

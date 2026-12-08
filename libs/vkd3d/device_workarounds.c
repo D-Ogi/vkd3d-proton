@@ -778,6 +778,12 @@ bool vkd3d_driver_id_wraps_ssbo_32bit_before_robustness(VkDriverId driver_id)
 
 bool d3d12_device_allow_emulated_vrs_tier_2(struct d3d12_device *device)
 {
+    /* M922: never synthesize emulated VRS Tier 2 on the DDI engine path. */
+    if (device->inline_queues || device->caps_only ||
+            (device->vkd3d_instance && device->vkd3d_instance->private_instance) ||
+            vkd3d_config_is_ddi_embedder())
+        return false;
+
     return (vkd3d_application_feature_override & VKD3D_APPLICATION_FEATURE_RDNA1_COMPATIBILITY) &&
             device->device_info.properties2.properties.vendorID == VKD3D_VENDOR_ID_AMD &&
             device->device_info.vulkan_1_3_properties.minSubgroupSize == 32;

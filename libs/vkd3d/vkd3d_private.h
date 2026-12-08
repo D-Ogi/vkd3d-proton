@@ -8150,6 +8150,7 @@ void vkd3d_instance_apply_application_workarounds(void);
 void vkd3d_instance_deduce_config_flags_from_environment(void);
 /* For the module that embeds libvkd3d (amdgpu_wddm_vkd3d.dll); see device.c. */
 void vkd3d_config_set_embedder_defaults(const char *config);
+bool vkd3d_config_is_ddi_embedder(void);
 /* amdgpu-wddm fork: the VKD3D_CONFIG option table, for the machine profile file (profile_file.c). */
 const struct vkd3d_debug_option *vkd3d_config_get_options(unsigned int *count);
 void vkd3d_instance_apply_global_shader_quirks(void);

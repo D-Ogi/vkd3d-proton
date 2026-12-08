@@ -146,6 +146,7 @@
 #define ABI_1_3 0x00010003u
 #define ABI_1_11 0x0001000bu
 #define ABI_1_12 0x0001000cu
+#define ABI_1_13 0x0001000du
 
 static unsigned int failures;
 
@@ -355,6 +356,9 @@ static struct
     VkSemaphore hold_semaphore;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties queue_family_properties;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties2 queue_family_properties2;
+    PFN_vkEnumerateDeviceExtensionProperties enumerate_device_extensions;
+    BOOL hide_vrs_ext;                  /* strip VK_KHR_fragment_shading_rate from device extensions */
+    BOOL saw_vrs_ext;                   /* observed VK_KHR_fragment_shading_rate on the physical device */
     volatile LONG graphics_queue_cap;   /* nonzero: graphics families report at most this queueCount */
     volatile LONG device_creates;       /* successful vkCreateDevice calls */
     PFN_vkAllocateMemory allocate_memory;
@@ -789,6 +793,54 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkw_GetDeviceProcAddr(VkDevice d
     return vkw_wrap(name, vkw.gdpa(device, name));
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL vkw_EnumerateDeviceExtensionProperties(VkPhysicalDevice physical_device,
+        const char *layer_name, uint32_t *count, VkExtensionProperties *properties)
+{
+    VkExtensionProperties *all = NULL;
+    uint32_t full_count = 0, out_count = 0, i;
+    VkResult vr;
+
+    if (!vkw.enumerate_device_extensions)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!layer_name)
+    {
+        vr = vkw.enumerate_device_extensions(physical_device, NULL, &full_count, NULL);
+        if (vr != VK_SUCCESS)
+            return vr;
+        if (full_count && (all = calloc(full_count, sizeof(*all))))
+        {
+            vr = vkw.enumerate_device_extensions(physical_device, NULL, &full_count, all);
+            if (vr == VK_SUCCESS)
+            {
+                for (i = 0; i < full_count; ++i)
+                {
+                    if (!strcmp(all[i].extensionName, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME))
+                    {
+                        vkw.saw_vrs_ext = TRUE;
+                        if (vkw.hide_vrs_ext)
+                            continue;
+                    }
+                    if (properties && out_count < *count)
+                        properties[out_count] = all[i];
+                    ++out_count;
+                }
+                free(all);
+                if (!properties)
+                {
+                    *count = out_count;
+                    return VK_SUCCESS;
+                }
+                if (out_count > *count)
+                    return VK_INCOMPLETE;
+                *count = out_count;
+                return VK_SUCCESS;
+            }
+            free(all);
+        }
+    }
+    return vkw.enumerate_device_extensions(physical_device, layer_name, count, properties);
+}
+
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkw_GetInstanceProcAddr(VkInstance instance, const char *name)
 {
     PFN_vkVoidFunction real;
@@ -819,6 +871,11 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkw_GetInstanceProcAddr(VkInstan
     {
         vkw.queue_family_properties2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)real;
         return (PFN_vkVoidFunction)vkw_GetPhysicalDeviceQueueFamilyProperties2;
+    }
+    if (!strcmp(name, "vkEnumerateDeviceExtensionProperties"))
+    {
+        vkw.enumerate_device_extensions = (PFN_vkEnumerateDeviceExtensionProperties)real;
+        return (PFN_vkVoidFunction)vkw_EnumerateDeviceExtensionProperties;
     }
     return vkw_wrap(name, real);
 }
@@ -4095,6 +4152,119 @@ static void caps_build(struct caps_table *t, struct caps_index *index)
             + 2 * sizeof(UINT));
 }
 
+/* V17 1.13: BC250_VKD3D_FEATURE_VRS_CONTRACT provenance and M922 override guard. */
+static void vrs_contract_checks(const BC250_VKD3D_ENGINE_FUNCS *funcs, const BC250_VKD3D_DEVICE_CREATE_INFO *base,
+        const char *tag)
+{
+    BC250_VKD3D_DEVICE_CREATE_INFO info = *base;
+    BC250_VKD3D_VRS_CONTRACT c;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6;
+    BC250_VKD3D_FEATURE_QUERY queries[2];
+    char prev_fl[64];
+    DWORD prev_fl_len;
+    HRESULT hr;
+
+    info.Size = sizeof(info);
+    info.AbiVersion = ABI_1_2;
+    info.QueueMode = BC250_VKD3D_QUEUE_MODE_THREADED;
+    info.Services = NULL;
+    info.InstanceMode = BC250_VKD3D_INSTANCE_MODE_PRIVATE;
+    info.GetInstanceProcAddr = vkw_GetInstanceProcAddr;
+
+    /* Invalid DataSize, non-zero Reserved, NULL pData -> E_INVALIDARG. */
+    memset(queries, 0, sizeof(queries));
+    queries[0].Feature = BC250_VKD3D_FEATURE_VRS_CONTRACT;
+    queries[0].DataSize = sizeof(c) - 1;
+    queries[0].pData = &c;
+    queries[1].Feature = BC250_VKD3D_FEATURE_VRS_CONTRACT;
+    queries[1].DataSize = sizeof(c);
+    queries[1].pData = &c;
+    queries[1].Reserved = 1;
+    hr = funcs->QueryAdapterCaps(&info, 2, queries);
+    checkf(hr == S_OK && queries[0].Result == E_INVALIDARG && queries[1].Result == E_INVALIDARG,
+            "%sVRS_CONTRACT bad DataSize / Reserved -> E_INVALIDARG (hr %08lx, q0 %08lx, q1 %08lx)", tag,
+            (unsigned long)hr, (unsigned long)queries[0].Result, (unsigned long)queries[1].Result);
+
+    memset(queries, 0, sizeof(queries));
+    queries[0].Feature = BC250_VKD3D_FEATURE_VRS_CONTRACT;
+    queries[0].DataSize = sizeof(c);
+    queries[0].pData = NULL;
+    queries[1].Feature = BC250_VKD3D_FEATURE_VRS_CONTRACT;
+    queries[1].DataSize = sizeof(c) + 1;
+    queries[1].pData = &c;
+    hr = funcs->QueryAdapterCaps(&info, 2, queries);
+    checkf(hr == S_OK && queries[0].Result == E_INVALIDARG && queries[1].Result == E_INVALIDARG,
+            "%sVRS_CONTRACT NULL pData / oversized DataSize -> E_INVALIDARG (hr %08lx, q0 %08lx, q1 %08lx)", tag,
+            (unsigned long)hr, (unsigned long)queries[0].Result, (unsigned long)queries[1].Result);
+
+    /* Native physical device answer (with real Vulkan extensions). */
+    vkw.hide_vrs_ext = FALSE;
+    vkw.saw_vrs_ext = FALSE;
+    memset(&c, 0xCC, sizeof(c));
+    memset(&o6, 0, sizeof(o6));
+    memset(queries, 0, sizeof(queries));
+    queries[0].Feature = BC250_VKD3D_FEATURE_VRS_CONTRACT;
+    queries[0].DataSize = sizeof(c);
+    queries[0].pData = &c;
+    queries[1].Feature = D3D12_FEATURE_D3D12_OPTIONS6;
+    queries[1].DataSize = sizeof(o6);
+    queries[1].pData = &o6;
+    hr = funcs->QueryAdapterCaps(&info, 2, queries);
+    checkf(hr == S_OK && queries[0].Result == S_OK && queries[1].Result == S_OK
+            && c.Revision == BC250_VKD3D_VRS_CONTRACT_REVISION
+            && c.EmulatedVrs == 0 && c.Reserved == 0
+            && (c.NativePipelineShadingRate != 0) == (vkw.saw_vrs_ext != 0),
+            "%sVRS_CONTRACT native adapter: rev=%u pipe=%u prim=%u attach=%u comb=%u tile=%u emu=%u ext=%u (hr %08lx)",
+            tag, c.Revision, c.NativePipelineShadingRate, c.NativePrimitiveShadingRate,
+            c.NativeAttachmentShadingRate, c.NonTrivialCombinerOps, c.ShadingRateImageTileSize,
+            c.EmulatedVrs, (unsigned int)vkw.saw_vrs_ext, (unsigned long)queries[0].Result);
+
+    /* Simulated non-VRS physical device (M922): strip VK_KHR_fragment_shading_rate. */
+    vkw.hide_vrs_ext = TRUE;
+    memset(&c, 0xCC, sizeof(c));
+    memset(&o6, 0, sizeof(o6));
+    memset(queries, 0, sizeof(queries));
+    queries[0].Feature = BC250_VKD3D_FEATURE_VRS_CONTRACT;
+    queries[0].DataSize = sizeof(c);
+    queries[0].pData = &c;
+    queries[1].Feature = D3D12_FEATURE_D3D12_OPTIONS6;
+    queries[1].DataSize = sizeof(o6);
+    queries[1].pData = &o6;
+    hr = funcs->QueryAdapterCaps(&info, 2, queries);
+    checkf(hr == S_OK && queries[0].Result == S_OK && queries[1].Result == S_OK
+            && c.Revision == BC250_VKD3D_VRS_CONTRACT_REVISION
+            && c.NativePipelineShadingRate == 0 && c.NativePrimitiveShadingRate == 0
+            && c.NativeAttachmentShadingRate == 0 && c.NonTrivialCombinerOps == 0
+            && c.ShadingRateImageTileSize == 0 && c.EmulatedVrs == 0 && c.Reserved == 0
+            && o6.VariableShadingRateTier == D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED,
+            "%sVRS_CONTRACT without VK_KHR_fragment_shading_rate: all native=0, emu=0, o6 tier=%u (q0 %08lx)",
+            tag, (unsigned int)o6.VariableShadingRateTier, (unsigned long)queries[0].Result);
+
+    /* M922 override guard: VKD3D_FEATURE_LEVEL=12_2 cannot forge NativePipelineShadingRate or clear EmulatedVrs. */
+    prev_fl_len = GetEnvironmentVariableA("VKD3D_FEATURE_LEVEL", prev_fl, sizeof(prev_fl));
+    SetEnvironmentVariableA("VKD3D_FEATURE_LEVEL", "12_2");
+    memset(&c, 0xCC, sizeof(c));
+    memset(&o6, 0, sizeof(o6));
+    memset(queries, 0, sizeof(queries));
+    queries[0].Feature = BC250_VKD3D_FEATURE_VRS_CONTRACT;
+    queries[0].DataSize = sizeof(c);
+    queries[0].pData = &c;
+    queries[1].Feature = D3D12_FEATURE_D3D12_OPTIONS6;
+    queries[1].DataSize = sizeof(o6);
+    queries[1].pData = &o6;
+    hr = funcs->QueryAdapterCaps(&info, 2, queries);
+    SetEnvironmentVariableA("VKD3D_FEATURE_LEVEL", prev_fl_len ? prev_fl : NULL);
+    vkw.hide_vrs_ext = FALSE;
+    checkf(hr == S_OK && queries[0].Result == S_OK && queries[1].Result == S_OK
+            && c.Revision == BC250_VKD3D_VRS_CONTRACT_REVISION
+            && c.NativePipelineShadingRate == 0 && c.NativePrimitiveShadingRate == 0
+            && c.NativeAttachmentShadingRate == 0 && c.NonTrivialCombinerOps == 0
+            && c.ShadingRateImageTileSize == 0 && c.EmulatedVrs == 1 && c.Reserved == 0,
+            "%sVRS_CONTRACT with VKD3D_FEATURE_LEVEL=12_2 and no ext: native=0, emu=1 (pipe=%u emu=%u o6=%u q0 %08lx)",
+            tag, c.NativePipelineShadingRate, c.EmulatedVrs, (unsigned int)o6.VariableShadingRateTier,
+            (unsigned long)queries[0].Result);
+}
+
 /* Returns whether every answer was equal. */
 static BOOL adapter_caps_equality(const BC250_VKD3D_ENGINE_FUNCS *funcs, const BC250_VKD3D_DEVICE_CREATE_INFO *info,
         ID3D12Device *device, const char *tag)
@@ -5994,8 +6164,16 @@ int main(int argc, char **argv)
             (unsigned int)BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11);
     memset(&funcs, 0, sizeof(funcs));
     funcs.Size = sizeof(funcs);
-    check(get_funcs(ABI_1_12, &funcs) == S_OK && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
-            && funcs.QueryImageSurface, "GetFuncs(1.12) fills the 1.12 entry; the suites use this table");
+    check(get_funcs(ABI_1_12, &funcs) == S_OK && funcs.AbiVersion == ABI_1_13
+            && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
+            && funcs.QueryImageSurface,
+            "GetFuncs(1.12) stays compatible on ABI 1.13 engine and fills the 1.12 entry");
+    memset(&funcs, 0, sizeof(funcs));
+    funcs.Size = sizeof(funcs);
+    check(get_funcs(ABI_1_13, &funcs) == S_OK && funcs.AbiVersion == ABI_1_13
+            && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
+            && funcs.QueryImageSurface,
+            "GetFuncs(1.13) returns ABI 1.13 and fills the unchanged table; the suites use this table");
     if (!funcs.CreateDevice || !funcs.CreateCommandQueue || !funcs.GetVulkanHandles || !funcs.CreateHeapFromMemory
             || !funcs.MapHeap || !funcs.UnmapHeap || !funcs.QueryAdapterCaps || !funcs.QueryLinearImage
             || !funcs.CreateLinearPlacedResource)
@@ -6168,6 +6346,7 @@ int main(int argc, char **argv)
     else
     {
         instance_isolation(&funcs, &info, FALSE);
+        vrs_contract_checks(&funcs, &info, "VRS 1.13: ");
     }
 
     printf(failures ? "FAILED (%u)\n" : "PASSED\n", failures);

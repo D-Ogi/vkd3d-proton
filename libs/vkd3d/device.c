@@ -620,6 +620,11 @@ void vkd3d_config_set_embedder_defaults(const char *config)
     vkd3d_strlcpy(vkd3d_config_embedder_defaults, sizeof(vkd3d_config_embedder_defaults), config);
 }
 
+bool vkd3d_config_is_ddi_embedder(void)
+{
+    return vkd3d_config_embedder_defaults[0] != '\0';
+}
+
 static void vkd3d_config_flags_init_once(void)
 {
     char config[VKD3D_PATH_MAX];
@@ -10239,6 +10244,7 @@ static void d3d12_device_caps_init_feature_level(struct d3d12_device *device)
             caps->options1.WaveOps && caps->options1.Int64ShaderOps && caps->options2.DepthBoundsTestSupported &&
             caps->options3.CopyQueueTimestampQueriesSupported && caps->options3.CastingFullyTypedFormatSupported &&
             caps->options.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_3 &&
+            caps->options.ResourceHeapTier >= D3D12_RESOURCE_HEAP_TIER_2 &&
             caps->options.ConservativeRasterizationTier >= D3D12_CONSERVATIVE_RASTERIZATION_TIER_3 &&
             caps->options.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_3 &&
             caps->options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1 &&
@@ -12312,6 +12318,39 @@ HRESULT vkd3d_adapter_caps_get_surface_equations(struct vkd3d_adapter_caps *caps
             WARN("%s failed, vr %d.\n", BC250_SURFACE_EQUATIONS_QUERY_NAME, vr);
             return E_FAIL;
     }
+}
+
+HRESULT vkd3d_adapter_caps_get_vrs_contract(struct vkd3d_adapter_caps *caps,
+        struct vkd3d_vrs_contract *contract)
+{
+    const struct vkd3d_physical_device_info *info;
+    struct d3d12_device *device;
+
+    TRACE("caps %p, contract %p.\n", caps, contract);
+
+    if (!caps || !contract)
+        return E_INVALIDARG;
+
+    memset(contract, 0, sizeof(*contract));
+    device = caps->device;
+    info = &device->device_info;
+    if (device->vk_info.KHR_fragment_shading_rate)
+    {
+        contract->native_pipeline_shading_rate =
+                info->fragment_shading_rate_features.pipelineFragmentShadingRate ? 1u : 0u;
+        contract->native_primitive_shading_rate =
+                info->fragment_shading_rate_features.primitiveFragmentShadingRate ? 1u : 0u;
+        contract->native_attachment_shading_rate =
+                info->fragment_shading_rate_features.attachmentFragmentShadingRate ? 1u : 0u;
+        contract->non_trivial_combiner_ops =
+                info->fragment_shading_rate_properties.fragmentShadingRateNonTrivialCombinerOps ? 1u : 0u;
+        if (contract->native_attachment_shading_rate)
+            contract->shading_rate_image_tile_size = d3d12_determine_shading_rate_image_tile_size(device);
+    }
+    contract->emulated_vrs = (!contract->native_pipeline_shading_rate &&
+            device->d3d12_caps.options6.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
+            ? 1u : 0u;
+    return S_OK;
 }
 
 void vkd3d_destroy_adapter_caps(struct vkd3d_adapter_caps *caps)
