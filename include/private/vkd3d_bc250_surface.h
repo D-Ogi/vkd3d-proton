@@ -114,6 +114,14 @@ typedef VkResult (VKAPI_PTR *PFN_bc250_get_surface_equations)(VkPhysicalDevice p
 typedef VkResult (VKAPI_PTR *PFN_bc250_get_image_surface)(VkDevice device, VkImage image,
         struct bc250_image_surface *out);
 
+/* An answer before the query: the revision and size of this contract, everything else zero. */
+static inline void vkd3d_bc250_surface_init(struct bc250_image_surface *surface)
+{
+    memset(surface, 0, sizeof(*surface));
+    surface->revision = BC250_SURFACE_REVISION;
+    surface->size = sizeof(*surface);
+}
+
 /* The create-time check of rule V16 (1.12): a texture on a CPU-visible borrowed heap is the image in place, and the
  * D3D12 runtime finds its bytes with the layout the shell reported for the description, which the shell computed
  * from the surface of the description (described, from an unbound image). */

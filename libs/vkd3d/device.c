@@ -11062,6 +11062,11 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
                 sizeof(struct bc250_pgp_so_pipeline), sizeof(struct bc250_pgp_so_table)) == VK_SUCCESS;
     }
 
+    /* V16 1.12: the surface of an image, for QueryImageSurface and the create-time check of a texture on a
+     * CPU-visible borrowed heap. */
+    device->bc250_get_image_surface = (PFN_bc250_get_image_surface)
+            instance->vk_global_procs.vkGetInstanceProcAddr(VK_NULL_HANDLE, BC250_IMAGE_SURFACE_QUERY_NAME);
+
     if (FAILED(hr = vkd3d_private_store_init(&device->private_store)))
         goto out_free_vk_resources;
 
@@ -12082,6 +12087,46 @@ HRESULT vkd3d_adapter_caps_check_feature_support(struct vkd3d_adapter_caps *caps
     }
 
     return d3d12_device_check_feature_support(caps->device, feature, feature_data, feature_data_size);
+}
+
+HRESULT vkd3d_adapter_caps_get_surface_equations(struct vkd3d_adapter_caps *caps, uint32_t capacity,
+        struct bc250_surface_equation *equations, uint32_t *count)
+{
+    PFN_bc250_get_surface_equations query;
+    struct bc250_surface_equations info;
+    struct d3d12_device *device;
+    VkResult vr;
+
+    TRACE("caps %p, capacity %u, equations %p, count %p.\n", caps, capacity, equations, count);
+
+    if (!count)
+        return E_INVALIDARG;
+    *count = 0;
+    if (!caps || (capacity && !equations))
+        return E_INVALIDARG;
+
+    device = caps->device;
+    if (!(query = (PFN_bc250_get_surface_equations)device->vkd3d_instance->vk_global_procs.vkGetInstanceProcAddr(
+            VK_NULL_HANDLE, BC250_SURFACE_EQUATIONS_QUERY_NAME)))
+        return E_NOTIMPL;
+
+    memset(&info, 0, sizeof(info));
+    info.revision = BC250_SURFACE_REVISION;
+    info.size = sizeof(info);
+    info.capacity = capacity;
+    vr = query(device->vk_physical_device, &info, capacity ? equations : NULL);
+    switch (vr)
+    {
+        case VK_SUCCESS:
+        case VK_INCOMPLETE:
+            *count = info.count;
+            return vr == VK_SUCCESS && info.count <= capacity ? S_OK : S_FALSE;
+        case VK_ERROR_FEATURE_NOT_PRESENT:
+            return E_NOTIMPL;
+        default:
+            WARN("%s failed, vr %d.\n", BC250_SURFACE_EQUATIONS_QUERY_NAME, vr);
+            return E_FAIL;
+    }
 }
 
 void vkd3d_destroy_adapter_caps(struct vkd3d_adapter_caps *caps)

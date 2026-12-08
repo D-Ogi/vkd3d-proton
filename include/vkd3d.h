@@ -166,6 +166,15 @@ HRESULT vkd3d_adapter_caps_check_feature_support(struct vkd3d_adapter_caps *caps
         D3D12_FEATURE feature, void *feature_data, UINT feature_data_size);
 void vkd3d_destroy_adapter_caps(struct vkd3d_adapter_caps *caps);
 
+/* Surfaces of textures on CPU-visible heaps (amdgpu-wddm fork, engine ABI 1.12; rule V16 of
+ * libs/ddi/bc250_vkd3d_engine.h), from the private queries of the hosted ICD (include/private/vkd3d_bc250_surface.h).
+ * The address equations of the adapter: at most capacity of them go to equations, and *count receives the number
+ * the adapter has. S_OK; S_FALSE when *count is larger than capacity; E_NOTIMPL, with *count 0, when the ICD has no
+ * such query or no equations for the adapter; E_INVALIDARG for no count, or no equations for a capacity. */
+struct bc250_surface_equation;
+HRESULT vkd3d_adapter_caps_get_surface_equations(struct vkd3d_adapter_caps *caps, uint32_t capacity,
+        struct bc250_surface_equation *equations, uint32_t *count);
+
 uint32_t vkd3d_get_vk_queue_family_index(ID3D12CommandQueue *queue);
 uint32_t vkd3d_get_vk_queue_index(ID3D12CommandQueue *queue);
 uint32_t vkd3d_get_vk_queue_flags(ID3D12CommandQueue *queue);
@@ -282,6 +291,16 @@ HRESULT vkd3d_create_linear_placed_resource_layouts(ID3D12Device *device, ID3D12
         const D3D12_RESOURCE_DESC1 *desc, D3D12_RESOURCE_STATES initial_state,
         const D3D12_CLEAR_VALUE *optimized_clear_value, REFIID iid, void **resource,
         struct vkd3d_linear_image_info *info, uint32_t layout_count, struct vkd3d_linear_subresource_layout *layouts);
+
+/* The surface of the image that CreatePlacedResource1 of desc (no castable formats) on a CPU-visible borrowed heap
+ * binds (amdgpu-wddm fork, engine ABI 1.12 QueryImageSurface; rule V16), from an image that is created unbound and
+ * destroyed before the call returns. The caller sets surface->revision and surface->size, which must be the
+ * contract's (E_INVALIDARG otherwise, nothing written); on every other failure the rest of *surface is zero.
+ * E_INVALIDARG for a description outside V16 (a buffer, more than one sample, depth or stencil), E_NOTIMPL when the
+ * ICD has no bc250GetImageSurface or gives no surface for the image. */
+struct bc250_image_surface;
+HRESULT vkd3d_query_image_surface(ID3D12Device *device, const D3D12_RESOURCE_DESC1 *desc,
+        struct bc250_image_surface *surface);
 
 ULONG vkd3d_resource_decref(ID3D12Resource *resource);
 ULONG vkd3d_resource_incref(ID3D12Resource *resource);

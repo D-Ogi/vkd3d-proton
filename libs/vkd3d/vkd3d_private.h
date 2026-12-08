@@ -35,6 +35,7 @@
 #include "vkd3d_shader.h"
 #include "vkd3d_pgp_view.h"
 #include "vkd3d_pgp_so.h"
+#include "vkd3d_bc250_surface.h"
 #include "vkd3d_compile_admission.h"
 #include "vkd3d_threads.h"
 #include "vkd3d_platform.h"
@@ -6650,6 +6651,8 @@ struct d3d12_device
     uint32_t bc250_tir_revisions;
     PFN_bc250_cmd_set_pgp_view bc250_cmd_set_pgp_view;
     bool bc250_pgp_so_supported;
+    /* V16 1.12: the hosted ICD's bc250GetImageSurface, or NULL (vkd3d_bc250_surface.h). */
+    PFN_bc250_get_image_surface bc250_get_image_surface;
     LONG refcount;
 
     VkDevice vk_device;

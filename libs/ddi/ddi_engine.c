@@ -15,6 +15,7 @@
 #include "vkd3d_shader.h"
 
 #include "bc250_vkd3d_engine.h"
+#include "vkd3d_bc250_surface.h"
 #include "ddi_cache_policy.h"
 #include "ddi_physical_device.h"
 
@@ -533,6 +534,76 @@ static HRESULT APIENTRY bc250_unmap_heap(void *heap)
     return vkd3d_heap_unmap((ID3D12Heap *)heap);
 }
 
+/* 1.12, V16. The ICD's surface structures (vkd3d_bc250_surface.h) and those of the ABI are two contracts with the
+ * same limits; every field is copied by name, every flag by its meaning. */
+BC250_VKD3D_STATIC_ASSERT(surface_limits, BC250_VKD3D_SURFACE_EQUATION_BITS == BC250_SURFACE_EQUATION_BITS
+        && BC250_VKD3D_SURFACE_EQUATION_TERMS == BC250_SURFACE_EQUATION_TERMS
+        && BC250_VKD3D_SURFACE_MAX_LEVELS == BC250_SURFACE_MAX_LEVELS
+        && BC250_VKD3D_SURFACE_NO_EQUATION == BC250_SURFACE_NO_EQUATION);
+
+static void bc250_surface_equation(const struct bc250_surface_equation *in, BC250_VKD3D_SURFACE_EQUATION *out)
+{
+    UINT32 b, c;
+
+    memset(out, 0, sizeof(*out));
+    out->NumBits = in->num_bits;
+    out->Flags = (in->flags & BC250_SURFACE_EQUATION_STACKED_DEPTH_SLICES)
+            ? BC250_VKD3D_SURFACE_EQUATION_STACKED_DEPTH_SLICES : 0;
+    for (c = 0; c < BC250_VKD3D_SURFACE_EQUATION_TERMS; ++c)
+    {
+        for (b = 0; b < BC250_VKD3D_SURFACE_EQUATION_BITS; ++b)
+        {
+            out->Terms[c][b].Valid = in->terms[c][b].valid;
+            out->Terms[c][b].Channel = in->terms[c][b].channel;
+            out->Terms[c][b].Index = in->terms[c][b].index;
+        }
+    }
+}
+
+static UINT32 bc250_surface_metadata(uint32_t in)
+{
+    return ((in & BC250_SURFACE_METADATA_DCC) ? BC250_VKD3D_SURFACE_METADATA_DCC : 0)
+            | ((in & BC250_SURFACE_METADATA_CMASK) ? BC250_VKD3D_SURFACE_METADATA_CMASK : 0)
+            | ((in & BC250_SURFACE_METADATA_FMASK) ? BC250_VKD3D_SURFACE_METADATA_FMASK : 0)
+            | ((in & BC250_SURFACE_METADATA_HTILE) ? BC250_VKD3D_SURFACE_METADATA_HTILE : 0);
+}
+
+/* 1.12, V16: BC250_VKD3D_FEATURE_SURFACE_EQUATIONS. The ICD is asked for the count first, then for the entries
+ * that fit, so that the engine allocates no more than the adapter has. */
+static HRESULT bc250_surface_equations(struct vkd3d_adapter_caps *caps, const BC250_VKD3D_FEATURE_QUERY *query)
+{
+    BC250_VKD3D_SURFACE_EQUATIONS *data = query->pData;
+    struct bc250_surface_equation *equations;
+    UINT32 count, copied, i;
+    HRESULT hr;
+
+    if (query->Reserved || !data || query->DataSize != sizeof(*data) || data->Revision != BC250_VKD3D_SURFACE_REVISION
+            || data->Reserved || (data->Capacity && !data->Equations))
+        return E_INVALIDARG;
+
+    if (FAILED(hr = vkd3d_adapter_caps_get_surface_equations(caps, 0, NULL, &count)))
+    {
+        data->Count = 0;
+        return hr;
+    }
+    if ((copied = count < data->Capacity ? count : data->Capacity))
+    {
+        if (!(equations = calloc(copied, sizeof(*equations))))
+            return E_OUTOFMEMORY;
+        if (FAILED(hr = vkd3d_adapter_caps_get_surface_equations(caps, copied, equations, &count)))
+        {
+            free(equations);
+            data->Count = 0;
+            return hr;
+        }
+        for (i = 0; i < copied && i < count; ++i)
+            bc250_surface_equation(&equations[i], &data->Equations[i]);
+        free(equations);
+    }
+    data->Count = count;
+    return count > data->Capacity ? S_FALSE : S_OK;
+}
+
 static HRESULT APIENTRY bc250_query_adapter_caps(const BC250_VKD3D_DEVICE_CREATE_INFO *info, UINT32 count,
         BC250_VKD3D_FEATURE_QUERY *queries)
 {
@@ -578,6 +649,11 @@ static HRESULT APIENTRY bc250_query_adapter_caps(const BC250_VKD3D_DEVICE_CREATE
                         D3D12_VIEW_INSTANCING_TIER_2 : D3D12_VIEW_INSTANCING_TIER_NOT_SUPPORTED;
                 memcpy(queries[i].pData, &value, sizeof(value));
             }
+            continue;
+        }
+        if (queries[i].Feature == BC250_VKD3D_FEATURE_SURFACE_EQUATIONS)
+        {
+            queries[i].Result = bc250_surface_equations(caps, &queries[i]);
             continue;
         }
         queries[i].Result = queries[i].Reserved ? E_INVALIDARG : vkd3d_adapter_caps_check_feature_support(caps,
@@ -752,6 +828,57 @@ static HRESULT APIENTRY bc250_create_linear_placed_resource2(void *device, void 
     return hr;
 }
 
+/* 1.12, V16. A Size or Revision the engine does not know: nothing written. Otherwise surface keeps Size and
+ * Revision and is zero on failure. */
+static HRESULT APIENTRY bc250_query_image_surface(void *device, const struct D3D12_RESOURCE_DESC1 *desc,
+        BC250_VKD3D_IMAGE_SURFACE *surface)
+{
+    const size_t first = offsetof(BC250_VKD3D_IMAGE_SURFACE, SwizzleMode);
+    struct bc250_image_surface answer;
+    HRESULT hr;
+    UINT32 i;
+
+    if (!surface || surface->Size != sizeof(*surface) || surface->Revision != BC250_VKD3D_SURFACE_REVISION)
+        return E_INVALIDARG;
+    memset((BYTE *)surface + first, 0, sizeof(*surface) - first);
+    if (!device || !desc)
+        return E_INVALIDARG;
+    vkd3d_bc250_surface_init(&answer);
+    if (FAILED(hr = vkd3d_query_image_surface((ID3D12Device *)device, (const D3D12_RESOURCE_DESC1 *)desc, &answer)))
+        return hr;
+
+    surface->SwizzleMode = answer.swizzle_mode;
+    surface->ResourceType = answer.resource_type;
+    surface->ElementBytes = answer.bpe;
+    surface->ElementWidth = answer.element_width;
+    surface->ElementHeight = answer.element_height;
+    surface->EquationIndex = answer.equation_index;
+    surface->TileSwizzle = answer.tile_swizzle;
+    surface->BlockWidth = answer.block_width;
+    surface->BlockHeight = answer.block_height;
+    surface->BlockSlices = answer.block_slices;
+    surface->FirstMipInTail = answer.first_mip_in_tail;
+    surface->LevelCount = answer.level_count;
+    surface->SliceCount = answer.slice_count;
+    surface->Metadata = bc250_surface_metadata(answer.metadata);
+    surface->SurfaceSize = answer.surface_size;
+    surface->SliceSize = answer.slice_size;
+    surface->SurfaceOffset = answer.surface_offset;
+    for (i = 0; i < BC250_VKD3D_SURFACE_MAX_LEVELS; ++i)
+    {
+        surface->Levels[i].Offset = answer.levels[i].offset;
+        surface->Levels[i].MacroBlockOffset = answer.levels[i].macro_block_offset;
+        surface->Levels[i].Pitch = answer.levels[i].pitch;
+        surface->Levels[i].Height = answer.levels[i].height;
+        surface->Levels[i].Depth = answer.levels[i].depth;
+        surface->Levels[i].MipTailOffset = answer.levels[i].mip_tail_offset;
+        surface->Levels[i].MipTailX = answer.levels[i].mip_tail_x;
+        surface->Levels[i].MipTailY = answer.levels[i].mip_tail_y;
+        surface->Levels[i].MipTailZ = answer.levels[i].mip_tail_z;
+    }
+    return S_OK;
+}
+
 static HRESULT APIENTRY bc250_create_partial_graphics_library(void *device,
         const BC250_VKD3D_PARTIAL_GRAPHICS_DESC *desc, void **library)
 {
@@ -882,6 +1009,8 @@ HRESULT APIENTRY Bc250Vkd3dEngineGetFuncs(UINT32 abiVersion, BC250_VKD3D_ENGINE_
         out.QueryLinearImageLayouts = bc250_query_linear_image_layouts;
         out.CreateLinearPlacedResource2 = bc250_create_linear_placed_resource2;
     }
+    if (minor >= 12)
+        out.QueryImageSurface = bc250_query_image_surface;
     /* Fill at most Size bytes: a 1.0 structure ends before CreateCommandQueue, a 1.1 structure before
      * GetVulkanHandles, a 1.2 structure before QueryLinearImage, and a larger one keeps its zeroed tail. */
     memset(funcs, 0, size);

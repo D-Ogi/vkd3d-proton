@@ -717,15 +717,21 @@ static bool d3d12_device_supports_universal_color_ds_copy(struct d3d12_device *d
     return true;
 }
 
-/* amdgpu-wddm fork: linear_flags is the embedder's request for a linear image (vkd3d.h): VKD3D_RESOURCE_LINEAR_IMAGE,
- * with VKD3D_RESOURCE_LINEAR_SUBRESOURCES for the shape of V15. Without a resource it comes from the caller, with
- * one from the resource's flags, so that sizing and creation cannot disagree. */
+/* amdgpu-wddm fork: request_flags are the resource flags of the embedder's requests that change the create info:
+ * VKD3D_RESOURCE_LINEAR_IMAGE for a linear image (vkd3d.h), with VKD3D_RESOURCE_LINEAR_SUBRESOURCES for the shape
+ * of V15, and VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE for a texture in place on a CPU-visible borrowed heap (V16).
+ * Without a resource they come from the caller, with one from the resource's flags, so that a query and the
+ * creation cannot disagree. */
+#define VKD3D_RESOURCE_CREATE_INFO_REQUESTS (VKD3D_RESOURCE_LINEAR_IMAGE | VKD3D_RESOURCE_LINEAR_SUBRESOURCES \
+        | VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE)
+
 static HRESULT vkd3d_get_image_create_info_tiling(struct d3d12_device *device,
         const D3D12_HEAP_PROPERTIES *heap_properties,
         const D3D12_RESOURCE_DESC1 *desc, struct d3d12_resource *resource,
-        UINT num_castable_formats, const DXGI_FORMAT *castable_formats, uint32_t linear_flags,
+        UINT num_castable_formats, const DXGI_FORMAT *castable_formats, uint32_t request_flags,
         struct vkd3d_image_create_info *create_info)
 {
+    const uint32_t requests = (resource ? resource->flags : request_flags) & VKD3D_RESOURCE_CREATE_INFO_REQUESTS;
     bool linear, subresources;
     VkImageCompressionControlEXT *image_compression_control = &create_info->image_compression_control;
     VkImageAlignmentControlCreateInfoMESA *alignment_control = &create_info->image_alignment_control;
@@ -785,7 +791,7 @@ static HRESULT vkd3d_get_image_create_info_tiling(struct d3d12_device *device,
 
     /* amdgpu-wddm fork (rule V16): the CPU reads and writes the bytes of an image in place through MapHeap; DCC
      * metadata would hold state that those bytes do not show. */
-    if (resource && (resource->flags & VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE))
+    if (requests & VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE)
         disable_compression = true;
 
     /* Can be a performance tweak, or app workaround.
@@ -932,10 +938,8 @@ static HRESULT vkd3d_get_image_create_info_tiling(struct d3d12_device *device,
     image_info->tiling = format->vk_image_tiling;
     image_info->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    if (resource)
-        linear_flags = resource->flags & (VKD3D_RESOURCE_LINEAR_IMAGE | VKD3D_RESOURCE_LINEAR_SUBRESOURCES);
-    linear = !!(linear_flags & VKD3D_RESOURCE_LINEAR_IMAGE);
-    subresources = linear && (linear_flags & VKD3D_RESOURCE_LINEAR_SUBRESOURCES);
+    linear = !!(requests & VKD3D_RESOURCE_LINEAR_IMAGE);
+    subresources = linear && (requests & VKD3D_RESOURCE_LINEAR_SUBRESOURCES);
     if (linear)
     {
         /* V13: one mip level and one layer. V15: the description's own mip count, which must not be clamped, so
@@ -4983,6 +4987,143 @@ HRESULT vkd3d_create_linear_placed_resource_layouts(ID3D12Device *device_iface, 
             optimized_clear_value, iid, resource, info, layout_count, layouts);
 }
 
+/* amdgpu-wddm fork (rule V16): whether a texture of desc on a CPU-visible borrowed heap is the image in place (a
+ * texture of one sample without depth or stencil) or refused; see vkd3d_cpu_visible_texture.h. */
+static bool vkd3d_cpu_visible_texture_in_place(struct d3d12_device *device, const D3D12_RESOURCE_DESC1 *desc)
+{
+    const struct vkd3d_format *format = vkd3d_format_from_d3d12_resource_desc(device, desc, 0);
+    bool depth_stencil = (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            (format && (format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)));
+
+    if (vkd3d_cpu_visible_texture_placement(true, desc->SampleDesc.Count, depth_stencil)
+            == VKD3D_CPU_VISIBLE_TEXTURE_IN_PLACE)
+        return true;
+    WARN("Cannot place a texture of %u samples%s on a CPU-visible borrowed heap.\n",
+            desc->SampleDesc.Count, depth_stencil ? " with depth or stencil" : "");
+    return false;
+}
+
+static HRESULT vkd3d_bc250_surface_result(VkResult vr)
+{
+    if (vr == VK_SUCCESS)
+        return S_OK;
+    if (vr == VK_ERROR_FEATURE_NOT_PRESENT)
+        return E_NOTIMPL;
+    WARN("%s failed, vr %d.\n", BC250_IMAGE_SURFACE_QUERY_NAME, vr);
+    return E_FAIL;
+}
+
+/* amdgpu-wddm fork (rule V16, 1.12): the surface of the image that a texture of desc in place on a CPU-visible
+ * borrowed heap binds, from an image created unbound with that create info and destroyed again. desc is a
+ * resource's description: validated, its mip count and alignment as d3d12_resource_create() set them. The heap
+ * properties are those of every heap that can hold such a texture (CPU-visible, L0); the create info depends on no
+ * other heap property. The ICD has bc250GetImageSurface. */
+static HRESULT vkd3d_image_surface_of_desc(struct d3d12_device *device, const D3D12_RESOURCE_DESC1 *desc,
+        struct bc250_image_surface *surface)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_image_create_info create_info;
+    D3D12_HEAP_PROPERTIES heap_properties;
+    VkImage vk_image;
+    VkResult vr;
+    HRESULT hr;
+
+    memset(&heap_properties, 0, sizeof(heap_properties));
+    heap_properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+    heap_properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    heap_properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    if (FAILED(hr = vkd3d_get_image_create_info_tiling(device, &heap_properties, desc, NULL, 0, NULL,
+            VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE, &create_info)))
+        return hr;
+
+    if ((vr = VK_CALL(vkCreateImage(device->vk_device, &create_info.image_info, NULL, &vk_image))) < 0)
+    {
+        WARN("Failed to create the image of the surface query, vr %d.\n", vr);
+        return hresult_from_vk_result(vr);
+    }
+    vr = device->bc250_get_image_surface(device->vk_device, vk_image, surface);
+    VK_CALL(vkDestroyImage(device->vk_device, vk_image, NULL));
+    return vkd3d_bc250_surface_result(vr);
+}
+
+/* amdgpu-wddm fork: engine ABI 1.12 QueryImageSurface (vkd3d.h). */
+HRESULT vkd3d_query_image_surface(ID3D12Device *device_iface, const D3D12_RESOURCE_DESC1 *desc,
+        struct bc250_image_surface *surface)
+{
+    D3D12_RESOURCE_DESC1 validated_desc;
+    struct d3d12_device *device;
+    HRESULT hr;
+
+    TRACE("device %p, desc %p, surface %p.\n", device_iface, desc, surface);
+
+    if (!surface || surface->revision != BC250_SURFACE_REVISION || surface->size != sizeof(*surface))
+        return E_INVALIDARG;
+    vkd3d_bc250_surface_init(surface);
+    if (!device_iface || !desc || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        return E_INVALIDARG;
+    device = impl_from_ID3D12Device((d3d12_device_iface *)device_iface);
+
+    /* The description as CreatePlacedResource1 makes it the resource's (d3d12_resource_create()). */
+    validated_desc = *desc;
+    if (FAILED(hr = d3d12_resource_validate_desc(&validated_desc, 0, NULL, device)))
+        return hr;
+    if (!vkd3d_cpu_visible_texture_in_place(device, &validated_desc))
+        return E_INVALIDARG;
+    if (!device->bc250_get_image_surface)
+        return E_NOTIMPL;
+    validated_desc.Alignment = d3d12_resource_determine_alignment(device, &validated_desc, 0, NULL);
+    if (!validated_desc.MipLevels)
+        validated_desc.MipLevels = max_miplevel_count(&validated_desc);
+
+    if (FAILED(hr = vkd3d_image_surface_of_desc(device, &validated_desc, surface)))
+        vkd3d_bc250_surface_init(surface);
+    return hr;
+}
+
+/* amdgpu-wddm fork (rule V16, 1.12): the create-time check. A texture in place on a CPU-visible borrowed heap must
+ * be the surface that QueryImageSurface gives for its description, because the shell reported the layout of that
+ * surface to the D3D12 runtime, and must hold no DCC, FMASK or HTILE (vkd3d_bc250_surface.h). An ICD without
+ * bc250GetImageSurface gives nothing to compare, and the shell then reported no layout. */
+static HRESULT d3d12_resource_check_cpu_visible_surface(struct d3d12_device *device,
+        const struct d3d12_resource *resource)
+{
+    struct bc250_image_surface described, bound;
+    HRESULT hr;
+
+    if (!device->bc250_get_image_surface)
+        return S_OK;
+
+    vkd3d_bc250_surface_init(&described);
+    vkd3d_bc250_surface_init(&bound);
+    if (FAILED(hr = vkd3d_image_surface_of_desc(device, &resource->desc, &described)))
+    {
+        WARN("No surface for the description of a texture on a CPU-visible heap, hr %#x.\n", (int)hr);
+        return E_INVALIDARG;
+    }
+    if (FAILED(hr = vkd3d_bc250_surface_result(device->bc250_get_image_surface(device->vk_device,
+            resource->res.vk_image, &bound))))
+    {
+        WARN("No surface for the image of a texture on a CPU-visible heap, hr %#x.\n", (int)hr);
+        return E_INVALIDARG;
+    }
+
+    switch (vkd3d_bc250_surface_check(&described, &bound))
+    {
+        case VKD3D_BC250_SURFACE_SAME:
+            return S_OK;
+        case VKD3D_BC250_SURFACE_METADATA:
+            WARN("The image of a texture on a CPU-visible heap has metadata %#x.\n", bound.metadata);
+            return E_INVALIDARG;
+        case VKD3D_BC250_SURFACE_DIFFERS:
+        default:
+            WARN("The image of a texture on a CPU-visible heap is not the surface of its description: mode %u/%u, "
+                    "tile swizzle %u/%u, size %#"PRIx64"/%#"PRIx64", offset %#"PRIx64"/%#"PRIx64".\n",
+                    bound.swizzle_mode, described.swizzle_mode, bound.tile_swizzle, described.tile_swizzle,
+                    bound.surface_size, described.surface_size, bound.surface_offset, described.surface_offset);
+            return E_INVALIDARG;
+    }
+}
+
 static HRESULT d3d12_resource_create_placed_flags(struct d3d12_device *device, uint32_t extra_flags,
         const D3D12_RESOURCE_DESC1 *desc,
         struct d3d12_heap *heap, uint64_t heap_offset, D3D12_RESOURCE_STATES initial_state,
@@ -5008,17 +5149,8 @@ static HRESULT d3d12_resource_create_placed_flags(struct d3d12_device *device, u
     if (d3d12_heap_is_borrowed(heap) && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
             is_cpu_accessible_heap(&heap->desc.Properties))
     {
-        const struct vkd3d_format *format = vkd3d_format_from_d3d12_resource_desc(device, desc, 0);
-        bool depth_stencil = (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
-                (format && (format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)));
-
-        if (vkd3d_cpu_visible_texture_placement(true, desc->SampleDesc.Count, depth_stencil)
-                != VKD3D_CPU_VISIBLE_TEXTURE_IN_PLACE)
-        {
-            WARN("Cannot place a texture of %u samples%s on a CPU-visible borrowed heap.\n",
-                    desc->SampleDesc.Count, depth_stencil ? " with depth or stencil" : "");
+        if (!vkd3d_cpu_visible_texture_in_place(device, desc))
             return E_INVALIDARG;
-        }
         extra_flags |= VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE;
     }
 
@@ -5099,6 +5231,10 @@ static HRESULT d3d12_resource_create_placed_flags(struct d3d12_device *device, u
             hr = E_INVALIDARG;
             goto fail;
         }
+
+        if ((object->flags & VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE) &&
+                FAILED(hr = d3d12_resource_check_cpu_visible_surface(device, object)))
+            goto fail;
 
         /* For SMALL_RESOURCE_PLACEMENT when we have workaround active,
          * verify that application did in fact check alignment requirements.
