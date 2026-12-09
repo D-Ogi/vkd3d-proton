@@ -234,44 +234,59 @@ bool vkd3d_get_linux_kernel_version(uint32_t *major, uint32_t *minor, uint32_t *
 }
 
 static enum vkd3d_application_engine_class get_engine_version_from_exe(
-        const WCHAR *path, uint32_t *major, uint32_t *minor, uint32_t *patch)
+        const WCHAR *path, uint32_t *major, uint32_t *minor, uint32_t *patch, bool known_unreal_engine)
 {
     enum vkd3d_application_engine_class engine_class = VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
     VS_FIXEDFILEINFO *fi;
     DWORD *translation;
-    char buf[64];
-    void *block;
+    const void *block;
+    WCHAR buf[64], *s;
+    HMODULE hmod;
+    HGLOBAL hmem;
+    HRSRC hrsrc;
     UINT size;
-    char *s;
 
-    if (!(size = GetFileVersionInfoSizeW(path, NULL)))
+    if (!(hmod = LoadLibraryExW(path, NULL, LOAD_LIBRARY_AS_DATAFILE)))
         return VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
-    if (!(block = malloc(size)))
-        return VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
-    if (!GetFileVersionInfoW(path, 0, size, block))
+
+    if (!(hrsrc = FindResourceW(hmod, MAKEINTRESOURCEW(VS_VERSION_INFO), (LPCWSTR)RT_VERSION)) ||
+        !(hmem = LoadResource(hmod, hrsrc)) ||
+        !(block = LockResource(hmem)))
         goto done;
 
-    if (!VerQueryValueA(block, "\\", (void **)&fi, &size) || size != sizeof(VS_FIXEDFILEINFO))
-        goto done;
-    if (!VerQueryValueA(block, "\\VarFileInfo\\Translation", (void **)&translation, &size) || size != 4)
+    if (!VerQueryValueW(block, L"\\", (void **)&fi, &size) || size != sizeof(VS_FIXEDFILEINFO))
         goto done;
 
-    sprintf(buf, "\\StringFileInfo\\%08lx\\InternalName", MAKELONG(HIWORD(*translation), LOWORD(*translation)));
-    if (VerQueryValueA(block, buf, (void **)&s, &size))
+    if (known_unreal_engine)
     {
-        TRACE("InternalName: %s\n", s);
-        if (!strcmp(s, "UnrealEngine"))
+        /* Some UE games customize their string metadata, but retain the engine's numeric product version.
+         * Only accept known engine major versions, since games can also use their own product version. */
+        if (HIWORD(fi->dwProductVersionMS) == 4 || HIWORD(fi->dwProductVersionMS) == 5)
+            engine_class = VKD3D_APPLICATION_ENGINE_CLASS_UNREAL_ENGINE;
+        goto done;
+    }
+
+    if (!VerQueryValueW(block, L"\\VarFileInfo\\Translation", (void **)&translation, &size) || size != 4)
+        goto done;
+
+    swprintf(buf, ARRAY_SIZE(buf), L"\\StringFileInfo\\%08lx\\InternalName",
+            MAKELONG(HIWORD(*translation), LOWORD(*translation)));
+    if (VerQueryValueW(block, buf, (void **)&s, &size))
+    {
+        TRACE("InternalName: %s\n", debugstr_w(s));
+        if (!wcscmp(s, L"UnrealEngine"))
         {
             engine_class = VKD3D_APPLICATION_ENGINE_CLASS_UNREAL_ENGINE;
             goto done;
         }
     }
 
-    sprintf(buf, "\\StringFileInfo\\%08lx\\ProductName", MAKELONG(HIWORD(*translation), LOWORD(*translation)));
-    if (VerQueryValueA(block, buf, (void **)&s, &size))
+    swprintf(buf, ARRAY_SIZE(buf), L"\\StringFileInfo\\%08lx\\ProductName",
+            MAKELONG(HIWORD(*translation), LOWORD(*translation)));
+    if (VerQueryValueW(block, buf, (void **)&s, &size))
     {
-        TRACE("ProductName: %s\n", s);
-        if (!strcmp(s, "UnrealEngine") || !strcmp(s, "Unreal Engine"))
+        TRACE("ProductName: %s\n", debugstr_w(s));
+        if (!wcscmp(s, L"UnrealEngine") || !wcscmp(s, L"Unreal Engine"))
             engine_class = VKD3D_APPLICATION_ENGINE_CLASS_UNREAL_ENGINE;
     }
 
@@ -282,7 +297,7 @@ done:
         *minor = LOWORD(fi->dwProductVersionMS);
         *patch = HIWORD(fi->dwProductVersionLS);
     }
-    free(block);
+    FreeLibrary(hmod);
     return engine_class;
 }
 
@@ -291,29 +306,31 @@ static enum vkd3d_application_engine_class vkd3d_get_engine_version_paths(WCHAR 
         uint32_t *major, uint32_t *minor, uint32_t *patch)
 {
     enum vkd3d_application_engine_class engine_class;
+    const WCHAR *name;
     HMODULE ntdll;
     DWORD size;
 
+    *major = *minor = *patch = 0;
     size = GetModuleFileNameW(NULL, exe_path, (DWORD)cch);
     if (!size || size >= cch)
         return VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
     /* The version resource of the executable itself is the first and best answer. Every probe
      * below starts from a new engine_class, so a match here must return now, or the
      * CrashReportClient.exe probe overwrites it. */
-    if ((engine_class = get_engine_version_from_exe(exe_path, major, minor, patch)))
+    if ((engine_class = get_engine_version_from_exe(exe_path, major, minor, patch, false)))
         return engine_class;
     PathCchRemoveFileSpec(exe_path, cch);
 
     if (FAILED(PathCchCombineEx(path, cch, exe_path,
             L"..\\..\\..\\Engine\\Binaries\\Win64\\CrashReportClient.exe", PATHCCH_ALLOW_LONG_PATHS)))
         return VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
-    if ((engine_class = get_engine_version_from_exe(path, major, minor, patch)))
+    if ((engine_class = get_engine_version_from_exe(path, major, minor, patch, false)))
         return engine_class;
 
     if (FAILED(PathCchCombineEx(path, cch, exe_path,
             L"..\\..\\..\\Engine\\Binaries\\Win64\\UnrealCEFSubProcess.exe", PATHCCH_ALLOW_LONG_PATHS)))
         return VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
-    if ((engine_class = get_engine_version_from_exe(path, major, minor, patch)))
+    if ((engine_class = get_engine_version_from_exe(path, major, minor, patch, false)))
         return engine_class;
 
     if ((ntdll = GetModuleHandleA("ntdll.dll")))
@@ -331,7 +348,7 @@ static enum vkd3d_application_engine_class vkd3d_get_engine_version_paths(WCHAR 
         {
             size = (DWORD)cch;
             if (QueryFullProcessImageNameW(parent, 0, path, &size))
-                engine_class = get_engine_version_from_exe(path, major, minor, patch);
+                engine_class = get_engine_version_from_exe(path, major, minor, patch, false);
             CloseHandle(parent);
             if (engine_class)
                 return engine_class;
@@ -357,9 +374,27 @@ static enum vkd3d_application_engine_class vkd3d_get_engine_version_paths(WCHAR 
             L"..\\..\\Content\\Paks", PATHCCH_ALLOW_LONG_PATHS)))
         return VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
 
-    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES
-               ? VKD3D_APPLICATION_ENGINE_CLASS_UNREAL_ENGINE
-               : VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
+    engine_class = GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES
+            ? VKD3D_APPLICATION_ENGINE_CLASS_UNREAL_ENGINE
+            : VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
+
+    /* Keep the metadata checks above authoritative. If only the filesystem layout or executable name
+     * identifies UE, try the game's numeric product version as a last resort. */
+    GetModuleFileNameW(NULL, path, ARRAY_SIZE(path));
+    if ((name = wcsrchr(path, L'\\')))
+        ++name;
+    else if ((name = wcsrchr(path, L'/')))
+        ++name;
+    else
+        name = path;
+
+    if (engine_class == VKD3D_APPLICATION_ENGINE_CLASS_UNREAL_ENGINE || wcsstr(name, L"Win64-Shipping.exe"))
+    {
+        get_engine_version_from_exe(path, major, minor, patch, true);
+        return VKD3D_APPLICATION_ENGINE_CLASS_UNREAL_ENGINE;
+    }
+
+    return VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN;
 }
 
 enum vkd3d_application_engine_class vkd3d_get_engine_version(uint32_t *major, uint32_t *minor, uint32_t *patch)
