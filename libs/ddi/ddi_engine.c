@@ -217,20 +217,25 @@ static BOOL bc250_prepare_cache_directory(void)
 /* A command signature that changes state needs device generated commands. Without them vkd3d-proton
  * creates the signature and ExecuteIndirect then executes nothing; a driver has to refuse the signature.
  * workgraphs: the device reports work graphs tier 1.0 and takes the VK_EXT_descriptor_heap path, which work graphs
- * need (the option sets WORKGRAPHS and DESCRIPTOR_HEAP; d3d12_device_supports_workgraphs). The options only enable
- * the extension and the feature. vkd3d_bindless_state_init_heap() still decides from the physical device, and an ICD
- * without the extension or its limits gets the earlier path and work graphs tier NOT_SUPPORTED. The shader
- * interface key includes the path (vkd3d_compute_shader_interface_key), so a disk cache from the earlier path is not
- * used. The work graph meta pipelines are created at every CreateDevice of a device that has work graphs. */
+ * need (d3d12_device_supports_workgraphs). The options only enable the extension and the feature.
+ * vkd3d_bindless_state_init_heap() still decides from the physical device, and an ICD without the extension or its
+ * limits gets the earlier path and work graphs tier NOT_SUPPORTED. The shader interface key includes the path
+ * (vkd3d_compute_shader_interface_key), so a disk cache from the earlier path is not used. The work graph meta
+ * pipelines are created at every CreateDevice of a device that has work graphs.
+ * no_default_heap_robustness: DDI 0102+ requires MaxSamplerDescriptorHeapSize >= 4000 (OPTIONS19), or d3d12core.dll
+ * fails D3D12CreateDevice with DXGI_ERROR_DRIVER_INTERNAL_ERROR. Enabling DESCRIPTOR_HEAP_ROBUSTNESS by default in
+ * the descriptor heap path triggers dxil-spirv's 2047 sampler index clamp and forces MaxSamplerDescriptorHeapSize
+ * down to 2048 (d3d12_device_get_max_descriptor_heap_size). */
 static BOOL CALLBACK bc250_set_config_defaults(PINIT_ONCE once, void *param, void **context)
 {
     (void)once;
     (void)param;
     (void)context;
     if (bc250_prepare_cache_directory())
-        vkd3d_config_set_embedder_defaults("workgraphs,fail_unsupported_state_template");
+        vkd3d_config_set_embedder_defaults("workgraphs,fail_unsupported_state_template,no_default_heap_robustness");
     else
-        vkd3d_config_set_embedder_defaults("workgraphs,pipeline_library_app_cache,fail_unsupported_state_template");
+        vkd3d_config_set_embedder_defaults(
+                "workgraphs,pipeline_library_app_cache,fail_unsupported_state_template,no_default_heap_robustness");
     return TRUE;
 }
 

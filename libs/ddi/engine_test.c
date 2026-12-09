@@ -4023,7 +4023,7 @@ static UINT32 next_format(UINT32 format)
 
 struct caps_index
 {
-    unsigned int options, levels, model, root_signature, options5;
+    unsigned int options, levels, model, root_signature, options5, options16, options19;
 };
 
 static void caps_build(struct caps_table *t, struct caps_index *index)
@@ -4130,10 +4130,10 @@ static void caps_build(struct caps_table *t, struct caps_index *index)
     CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS13, D3D12_FEATURE_DATA_D3D12_OPTIONS13);
     CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS14, D3D12_FEATURE_DATA_D3D12_OPTIONS14);
     CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS15, D3D12_FEATURE_DATA_D3D12_OPTIONS15);
-    CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16);
+    index->options16 = CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS16, D3D12_FEATURE_DATA_D3D12_OPTIONS16);
     CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS17, D3D12_FEATURE_DATA_D3D12_OPTIONS17);
     CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS18, D3D12_FEATURE_DATA_D3D12_OPTIONS18);
-    CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS19, D3D12_FEATURE_DATA_D3D12_OPTIONS19);
+    index->options19 = CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS19, D3D12_FEATURE_DATA_D3D12_OPTIONS19);
     CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS20, D3D12_FEATURE_DATA_D3D12_OPTIONS20);
     CAPS_OUT(t, D3D12_FEATURE_D3D12_OPTIONS21, D3D12_FEATURE_DATA_D3D12_OPTIONS21);
     caps_add(t, TEST_FEATURE_TIGHT_ALIGNMENT, "D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT (54)", NULL, sizeof(UINT32));
@@ -4271,6 +4271,8 @@ static BOOL adapter_caps_equality(const BC250_VKD3D_ENGINE_FUNCS *funcs, const B
 {
     static BC250_VKD3D_FEATURE_QUERY queries[CAPS_MAX];
     static HRESULT device_hr[CAPS_MAX];
+    const D3D12_FEATURE_DATA_D3D12_OPTIONS19 *options19;
+    const D3D12_FEATURE_DATA_D3D12_OPTIONS16 *options16;
     const D3D12_FEATURE_DATA_D3D12_OPTIONS5 *options5;
     const D3D12_FEATURE_DATA_D3D12_OPTIONS *options;
     unsigned int i, j, differ, first, answered = 0, all_differ = 0;
@@ -4325,15 +4327,55 @@ static BOOL adapter_caps_equality(const BC250_VKD3D_ENGINE_FUNCS *funcs, const B
 
     options = (const D3D12_FEATURE_DATA_D3D12_OPTIONS *)caps_query.data[index.options];
     options5 = (const D3D12_FEATURE_DATA_D3D12_OPTIONS5 *)caps_query.data[index.options5];
+    options16 = (const D3D12_FEATURE_DATA_D3D12_OPTIONS16 *)caps_query.data[index.options16];
+    options19 = (const D3D12_FEATURE_DATA_D3D12_OPTIONS19 *)caps_query.data[index.options19];
     printf("%sQueryAdapterCaps: MaxSupportedFeatureLevel %x HighestShaderModel %x RootSignature %x "
-            "ResourceBindingTier %u TiledResourcesTier %u ResourceHeapTier %u RaytracingTier %u\n", tag,
+            "ResourceBindingTier %u TiledResourcesTier %u ResourceHeapTier %u RaytracingTier %u "
+            "GPUUploadHeap %u MaxSamplerHeap %u/%u MaxViewHeap %u\n", tag,
             (unsigned int)((const D3D12_FEATURE_DATA_FEATURE_LEVELS *)caps_query.data[index.levels])
                     ->MaxSupportedFeatureLevel,
             (unsigned int)((const D3D12_FEATURE_DATA_SHADER_MODEL *)caps_query.data[index.model])->HighestShaderModel,
             (unsigned int)((const D3D12_FEATURE_DATA_ROOT_SIGNATURE *)caps_query.data[index.root_signature])
                     ->HighestVersion,
             (unsigned int)options->ResourceBindingTier, (unsigned int)options->TiledResourcesTier,
-            (unsigned int)options->ResourceHeapTier, (unsigned int)options5->RaytracingTier);
+            (unsigned int)options->ResourceHeapTier, (unsigned int)options5->RaytracingTier,
+            (unsigned int)options16->GPUUploadHeapSupported,
+            (unsigned int)options19->MaxSamplerDescriptorHeapSize,
+            (unsigned int)options19->MaxSamplerDescriptorHeapSizeWithStaticSamplers,
+            (unsigned int)options19->MaxViewDescriptorHeapSize);
+    checkf(queries[index.options19].Result == S_OK
+            && options19->MaxSamplerDescriptorHeapSizeWithStaticSamplers >= 2048u
+            && options19->MaxViewDescriptorHeapSize >= 1000000u,
+            "%sDDI 0102 OPTIONS19 static-sampler/view heap limits meet 2048/1000000 minima "
+            "(sampler=%u static=%u view=%u hr %08lx)", tag,
+            (unsigned int)options19->MaxSamplerDescriptorHeapSize,
+            (unsigned int)options19->MaxSamplerDescriptorHeapSizeWithStaticSamplers,
+            (unsigned int)options19->MaxViewDescriptorHeapSize,
+            (unsigned long)queries[index.options19].Result);
+    /* DDI 0102 requires MaxSamplerDescriptorHeapSize >= 4000. On UMA / ReBAR adapters (GPUUploadHeapSupported == TRUE,
+     * including BC-250), default embedder config must not enable DESCRIPTOR_HEAP_ROBUSTNESS and drop this to 2048.
+     * Small-BAR host adapters without GPU upload heaps stay at 2048 on the descriptor heap path. */
+    if (options16->GPUUploadHeapSupported || options19->MaxSamplerDescriptorHeapSize >= 4000u)
+    {
+        checkf(queries[index.options19].Result == S_OK
+                && options19->MaxSamplerDescriptorHeapSize >= 4000u
+                && options19->MaxSamplerDescriptorHeapSizeWithStaticSamplers >= 2048u
+                && options19->MaxViewDescriptorHeapSize >= 1000000u,
+                "%sDDI 0102 OPTIONS19 descriptor heap limits meet minima 4000/2048/1000000 "
+                "(sampler=%u static=%u view=%u hr %08lx)", tag,
+                (unsigned int)options19->MaxSamplerDescriptorHeapSize,
+                (unsigned int)options19->MaxSamplerDescriptorHeapSizeWithStaticSamplers,
+                (unsigned int)options19->MaxViewDescriptorHeapSize,
+                (unsigned long)queries[index.options19].Result);
+    }
+    else
+    {
+        printf("SKIP  %sDDI 0102 OPTIONS19 MaxSamplerDescriptorHeapSize >= 4000: adapter has GPUUploadHeapSupported=0 "
+                "(small-BAR host; measured sampler=%u static=%u view=%u)\n", tag,
+                (unsigned int)options19->MaxSamplerDescriptorHeapSize,
+                (unsigned int)options19->MaxSamplerDescriptorHeapSizeWithStaticSamplers,
+                (unsigned int)options19->MaxViewDescriptorHeapSize);
+    }
     return !all_differ;
 }
 
