@@ -11,6 +11,7 @@
 #include "../../tests/shaders/tessellation/headers/nop_hs.h"
 #include "../../tests/shaders/tessellation/headers/control_point_phase_hs.h"
 #include "../../tests/shaders/tessellation/headers/nop_hs_null_dxil.h"
+#include "engine_test_gbv_heap_cs.h"
 
 static unsigned int failures;
 
@@ -196,6 +197,130 @@ static int check_files(int argc, char **argv)
     return errors ? 1 : 0;
 }
 
+/* Verify an SM 6.6 shader that uses both an unbounded SRV table in the D3D12 OS-reserved register
+ * space 0xFFFFFFFF (used by Debug Layer GBV) and ResourceDescriptorHeap (global heap sentinel
+ * (UINT32_MAX, UINT32_MAX, UINT32_MAX)). Placing the unbounded space=0xFFFFFFFF table ahead of the
+ * global heap binding in interface_info.bindings ensures dxil_resource_is_in_range() cannot match
+ * the global heap query against the GBV table. */
+static void check_os_reserved_space_global_heap(void)
+{
+    static const struct vkd3d_shader_resource_binding bindings[] = {
+        {
+            .type = VKD3D_SHADER_DESCRIPTOR_TYPE_SRV,
+            .register_space = UINT32_MAX,
+            .register_index = 0,
+            .register_count = VKD3D_SHADER_DESCRIPTOR_RANGE_UNBOUNDED,
+            .descriptor_table = 0,
+            .descriptor_offset = 0,
+            .shader_visibility = VKD3D_SHADER_VISIBILITY_ALL,
+            .flags = VKD3D_SHADER_BINDING_FLAG_BINDLESS | VKD3D_SHADER_BINDING_FLAG_BUFFER,
+            .binding = { .set = 5, .binding = 10 },
+        },
+        {
+            .type = VKD3D_SHADER_DESCRIPTOR_TYPE_SRV,
+            .register_space = UINT32_MAX,
+            .register_index = UINT32_MAX,
+            .register_count = UINT32_MAX,
+            .shader_visibility = VKD3D_SHADER_VISIBILITY_ALL,
+            .flags = VKD3D_SHADER_BINDING_FLAG_BINDLESS | VKD3D_SHADER_BINDING_FLAG_BUFFER,
+            .binding = { .set = 1, .binding = 0 },
+        },
+        {
+            .type = VKD3D_SHADER_DESCRIPTOR_TYPE_UAV,
+            .register_space = 0,
+            .register_index = 0,
+            .register_count = 1,
+            .shader_visibility = VKD3D_SHADER_VISIBILITY_ALL,
+            .flags = VKD3D_SHADER_BINDING_FLAG_BUFFER,
+            .binding = { .set = 2, .binding = 3 },
+        },
+    };
+    struct vkd3d_shader_interface_info interface_info = {0};
+    struct vkd3d_shader_compile_arguments arguments = {0};
+    struct vkd3d_shader_code input = {0}, output = {0};
+    bool has_gbv_set = false, has_heap_set = false, has_uav_set = false;
+    uint32_t var_ids[32] = {0}, var_sets[32] = {0}, var_bindings[32] = {0};
+    bool var_has_set[32] = {0}, var_has_binding[32] = {0};
+    size_t num_vars = 0, word_count, i;
+    const uint32_t *words;
+    int result;
+
+    interface_info.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    interface_info.descriptor_tables.offset = 0;
+    interface_info.descriptor_tables.count = 1;
+    interface_info.bindings = bindings;
+    interface_info.binding_count = sizeof(bindings) / sizeof(bindings[0]);
+    arguments.target = VKD3D_SHADER_TARGET_SPIRV_VULKAN_1_0;
+    input.code = sm66_gbv_heap_code_dxil;
+    input.size = sizeof(sm66_gbv_heap_code_dxil);
+
+    result = vkd3d_shader_compile_dxbc(&input, &output, NULL, 0, &interface_info, &arguments);
+    CHECK(result == VKD3D_OK, "SM 6.6 GBV+heap compile failed: result %d.\n", result);
+    if (result == VKD3D_OK && output.code && output.size >= 5 * sizeof(uint32_t) && (output.size % 4) == 0)
+    {
+        words = (const uint32_t *)output.code;
+        word_count = output.size / 4;
+        CHECK(words[0] == 0x07230203u, "SM 6.6 GBV+heap: invalid SPIR-V magic.\n");
+
+        for (i = 5; i < word_count;)
+        {
+            uint32_t wc = words[i] >> 16;
+            uint32_t op = words[i] & 0xffffu;
+            if (!wc || i + wc > word_count)
+                break;
+            if (op == 71u /* OpDecorate */ && wc == 4 &&
+                    (words[i + 2] == 34u /* DescriptorSet */ || words[i + 2] == 33u /* Binding */))
+            {
+                uint32_t id = words[i + 1];
+                size_t slot = num_vars, k;
+                for (k = 0; k < num_vars; ++k)
+                {
+                    if (var_ids[k] == id)
+                    {
+                        slot = k;
+                        break;
+                    }
+                }
+                if (slot == num_vars && num_vars < 32)
+                    var_ids[num_vars++] = id;
+                if (slot < 32)
+                {
+                    if (words[i + 2] == 34u)
+                    {
+                        var_sets[slot] = words[i + 3];
+                        var_has_set[slot] = true;
+                    }
+                    else
+                    {
+                        var_bindings[slot] = words[i + 3];
+                        var_has_binding[slot] = true;
+                    }
+                }
+            }
+            i += wc;
+        }
+
+        for (i = 0; i < num_vars; ++i)
+        {
+            if (!var_has_set[i] || !var_has_binding[i])
+                continue;
+            if (var_sets[i] == 5u && var_bindings[i] == 10u)
+                has_gbv_set = true;
+            if (var_sets[i] == 1u && var_bindings[i] == 0u)
+                has_heap_set = true;
+            if (var_sets[i] == 2u && var_bindings[i] == 3u)
+                has_uav_set = true;
+        }
+
+        CHECK(has_gbv_set, "SM 6.6 GBV+heap: missing GBV space=0xFFFFFFFF binding (set=5, binding=10).\n");
+        CHECK(has_heap_set, "SM 6.6 GBV+heap: missing global ResourceDescriptorHeap binding (set=1, binding=0).\n");
+        CHECK(has_uav_set, "SM 6.6 GBV+heap: missing UAV binding (set=2, binding=3).\n");
+        printf("SM 6.6 GBV+heap coexistence: result=%d bytes=%zu gbv=%u heap=%u uav=%u\n",
+                result, output.size, has_gbv_set, has_heap_set, has_uav_set);
+    }
+    vkd3d_shader_free_shader_code(&output);
+}
+
 int main(int argc, char **argv)
 {
     const uint32_t malformed[4] = {0};
@@ -206,6 +331,7 @@ int main(int argc, char **argv)
 
     check_builtin_quirks();
     check_dxil_part_hash();
+    check_os_reserved_space_global_heap();
 
     check_fixture(nop_hs_null_code_dxil, sizeof(nop_hs_null_code_dxil), 0);
     check_fixture(control_point_phase_hs_code_dxil, sizeof(control_point_phase_hs_code_dxil), 1);

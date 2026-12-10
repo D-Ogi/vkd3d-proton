@@ -105,8 +105,11 @@ static bool dxil_resource_is_in_range(const struct vkd3d_shader_resource_binding
     uint32_t available_bindings;
     bool is_inside_range;
 
-    if (vkd3d_shader_resource_binding_is_global_heap(binding) && dxil_resource_is_global_heap(d3d_binding))
-        return true;
+    /* Global-heap sentinel (UINT32_MAX, UINT32_MAX, UINT32_MAX) must only match another global-heap
+     * sentinel; otherwise an SM 6.6 heap query would falsely match an unbounded table in the
+     * OS-reserved register space 0xFFFFFFFF (used by D3D12 Debug Layer GBV). */
+    if (vkd3d_shader_resource_binding_is_global_heap(binding) || dxil_resource_is_global_heap(d3d_binding))
+        return vkd3d_shader_resource_binding_is_global_heap(binding) && dxil_resource_is_global_heap(d3d_binding);
 
     if (binding->register_space != d3d_binding->register_space)
         return false;
