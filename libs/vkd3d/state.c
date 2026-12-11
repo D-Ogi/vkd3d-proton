@@ -5312,6 +5312,14 @@ static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_s
             graphics->ms_desc.alphaToCoverageEnable = VK_FALSE;
     }
 
+    /* VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766 forbids Bresenham lines
+     * with alphaToCoverageEnable, alphaToOneEnable, or sampleShadingEnable. Fall back to
+     * DEFAULT_EXT (which still enables DX10 diamond-exit on RADV). */
+    if (graphics->rs_line_info.lineRasterizationMode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT &&
+            (graphics->ms_desc.alphaToCoverageEnable || graphics->ms_desc.alphaToOneEnable ||
+             graphics->ms_desc.sampleShadingEnable))
+        graphics->rs_line_info.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT;
+
     if (!(geometry_meta & VKD3D_SHADER_META_FLAG_POINT_MODE_TESSELLATION))
     {
         if ((geometry_meta & VKD3D_SHADER_META_FLAG_EMITS_TRIANGLES) &&
@@ -8098,6 +8106,10 @@ HRESULT d3d12_partial_graphics_libraries_link(struct d3d12_pipeline_state *state
         if (part->subsets & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)
         {
             const struct d3d12_graphics_pipeline_state *fixed = &parts[i]->source->graphics;
+            if (fixed->ms_desc.sampleShadingEnable)
+                state->graphics.ms_desc.sampleShadingEnable = VK_TRUE;
+            if (fixed->ms_desc.alphaToOneEnable)
+                state->graphics.ms_desc.alphaToOneEnable = VK_TRUE;
             if (parts[i]->tir_outputs &&
                     (unsigned int)fixed->ms_desc.rasterizationSamples != state->graphics.partial_fixed_forced_samples)
                 return E_INVALIDARG;

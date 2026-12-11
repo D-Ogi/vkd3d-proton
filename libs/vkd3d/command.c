@@ -9425,7 +9425,12 @@ static void d3d12_command_list_update_dynamic_state(struct d3d12_command_list *l
     if (dyn_state->dirty_flags & VKD3D_DYNAMIC_STATE_PARTIAL_LINE)
     {
         const struct d3d12_graphics_pipeline_state *graphics = &list->state->graphics;
-        VK_CALL(vkCmdSetLineRasterizationModeEXT(list->cmd.vk_command_buffer, graphics->rs_line_info.lineRasterizationMode));
+        VkLineRasterizationModeEXT line_mode = graphics->rs_line_info.lineRasterizationMode;
+        if (line_mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT &&
+                (graphics->ms_desc.alphaToCoverageEnable || graphics->ms_desc.alphaToOneEnable ||
+                 graphics->ms_desc.sampleShadingEnable))
+            line_mode = VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT;
+        VK_CALL(vkCmdSetLineRasterizationModeEXT(list->cmd.vk_command_buffer, line_mode));
         VK_CALL(vkCmdSetLineWidth(list->cmd.vk_command_buffer, graphics->rs_desc.lineWidth));
     }
 
