@@ -26,6 +26,7 @@
 #include "vkd3d_shader_diagnostics.h"
 #include "vkd3d_pipeline_link.h"
 #include "vkd3d_tir.h"
+#include "vkd3d_blend_no_alpha.h"
 #include "vkd3d_rasterizer_discard.h"
 #include <stdio.h>
 
@@ -4214,6 +4215,15 @@ static enum VkBlendFactor vk_blend_factor_from_d3d12(D3D12_BLEND blend)
     }
 }
 
+static enum VkBlendFactor vk_blend_factor_from_d3d12_no_alpha(D3D12_BLEND blend, bool is_alpha)
+{
+    return vkd3d_blend_factor_rewrite_no_alpha(vk_blend_factor_from_d3d12(blend), is_alpha);
+}
+
+STATIC_ASSERT(VKD3D_DXGI_FORMAT_B8G8R8X8_UNORM == DXGI_FORMAT_B8G8R8X8_UNORM);
+STATIC_ASSERT(VKD3D_DXGI_FORMAT_B8G8R8X8_TYPELESS == DXGI_FORMAT_B8G8R8X8_TYPELESS);
+STATIC_ASSERT(VKD3D_DXGI_FORMAT_B8G8R8X8_UNORM_SRGB == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
+
 static enum VkBlendOp vk_blend_op_from_d3d12(D3D12_BLEND_OP op)
 {
     switch (op)
@@ -4255,6 +4265,15 @@ static void blend_attachment_from_d3d12(struct d3d12_device *device, struct VkPi
             vk_desc->dstColorBlendFactor = vk_blend_factor_from_d3d12_a8(d3d12_desc->DestBlendAlpha);
             vk_desc->srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
             vk_desc->dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        }
+        else if (format && vkd3d_dxgi_format_is_no_alpha_bgra(format->dxgi_format))
+        {
+            /* B8G8R8X8_* maps to VK_FORMAT_B8G8R8A8_*, so rewrite destination-alpha blend factors
+             * as if destination alpha were 1.0 without clearing VK_COLOR_COMPONENT_A_BIT. */
+            vk_desc->srcColorBlendFactor = vk_blend_factor_from_d3d12_no_alpha(d3d12_desc->SrcBlend, false);
+            vk_desc->dstColorBlendFactor = vk_blend_factor_from_d3d12_no_alpha(d3d12_desc->DestBlend, false);
+            vk_desc->srcAlphaBlendFactor = vk_blend_factor_from_d3d12_no_alpha(d3d12_desc->SrcBlendAlpha, true);
+            vk_desc->dstAlphaBlendFactor = vk_blend_factor_from_d3d12_no_alpha(d3d12_desc->DestBlendAlpha, true);
         }
     }
     else

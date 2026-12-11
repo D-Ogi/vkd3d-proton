@@ -62,3 +62,10 @@ amdgpu_wddm_vkd3d_rasterizer_discard_test = executable('amdgpu_wddm_vkd3d_raster
   include_directories : vkd3d_private_includes,
   install             : false)
 test('ddi-rasterizer-discard', amdgpu_wddm_vkd3d_rasterizer_discard_test, timeout : 30)
+
+# The B8G8R8X8_* blend factor rewrite rule (vkd3d_blend_no_alpha.h, BD-457); no GPU, no device.
+amdgpu_wddm_vkd3d_blend_no_alpha_test = executable('amdgpu_wddm_vkd3d_blend_no_alpha_test',
+  'blend_no_alpha_test.c',
+  include_directories : vkd3d_private_includes,
+  install             : false)
+test('ddi-blend-no-alpha', amdgpu_wddm_vkd3d_blend_no_alpha_test, timeout : 30)
