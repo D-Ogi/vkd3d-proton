@@ -20,6 +20,7 @@
 
 #include "vkd3d_private.h"
 #include "vkd3d_tir.h"
+#include "vkd3d_predicated_transfers.h"
 #include "vkd3d_sonames.h"
 #include "vkd3d_descriptor_debug.h"
 #include "vkd3d_timestamp_profiler.h"
@@ -11243,6 +11244,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
         device->bc250_pgp_so_supported = query && query(device->vk_physical_device, BC250_PGP_SO_REVISION,
                 sizeof(struct bc250_pgp_so_pipeline), sizeof(struct bc250_pgp_so_table)) == VK_SUCCESS;
     }
+
+    device->bc250_predicated_transfers_supported = bc250_predicated_transfers_query_supported(
+            instance->vk_global_procs.vkGetInstanceProcAddr, device->vk_physical_device);
 
     /* V16 1.12: the surface of an image, for QueryImageSurface and the create-time check of a texture on a
      * CPU-visible borrowed heap. */

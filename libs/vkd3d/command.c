@@ -20,6 +20,7 @@
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #include "vkd3d_private.h"
+#include "vkd3d_predicated_transfers.h"
 #include "vkd3d_d3dkmt.h"
 #include "vkd3d_swapchain_factory.h"
 #include "vkd3d_descriptor_debug.h"
@@ -2620,9 +2621,15 @@ void d3d12_command_list_mark_out_of_memory(struct d3d12_command_list *list, cons
     list->is_out_of_memory = true;
 }
 
+static inline bool d3d12_command_list_is_predicated(const struct d3d12_command_list *list)
+{
+    return list->predication.va != 0;
+}
+
 static void d3d12_command_list_update_conditional_rendering_state(struct d3d12_command_list *list, bool end)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    struct bc250_predicated_transfers_begin_info pred_transfers;
     VkConditionalRenderingBeginInfoEXT begin_info;
 
     if (!list->predication.enabled_on_command_buffer)
@@ -2644,6 +2651,15 @@ static void d3d12_command_list_update_conditional_rendering_state(struct d3d12_c
         begin_info.buffer = list->predication.vk_buffer;
         begin_info.offset = list->predication.vk_buffer_offset;
         begin_info.flags = 0;
+
+        if (list->device->bc250_predicated_transfers_supported)
+        {
+            pred_transfers.sType = BC250_STRUCTURE_TYPE_PREDICATED_TRANSFERS;
+            pred_transfers.pNext = NULL;
+            pred_transfers.revision = BC250_PREDICATED_TRANSFERS_REVISION;
+            pred_transfers.flags = BC250_PREDICATED_TRANSFERS_ENABLE_BIT;
+            begin_info.pNext = &pred_transfers;
+        }
 
         VK_CALL(vkCmdBeginConditionalRenderingEXT(list->cmd.vk_command_buffer, &begin_info));
         list->predication.current_enabled = true;
@@ -4973,7 +4989,7 @@ static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, 
         final_layouts[0] = attachment_info.imageLayout;
     }
 
-    if ((clear_op = !rect_count))
+    if ((clear_op = !rect_count && !d3d12_command_list_is_predicated(list)))
     {
         if (clear_aspects & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT))
             attachment_info.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -5087,7 +5103,10 @@ static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, 
 
     if (load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
     {
+        /* Conditional rendering must not straddle vkCmdBeginRendering / vkCmdEndRendering. */
+        d3d12_command_list_update_conditional_rendering_state(list, true);
         VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
+        d3d12_command_list_update_conditional_rendering_state(list, false);
 
         if (!clear_op)
         {
@@ -5095,7 +5114,9 @@ static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, 
                     clear_aspects, clear_value, rect_count, rects);
         }
 
+        d3d12_command_list_update_conditional_rendering_state(list, true);
         VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
+        d3d12_command_list_update_conditional_rendering_state(list, false);
         d3d12_command_list_sync_tiler_renderpass_writes(list, &rendering_info);
     }
 
@@ -11273,6 +11294,7 @@ static void d3d12_command_list_copy_image(struct d3d12_command_list *list,
     VkCopyImageInfo2 copy_info;
     VkViewport viewport;
     uint32_t src_index;
+    bool is_predicated;
     unsigned int i;
     bool unified;
     HRESULT hr;
@@ -11376,14 +11398,16 @@ static void d3d12_command_list_copy_image(struct d3d12_command_list *list,
             goto cleanup;
         }
 
+        is_predicated = d3d12_command_list_is_predicated(list);
+
         memset(&attachment_info, 0, sizeof(attachment_info));
         attachment_info.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         attachment_info.imageView = dst_view->vk_image_view;
         attachment_info.imageLayout = barrier.dst.layout;
-        attachment_info.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachment_info.loadOp = is_predicated ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         attachment_info.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
-        if (pipeline_info.needs_stencil_mask)
+        if (pipeline_info.needs_stencil_mask && !is_predicated)
             attachment_info.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 
         memset(&rendering_info, 0, sizeof(rendering_info));
@@ -11447,13 +11471,24 @@ static void d3d12_command_list_copy_image(struct d3d12_command_list *list,
         }
 
         d3d12_command_list_debug_mark_begin_region(list, "CopyRenderPass");
+        d3d12_command_list_update_conditional_rendering_state(list, true);
         VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
+        d3d12_command_list_update_conditional_rendering_state(list, false);
         VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_info.vk_pipeline));
         VK_CALL(vkCmdSetViewport(list->cmd.vk_command_buffer, 0, 1, &viewport));
         VK_CALL(vkCmdSetScissor(list->cmd.vk_command_buffer, 0, 1, &rendering_info.renderArea));
 
         if (pipeline_info.needs_stencil_mask)
         {
+            if (is_predicated)
+            {
+                VkClearAttachment clear_att = { 0 };
+                VkClearRect clear_rect = { 0 };
+                clear_att.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+                clear_rect.rect = rendering_info.renderArea;
+                clear_rect.layerCount = rendering_info.layerCount;
+                VK_CALL(vkCmdClearAttachments(list->cmd.vk_command_buffer, 1, &clear_att, 1, &clear_rect));
+            }
             for (i = 0; i < 8; i++)
             {
                 push_args.bit_mask = 1u << i;
@@ -11472,7 +11507,9 @@ static void d3d12_command_list_copy_image(struct d3d12_command_list *list,
             VK_CALL(vkCmdDraw(list->cmd.vk_command_buffer, 3, region->dstSubresource.layerCount, 0, 0));
         }
 
+        d3d12_command_list_update_conditional_rendering_state(list, true);
         VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
+        d3d12_command_list_update_conditional_rendering_state(list, false);
         d3d12_command_list_debug_mark_end_region(list);
 
 cleanup:
@@ -11784,8 +11821,9 @@ static bool d3d12_command_list_init_copy_texture_region(struct d3d12_command_lis
     }
 
     /* If we don't have to do UNDEFINED -> GENERAL, we can avoid useless barriers by pretending
-     * we're not doing full damage copies. */
-    if (d3d12_device_supports_unified_layouts(list->device) && !d3d12_resource_may_alias_other_resources(dst_resource))
+     * we're not doing full damage copies. Predicated copies must never discard destination contents. */
+    if (d3d12_command_list_is_predicated(list) ||
+            (d3d12_device_supports_unified_layouts(list->device) && !d3d12_resource_may_alias_other_resources(dst_resource)))
     {
         out->writes_full_resource = false;
         out->writes_full_subresource = false;
@@ -12559,7 +12597,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
          * - Same aspect image copies are not subject to maint10 properties. */
     }
 
-    d3d12_command_list_track_resource_usage(list, dst_resource, !d3d12_resource_may_alias_other_resources(dst_resource));
+    d3d12_command_list_track_resource_usage(list, dst_resource,
+            d3d12_command_list_is_predicated(list) || !d3d12_resource_may_alias_other_resources(dst_resource));
     d3d12_command_list_track_resource_usage(list, src_resource, true);
 
     d3d12_command_list_end_current_render_pass(list, false);
@@ -12647,7 +12686,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
                     vk_image_copy.srcSubresource.aspectMask = src_resource->format->vk_aspect_mask;
                 }
 
-                writes_full_subresource = d3d12_resource_may_alias_other_resources(dst_resource);
+                writes_full_subresource = !d3d12_command_list_is_predicated(list) &&
+                        d3d12_resource_may_alias_other_resources(dst_resource);
 
                 /* CopyResource() always copies all subresources, so we can safely discard the dst_resource contents. */
                 d3d12_command_list_barrier_batch_init(&barriers);
@@ -13421,6 +13461,19 @@ enum vkd3d_resolve_image_path d3d12_command_list_select_resolve_path(struct d3d1
         }
     }
 
+    if (d3d12_command_list_is_predicated(list))
+    {
+        /* Render-pass resolve attachments are not affected by conditional rendering.
+         * On ICDs without predicated-transfer support, also avoid DIRECT when dst allows shader/RT writes. */
+        if (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_ATTACHMENT)
+            path = VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE;
+        else if (path == VKD3D_RESOLVE_IMAGE_PATH_DIRECT &&
+                !list->device->bc250_predicated_transfers_supported &&
+                (dst_resource->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+            path = VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE;
+    }
+
     if (dst_resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     {
         /* Use the compute path if we need to use a pipeline anyway, or if
@@ -13486,11 +13539,15 @@ static void d3d12_get_resolve_barrier_for_dst_resource(struct d3d12_resource *re
             /* Depth attachment resolves always happen in COLOR_ATTACHMENT / COLOR_ATTACHMENT_WRITE. */
             resolve_stages = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
             resolve_access = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            if (!post_resolve && path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE)
+                resolve_access |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
         }
         else
         {
             resolve_stages = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
             resolve_access = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            if (!post_resolve && path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE)
+                resolve_access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
         }
     }
 
@@ -13830,6 +13887,7 @@ cleanup_compute:
         {
             const VkImageResolve2 *region = &regions[i];
             uint32_t src_index;
+            bool is_predicated;
             bool use_heap;
 
             rendering_info.renderArea.offset.x = region->dstOffset.x;
@@ -13898,6 +13956,8 @@ cleanup_compute:
                 }
             }
 
+            is_predicated = d3d12_command_list_is_predicated(list);
+
             if (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_ATTACHMENT)
             {
                 attachment_info.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -13920,13 +13980,15 @@ cleanup_compute:
                     return;
                 }
 
-                attachment_info.loadOp = resolve_pipeline_info.needs_stencil_mask
-                        ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                attachment_info.loadOp = is_predicated ? VK_ATTACHMENT_LOAD_OP_LOAD
+                        : (resolve_pipeline_info.needs_stencil_mask ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE);
                 attachment_info.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                 attachment_info.imageView = dst_view->vk_image_view;
             }
 
+            d3d12_command_list_update_conditional_rendering_state(list, true);
             VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
+            d3d12_command_list_update_conditional_rendering_state(list, false);
 
             if (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE)
             {
@@ -13969,6 +14031,15 @@ cleanup_compute:
 
                 if (resolve_pipeline_info.needs_stencil_mask)
                 {
+                    if (is_predicated)
+                    {
+                        VkClearAttachment clear_att = { 0 };
+                        VkClearRect clear_rect = { 0 };
+                        clear_att.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+                        clear_rect.rect = rendering_info.renderArea;
+                        clear_rect.layerCount = rendering_info.layerCount;
+                        VK_CALL(vkCmdClearAttachments(list->cmd.vk_command_buffer, 1, &clear_att, 1, &clear_rect));
+                    }
                     for (j = 0; j < 8; j++)
                     {
                         resolve_args.bit_mask = 1u << j;
@@ -13988,7 +14059,9 @@ cleanup_compute:
                 }
             }
 
+            d3d12_command_list_update_conditional_rendering_state(list, true);
             VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
+            d3d12_command_list_update_conditional_rendering_state(list, false);
 
 cleanup_graphics:
             if (dst_view)
@@ -17289,6 +17362,7 @@ static void d3d12_command_list_clear_attachment(struct d3d12_command_list *list,
     VkImageSubresourceRange vk_subresource_range;
     bool full_clear, writable = true;
     bool full_resource_clear;
+    bool is_predicated;
     D3D12_RECT full_rect;
     int attachment_idx;
     unsigned int i;
@@ -17306,7 +17380,10 @@ static void d3d12_command_list_clear_attachment(struct d3d12_command_list *list,
     if (full_clear)
         rect_count = 0;
 
-    full_resource_clear = full_clear && vkd3d_rtv_and_aspects_fully_cover_resource(resource, view, clear_aspects);
+    is_predicated = d3d12_command_list_is_predicated(list);
+
+    full_resource_clear = !is_predicated && full_clear &&
+            vkd3d_rtv_and_aspects_fully_cover_resource(resource, view, clear_aspects);
     /* For committed (non-aliased) resources, we don't transition away from UNDEFINED, so we must do the initial transition. */
     d3d12_command_list_track_resource_usage(list, resource, !full_resource_clear ||
             !d3d12_resource_may_alias_other_resources(resource));
@@ -17332,7 +17409,7 @@ static void d3d12_command_list_clear_attachment(struct d3d12_command_list *list,
          * the render pass isn't active and we're only going to clear
          * a sub-region of the image, or one of the aspects to clear
          * uses a read-only layout in the current render pass */
-        if (full_clear)
+        if (full_clear && !is_predicated)
         {
             d3d12_command_list_defer_attachment_clear(list, resource,
                     view, clear_aspects, clear_value);
@@ -18383,6 +18460,9 @@ static bool d3d12_command_list_clear_uav_builtin(struct d3d12_command_list *list
     const struct vkd3d_format *uint_format;
     const struct vkd3d_format *format;
     static uint32_t zero_pattern[4];
+
+    if (d3d12_command_list_is_predicated(list))
+        return false;
 
     format = vkd3d_get_format(list->device, args->clear_dxgi_format, false);
 
@@ -19586,6 +19666,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
             iface, buffer, aligned_buffer_offset, operation);
 
     d3d12_command_list_flush_dgc_batch(list);
+    if (list->deferred_clear_count)
+    {
+        d3d12_command_list_end_current_render_pass(list, true);
+        d3d12_command_list_flush_clears(list, NULL, NULL);
+    }
+    d3d12_command_list_end_transfer_batch(list, false);
 
     if (resource && (aligned_buffer_offset & 0x7))
         return;
@@ -19601,10 +19687,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
                 sizeof(uint32_t), sizeof(uint32_t), ~0u, &scratch))
             return;
 
-        /* Even if it's not super relevant for performance yet, we need to hoist this to init buffer
-         * since an ExecuteIndirect patch shader will need to read the predicate VA potentially. */
-        d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list);
-        vk_patch_cmd_buffer = list->cmd.vk_post_indirect_barrier_commands;
+        if (list->type == D3D12_COMMAND_LIST_TYPE_COPY)
+        {
+            /* COPY command lists cannot run compute or conditional rendering on pure transfer queues. */
+            d3d12_command_list_copy_queue_fallback(list);
+            vk_patch_cmd_buffer = list->cmd.vk_command_buffer;
+        }
+        else
+        {
+            /* Even if it's not super relevant for performance yet, we need to hoist this to init buffer
+             * since an ExecuteIndirect patch shader will need to read the predicate VA potentially. */
+            d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list);
+            vk_patch_cmd_buffer = list->cmd.vk_post_indirect_barrier_commands;
+        }
 
         /* Resolve 64-bit predicate into a 32-bit location so that this works with
          * VK_EXT_conditional_rendering. We'll handle the predicate operation here

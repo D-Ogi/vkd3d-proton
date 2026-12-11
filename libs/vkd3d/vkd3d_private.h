@@ -6709,6 +6709,7 @@ struct d3d12_device
     uint32_t bc250_tir_revisions;
     PFN_bc250_cmd_set_pgp_view bc250_cmd_set_pgp_view;
     bool bc250_pgp_so_supported;
+    bool bc250_predicated_transfers_supported;
     /* V16 1.12: the hosted ICD's bc250GetImageSurface, or NULL (vkd3d_bc250_surface.h). */
     PFN_bc250_get_image_surface bc250_get_image_surface;
     LONG refcount;

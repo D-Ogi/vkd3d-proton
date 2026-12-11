@@ -4267,7 +4267,13 @@ void test_conditional_rendering(void)
     ID3D12GraphicsCommandList *command_list;
     D3D12_ROOT_PARAMETER root_parameters[2];
     ID3D12Resource *texture, *texture_copy;
+    ID3D12Resource *ds_texture, *src_buffer;
     D3D12_RENDER_TARGET_VIEW_DESC rtv_desc;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu_uav, dsv;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu_uav;
+    D3D12_TEXTURE_COPY_LOCATION dst_loc, src_loc;
+    ID3D12DescriptorHeap *uav_heap, *cpu_uav_heap, *dsv_heap;
     D3D12_HEAP_PROPERTIES heap_properties;
     ID3D12PipelineState *pipeline_state;
     ID3D12RootSignature *root_signature;
@@ -4278,7 +4284,11 @@ void test_conditional_rendering(void)
     ID3D12CommandQueue *queue;
     unsigned int i;
     uint32_t value;
+    float depth_value;
     HRESULT hr;
+
+    static const uint32_t uav_clear_values[4] = {0x12345678, 0x12345678, 0x12345678, 0x12345678};
+    static const uint32_t src_buf_value = 0x55aa33cc;
 
     static const uint64_t predicate_args[] = {0, 1, (uint64_t)1 << 32};
     static const uint32_t r8g8b8a8_data[] = {0x28384858, 0x39495969};
@@ -4367,8 +4377,22 @@ void test_conditional_rendering(void)
             D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
     get_texture_readback_with_command_list(context.render_target, 0, &rb, queue, command_list);
-    todo check_readback_data_uint(&rb, NULL, 0xffffffff, 0);
+    check_readback_data_uint(&rb, NULL, 0xffffffff, 0);
     release_resource_readback(&rb);
+
+    reset_command_list(command_list, context.allocator);
+    transition_resource_state(command_list, context.render_target,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+    /* Execute clear on non-zero. */
+    ID3D12GraphicsCommandList_SetPredication(command_list, conditions, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+    ID3D12GraphicsCommandList_ClearRenderTargetView(command_list, context.rtv, green, 0, NULL);
+    ID3D12GraphicsCommandList_SetPredication(command_list, NULL, 0, 0);
+
+    transition_resource_state(command_list, context.render_target,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+    check_sub_resource_uint(context.render_target, 0, queue, command_list, 0xff00ff00, 0);
 
     reset_command_list(command_list, context.allocator);
     transition_resource_state(command_list, context.render_target,
@@ -4536,7 +4560,7 @@ void test_conditional_rendering(void)
             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
     get_texture_readback_with_command_list(texture_copy, 0, &rb, queue, command_list);
-    todo check_readback_data_uint(&rb, NULL, r8g8b8a8_data[1], 0);
+    check_readback_data_uint(&rb, NULL, r8g8b8a8_data[1], 0);
     release_resource_readback(&rb);
 
     reset_command_list(command_list, context.allocator);
@@ -4551,6 +4575,39 @@ void test_conditional_rendering(void)
     transition_resource_state(command_list, texture_copy,
             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
+    check_sub_resource_uint(texture_copy, 0, queue, command_list, r8g8b8a8_data[0], 0);
+
+    /* CopyTextureRegion(). */
+    reset_command_list(command_list, context.allocator);
+    transition_resource_state(command_list, texture_copy,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    upload_texture_data(texture_copy, &copy_data[1], 1, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+
+    memset(&dst_loc, 0, sizeof(dst_loc));
+    dst_loc.pResource = texture_copy;
+    dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst_loc.SubresourceIndex = 0;
+    memset(&src_loc, 0, sizeof(src_loc));
+    src_loc.pResource = texture;
+    src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src_loc.SubresourceIndex = 0;
+
+    ID3D12GraphicsCommandList_SetPredication(command_list, conditions, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    ID3D12GraphicsCommandList_CopyTextureRegion(command_list, &dst_loc, 0, 0, 0, &src_loc, NULL);
+    ID3D12GraphicsCommandList_SetPredication(command_list, NULL, 0, 0);
+    transition_resource_state(command_list, texture_copy,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    check_sub_resource_uint(texture_copy, 0, queue, command_list, r8g8b8a8_data[1], 0);
+
+    reset_command_list(command_list, context.allocator);
+    transition_resource_state(command_list, texture_copy,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12GraphicsCommandList_SetPredication(command_list, conditions, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+    ID3D12GraphicsCommandList_CopyTextureRegion(command_list, &dst_loc, 0, 0, 0, &src_loc, NULL);
+    ID3D12GraphicsCommandList_SetPredication(command_list, NULL, 0, 0);
+    transition_resource_state(command_list, texture_copy,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     check_sub_resource_uint(texture_copy, 0, queue, command_list, r8g8b8a8_data[0], 0);
 
     /* Multisample texture. */
@@ -4601,7 +4658,7 @@ void test_conditional_rendering(void)
             D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
 
     get_texture_readback_with_command_list(texture_copy, 0, &rb, queue, command_list);
-    todo check_readback_data_uint(&rb, NULL, r8g8b8a8_data[1], 0);
+    check_readback_data_uint(&rb, NULL, r8g8b8a8_data[1], 0);
     release_resource_readback(&rb);
 
     reset_command_list(command_list, context.allocator);
@@ -4672,6 +4729,119 @@ void test_conditional_rendering(void)
         transition_sub_resource_state(command_list, buffer, 0,
                 D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
+
+    /* ClearDepthStencilView(). */
+    ds_texture = create_default_texture(context.device, 1, 1, DXGI_FORMAT_D32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    dsv_heap = create_cpu_descriptor_heap(context.device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+    dsv = get_cpu_dsv_handle(&context, dsv_heap, 0);
+    ID3D12Device_CreateDepthStencilView(context.device, ds_texture, NULL, dsv);
+
+    ID3D12GraphicsCommandList_ClearDepthStencilView(command_list, dsv, D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 0, NULL);
+    ID3D12GraphicsCommandList_SetPredication(command_list, conditions, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    ID3D12GraphicsCommandList_ClearDepthStencilView(command_list, dsv, D3D12_CLEAR_FLAG_DEPTH, 0.75f, 0, 0, NULL);
+    ID3D12GraphicsCommandList_SetPredication(command_list, NULL, 0, 0);
+    transition_resource_state(command_list, ds_texture,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_texture_readback_with_command_list(ds_texture, 0, &rb, queue, command_list);
+    depth_value = get_readback_float(&rb, 0, 0);
+    ok(depth_value == 0.25f, "Got %.4f, expected 0.25.\n", depth_value);
+    release_resource_readback(&rb);
+
+    reset_command_list(command_list, context.allocator);
+    transition_resource_state(command_list, ds_texture,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    ID3D12GraphicsCommandList_SetPredication(command_list, conditions, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+    ID3D12GraphicsCommandList_ClearDepthStencilView(command_list, dsv, D3D12_CLEAR_FLAG_DEPTH, 0.75f, 0, 0, NULL);
+    ID3D12GraphicsCommandList_SetPredication(command_list, NULL, 0, 0);
+    transition_resource_state(command_list, ds_texture,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_texture_readback_with_command_list(ds_texture, 0, &rb, queue, command_list);
+    depth_value = get_readback_float(&rb, 0, 0);
+    ok(depth_value == 0.75f, "Got %.4f, expected 0.75.\n", depth_value);
+    release_resource_readback(&rb);
+    reset_command_list(command_list, context.allocator);
+
+    /* ClearUnorderedAccessViewUint(). */
+    uav_heap = create_gpu_descriptor_heap(context.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
+    cpu_uav_heap = create_cpu_descriptor_heap(context.device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
+    memset(&uav_desc, 0, sizeof(uav_desc));
+    uav_desc.Format = DXGI_FORMAT_R32_UINT;
+    uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav_desc.Buffer.NumElements = 128;
+    cpu_uav = get_cpu_descriptor_handle(&context, cpu_uav_heap, 0);
+    gpu_uav = get_gpu_descriptor_handle(&context, uav_heap, 0);
+    ID3D12Device_CreateUnorderedAccessView(context.device, buffer, NULL, &uav_desc, cpu_uav);
+    ID3D12Device_CreateUnorderedAccessView(context.device, buffer, NULL, &uav_desc,
+            get_cpu_descriptor_handle(&context, uav_heap, 0));
+
+    transition_sub_resource_state(command_list, buffer, 0,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    upload_buffer_data(buffer, 0, sizeof(init_value), &init_value, queue, command_list);
+    reset_command_list(command_list, context.allocator);
+    transition_sub_resource_state(command_list, buffer, 0,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    ID3D12GraphicsCommandList_SetDescriptorHeaps(command_list, 1, &uav_heap);
+    ID3D12GraphicsCommandList_SetPredication(command_list, conditions, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint(command_list, gpu_uav, cpu_uav,
+            buffer, uav_clear_values, 0, NULL);
+    ID3D12GraphicsCommandList_SetPredication(command_list, NULL, 0, 0);
+    transition_sub_resource_state(command_list, buffer, 0,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    value = get_readback_uint(&rb, 0, 0, 0);
+    ok(value == init_value, "Got %#x, expected %#x.\n", value, init_value);
+    release_resource_readback(&rb);
+
+    reset_command_list(command_list, context.allocator);
+    transition_sub_resource_state(command_list, buffer, 0,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12GraphicsCommandList_SetDescriptorHeaps(command_list, 1, &uav_heap);
+    ID3D12GraphicsCommandList_SetPredication(command_list, conditions, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+    ID3D12GraphicsCommandList_ClearUnorderedAccessViewUint(command_list, gpu_uav, cpu_uav,
+            buffer, uav_clear_values, 0, NULL);
+    ID3D12GraphicsCommandList_SetPredication(command_list, NULL, 0, 0);
+    transition_sub_resource_state(command_list, buffer, 0,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    value = get_readback_uint(&rb, 0, 0, 0);
+    ok(value == uav_clear_values[0], "Got %#x, expected %#x.\n", value, uav_clear_values[0]);
+    release_resource_readback(&rb);
+
+    /* CopyBufferRegion(). */
+    reset_command_list(command_list, context.allocator);
+    src_buffer = create_upload_buffer(context.device, sizeof(src_buf_value), &src_buf_value);
+    transition_sub_resource_state(command_list, buffer, 0,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12GraphicsCommandList_SetPredication(command_list, conditions, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    ID3D12GraphicsCommandList_CopyBufferRegion(command_list, buffer, 0, src_buffer, 0, sizeof(src_buf_value));
+    ID3D12GraphicsCommandList_SetPredication(command_list, NULL, 0, 0);
+    transition_sub_resource_state(command_list, buffer, 0,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    value = get_readback_uint(&rb, 0, 0, 0);
+    ok(value == uav_clear_values[0], "Got %#x, expected %#x.\n", value, uav_clear_values[0]);
+    release_resource_readback(&rb);
+
+    reset_command_list(command_list, context.allocator);
+    transition_sub_resource_state(command_list, buffer, 0,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12GraphicsCommandList_SetPredication(command_list, conditions, 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+    ID3D12GraphicsCommandList_CopyBufferRegion(command_list, buffer, 0, src_buffer, 0, sizeof(src_buf_value));
+    ID3D12GraphicsCommandList_SetPredication(command_list, NULL, 0, 0);
+    transition_sub_resource_state(command_list, buffer, 0,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    get_buffer_readback_with_command_list(buffer, DXGI_FORMAT_R32_UINT, &rb, queue, command_list);
+    value = get_readback_uint(&rb, 0, 0, 0);
+    ok(value == src_buf_value, "Got %#x, expected %#x.\n", value, src_buf_value);
+    release_resource_readback(&rb);
+
+    ID3D12Resource_Release(src_buffer);
+    ID3D12Resource_Release(ds_texture);
+    ID3D12DescriptorHeap_Release(dsv_heap);
+    ID3D12DescriptorHeap_Release(uav_heap);
+    ID3D12DescriptorHeap_Release(cpu_uav_heap);
 
     ID3D12Resource_Release(texture);
     ID3D12Resource_Release(texture_copy);
