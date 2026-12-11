@@ -98,7 +98,7 @@
  *         shares it. The device's internal queue (clears, uploads, sparse initialisation) holds one VkQueue of
  *         the graphics family for the device's lifetime; DIRECT queues use the others. COMPUTE and COPY queues
  *         use vkd3d-proton's families, which are the graphics family when the adapter has no other. The engine
- *         asks for up to 64 VkQueues per family, so an adapter has min(queueCount, 64) - 1 DIRECT queues (one
+ *         asks for up to 16 VkQueues per family, so an adapter has min(queueCount, 16) - 1 DIRECT queues (one
  *         fewer with NV_low_latency2, which keeps a queue for itself), fewer while COMPUTE or COPY queues share
  *         the family. When every VkQueue of a family is in use, CreateCommandQueue fails with E_OUTOFMEMORY.
  *       - Admission. CreateDevice fails with DXGI_ERROR_UNSUPPORTED, and an error line in the engine log, when
