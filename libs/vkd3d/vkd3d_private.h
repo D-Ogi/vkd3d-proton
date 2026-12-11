@@ -7812,11 +7812,20 @@ static inline unsigned int d3d12_resource_get_sub_resource_count(const struct d3
             (resource->format ? vkd3d_popcount(resource->format->vk_aspect_mask) : 1);
 }
 
+#define VK_STRUCTURE_TYPE_IMAGE_VIEW_SUBSAMPLED_RGB_BORDER_INFO_MESA ((VkStructureType)0x4D455302)
+typedef struct VkImageViewSubsampledRgbBorderInfoMESA
+{
+    VkStructureType sType;
+    const void *pNext;
+    VkBool32 rgbBorderOrder;
+} VkImageViewSubsampledRgbBorderInfoMESA;
+
 struct vkd3d_texture_view_create_info
 {
     VkImageViewUsageCreateInfo image_usage_create_info;
     VkImageViewMinLodCreateInfoEXT min_lod_desc;
     VkImageViewSlicedCreateInfoEXT sliced_desc;
+    VkImageViewSubsampledRgbBorderInfoMESA subsampled_rgb_border_info;
     VkImageViewCreateInfo view_desc;
 };
 

@@ -4684,7 +4684,7 @@ static HRESULT d3d12_device_get_format_support(struct d3d12_device *device, D3D1
         {
             data->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP;
 
-            if (max(format->block_height, format->block_width) == 1)
+            if (format->block_height == 1)
                 data->Support1 |= D3D12_FORMAT_SUPPORT1_TEXTURE1D;
         }
 

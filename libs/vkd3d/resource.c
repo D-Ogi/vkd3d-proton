@@ -6077,6 +6077,23 @@ static void vkd3d_set_view_swizzle_for_format(VkComponentMapping *components,
             FIXME("B8G8R8X8 swizzle is not supported.\n");
         }
     }
+
+    if (format->dxgi_format == DXGI_FORMAT_R8G8_B8G8_UNORM
+            || format->dxgi_format == DXGI_FORMAT_G8R8_G8B8_UNORM)
+    {
+        if (allowed_swizzle)
+        {
+            components->r = VK_COMPONENT_SWIZZLE_B;
+            components->g = VK_COMPONENT_SWIZZLE_G;
+            components->b = VK_COMPONENT_SWIZZLE_R;
+            components->a = VK_COMPONENT_SWIZZLE_ONE;
+        }
+        else
+        {
+            FIXME("4:2:2 RGB swizzle is not supported for format %#x.\n",
+                    format->dxgi_format);
+        }
+    }
 }
 
 static VkComponentSwizzle vk_component_swizzle_from_d3d12(unsigned int component_mapping,
@@ -6280,6 +6297,17 @@ bool vkd3d_setup_texture_view(struct d3d12_device *device,
             info->sliced_desc.sliceOffset = desc->w_offset;
             info->sliced_desc.sliceCount = desc->w_size;
             vk_prepend_struct(&info->view_desc, &info->sliced_desc);
+        }
+
+        if (desc->allowed_swizzle &&
+                (format->dxgi_format == DXGI_FORMAT_R8G8_B8G8_UNORM ||
+                 format->dxgi_format == DXGI_FORMAT_G8R8_G8B8_UNORM) &&
+                device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV)
+        {
+            info->subsampled_rgb_border_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_SUBSAMPLED_RGB_BORDER_INFO_MESA;
+            info->subsampled_rgb_border_info.pNext = NULL;
+            info->subsampled_rgb_border_info.rgbBorderOrder = VK_TRUE;
+            vk_prepend_struct(&info->view_desc, &info->subsampled_rgb_border_info);
         }
 
         return true;
