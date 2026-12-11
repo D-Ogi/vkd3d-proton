@@ -6310,6 +6310,18 @@ bool vkd3d_setup_texture_view(struct d3d12_device *device,
             vk_prepend_struct(&info->view_desc, &info->subsampled_rgb_border_info);
         }
 
+        if (format->is_emulated &&
+                format->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+                desc->aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT &&
+                (desc->image_usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+                device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV)
+        {
+            info->unorm_depth_clamp_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_UNORM_DEPTH_CLAMP_INFO_MESA;
+            info->unorm_depth_clamp_info.pNext = NULL;
+            info->unorm_depth_clamp_info.clampToUnorm = VK_TRUE;
+            vk_prepend_struct(&info->view_desc, &info->unorm_depth_clamp_info);
+        }
+
         return true;
     }
     else
