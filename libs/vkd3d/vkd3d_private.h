@@ -1380,8 +1380,17 @@ enum vkd3d_view_type
 {
     VKD3D_VIEW_TYPE_BUFFER,
     VKD3D_VIEW_TYPE_IMAGE,
+    VKD3D_VIEW_TYPE_OWNED_IMAGE,
     VKD3D_VIEW_TYPE_SAMPLER,
     VKD3D_VIEW_TYPE_ACCELERATION_STRUCTURE
+};
+
+struct vkd3d_owned_image
+{
+    VkImage vk_image;
+    struct vkd3d_memory_allocation allocation;
+    VkDeviceSize buffer_offset;
+    uint32_t element_count;
 };
 
 struct vkd3d_view
@@ -1398,6 +1407,7 @@ struct vkd3d_view
         VkAccelerationStructureKHR vk_acceleration_structure;
     };
     const struct vkd3d_format *format;
+    struct vkd3d_owned_image *owned_image;
     union
     {
         struct
@@ -1457,6 +1467,10 @@ bool vkd3d_create_acceleration_structure_view(struct d3d12_device *device,
         const struct vkd3d_buffer_view_desc *desc, struct vkd3d_view **view, enum vkd3d_rtas_kind rtas_kind);
 bool vkd3d_create_texture_view(struct d3d12_device *device,
         const struct vkd3d_texture_view_desc *desc, struct vkd3d_view **view);
+bool vkd3d_create_owned_image_view(struct d3d12_device *device, enum vkd3d_view_type view_type_kind,
+        const struct vkd3d_format *format, uint32_t width, uint32_t height, uint32_t array_layers,
+        VkImageViewType image_view_type, VkImageAspectFlags aspect_mask, VkImageUsageFlags image_usage,
+        VkDeviceSize buffer_offset, uint32_t element_count, struct vkd3d_view **view);
 
 enum vkd3d_descriptor_flag
 {
@@ -5389,6 +5403,7 @@ enum vkd3d_resolve_image_path
     VKD3D_RESOLVE_IMAGE_PATH_DIRECT,
     VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_ATTACHMENT,
     VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE,
+    VKD3D_RESOLVE_IMAGE_PATH_SCRATCH_RENDER_PASS_PIPELINE,
     VKD3D_RESOLVE_IMAGE_PATH_COMPUTE_PIPELINE,
 };
 

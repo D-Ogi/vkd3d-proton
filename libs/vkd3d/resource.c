@@ -1637,7 +1637,7 @@ static void vkd3d_view_tag_debug_name(struct vkd3d_view *view, struct d3d12_devi
     uint64_t vk_object = 0;
     const char *tag = "";
 
-    if (view->type == VKD3D_VIEW_TYPE_IMAGE)
+    if (view->type == VKD3D_VIEW_TYPE_IMAGE || view->type == VKD3D_VIEW_TYPE_OWNED_IMAGE)
     {
         tag = "ImageView";
         vk_object = (uint64_t)view->vk_image_view;
@@ -5452,7 +5452,16 @@ static void vkd3d_view_destroy(struct vkd3d_view *view, struct d3d12_device *dev
             VK_CALL(vkDestroyBufferView(device->vk_device, view->vk_buffer_view, NULL));
             break;
         case VKD3D_VIEW_TYPE_IMAGE:
+        case VKD3D_VIEW_TYPE_OWNED_IMAGE:
             VK_CALL(vkDestroyImageView(device->vk_device, view->vk_image_view, NULL));
+            if (view->owned_image)
+            {
+                if (view->owned_image->vk_image)
+                    VK_CALL(vkDestroyImage(device->vk_device, view->owned_image->vk_image, NULL));
+                if (view->owned_image->allocation.device_allocation.vk_memory)
+                    vkd3d_free_memory(device, &device->memory_allocator, &view->owned_image->allocation);
+                vkd3d_free(view->owned_image);
+            }
             break;
         case VKD3D_VIEW_TYPE_SAMPLER:
             VK_CALL(vkDestroySampler(device->vk_device, view->vk_sampler, NULL));
@@ -6369,6 +6378,156 @@ bool vkd3d_create_texture_view(struct d3d12_device *device, const struct vkd3d_t
     object->info.texture.w_size = desc->w_size;
     *view = object;
     return true;
+}
+
+bool vkd3d_create_owned_image_view(struct d3d12_device *device, enum vkd3d_view_type view_type_kind,
+        const struct vkd3d_format *format, uint32_t width, uint32_t height, uint32_t array_layers,
+        VkImageViewType image_view_type, VkImageAspectFlags aspect_mask, VkImageUsageFlags image_usage,
+        VkDeviceSize buffer_offset, uint32_t element_count, struct vkd3d_view **view)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkMemoryDedicatedRequirements dedicated_requirements;
+    VkMemoryDedicatedAllocateInfo dedicated_info;
+    VkImageMemoryRequirementsInfo2 req_info;
+    struct vkd3d_allocate_memory_info allocate_info;
+    VkMemoryRequirements2 memory_requirements;
+    VkImageViewCreateInfo view_info;
+    VkBindImageMemoryInfo bind_info;
+    VkImageCreateInfo image_info;
+    struct vkd3d_owned_image *owned;
+    struct vkd3d_view *object;
+    VkImageView vk_view = VK_NULL_HANDLE;
+    VkResult vr;
+
+    if (!format || !width || !height || !array_layers)
+        return false;
+
+    if (!(owned = vkd3d_calloc(1, sizeof(*owned))))
+        return false;
+
+    memset(&image_info, 0, sizeof(image_info));
+    image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = format->vk_format;
+    image_info.extent.width = width;
+    image_info.extent.height = height;
+    image_info.extent.depth = 1;
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = array_layers;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = image_usage;
+    image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    if ((vr = VK_CALL(vkCreateImage(device->vk_device, &image_info, NULL, &owned->vk_image))) < 0)
+    {
+        WARN("Failed to create owned Vulkan image (%ux%ux%u, format %#x), vr %d.\n",
+                width, height, array_layers, format->vk_format, vr);
+        goto fail;
+    }
+
+    memset(&req_info, 0, sizeof(req_info));
+    req_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+    req_info.image = owned->vk_image;
+
+    memset(&dedicated_requirements, 0, sizeof(dedicated_requirements));
+    dedicated_requirements.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+
+    memset(&memory_requirements, 0, sizeof(memory_requirements));
+    memory_requirements.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    memory_requirements.pNext = &dedicated_requirements;
+
+    VK_CALL(vkGetImageMemoryRequirements2(device->vk_device, &req_info, &memory_requirements));
+
+    memset(&allocate_info, 0, sizeof(allocate_info));
+    allocate_info.memory_requirements = memory_requirements.memoryRequirements;
+    allocate_info.heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    allocate_info.heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+    allocate_info.vk_memory_priority = vkd3d_convert_to_vk_prio(D3D12_RESIDENCY_PRIORITY_NORMAL);
+
+    if (dedicated_requirements.prefersDedicatedAllocation ||
+            dedicated_requirements.requiresDedicatedAllocation ||
+            vkd3d_allocate_image_memory_prefers_dedicated(device, allocate_info.heap_flags,
+                    &allocate_info.memory_requirements))
+    {
+        memset(&dedicated_info, 0, sizeof(dedicated_info));
+        dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated_info.image = owned->vk_image;
+        allocate_info.pNext = &dedicated_info;
+        allocate_info.flags = VKD3D_ALLOCATION_FLAG_DEDICATED;
+    }
+    else
+    {
+        if (d3d12_device_allow_committed_texture_suballocation(device))
+            allocate_info.flags = VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION;
+        allocate_info.memory_requirements.alignment = max(allocate_info.memory_requirements.alignment,
+                device->device_info.properties2.properties.limits.bufferImageGranularity);
+        allocate_info.memory_requirements.size = align(allocate_info.memory_requirements.size,
+                device->device_info.properties2.properties.limits.bufferImageGranularity);
+    }
+
+    if (FAILED(vkd3d_allocate_memory(device, &device->memory_allocator, &allocate_info, &owned->allocation)))
+    {
+        WARN("Failed to allocate memory for owned Vulkan image.\n");
+        goto fail;
+    }
+
+    memset(&bind_info, 0, sizeof(bind_info));
+    bind_info.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+    bind_info.image = owned->vk_image;
+    bind_info.memory = owned->allocation.device_allocation.vk_memory;
+    bind_info.memoryOffset = owned->allocation.offset;
+
+    if ((vr = VK_CALL(vkBindImageMemory2(device->vk_device, 1, &bind_info))) < 0)
+    {
+        WARN("Failed to bind memory for owned Vulkan image, vr %d.\n", vr);
+        goto fail;
+    }
+
+    memset(&view_info, 0, sizeof(view_info));
+    view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view_info.image = owned->vk_image;
+    view_info.viewType = image_view_type;
+    view_info.format = format->vk_format;
+    view_info.subresourceRange.aspectMask = aspect_mask;
+    view_info.subresourceRange.baseMipLevel = 0;
+    view_info.subresourceRange.levelCount = 1;
+    view_info.subresourceRange.baseArrayLayer = 0;
+    view_info.subresourceRange.layerCount = array_layers;
+
+    if ((vr = VK_CALL(vkCreateImageView(device->vk_device, &view_info, NULL, &vk_view))) < 0)
+    {
+        WARN("Failed to create image view for owned Vulkan image, vr %d.\n", vr);
+        goto fail;
+    }
+
+    if (!(object = vkd3d_view_create(view_type_kind)))
+        goto fail;
+
+    owned->buffer_offset = buffer_offset;
+    owned->element_count = element_count;
+
+    object->vk_image_view = vk_view;
+    object->format = format;
+    object->owned_image = owned;
+    object->info.texture.vk_view_type = image_view_type;
+    object->info.texture.aspect_mask = aspect_mask;
+    object->info.texture.miplevel_idx = 0;
+    object->info.texture.layer_idx = 0;
+    object->info.texture.layer_count = array_layers;
+    *view = object;
+    return true;
+
+fail:
+    if (vk_view)
+        VK_CALL(vkDestroyImageView(device->vk_device, vk_view, NULL));
+    if (owned->vk_image)
+        VK_CALL(vkDestroyImage(device->vk_device, owned->vk_image, NULL));
+    if (owned->allocation.device_allocation.vk_memory)
+        vkd3d_free_memory(device, &device->memory_allocator, &owned->allocation);
+    vkd3d_free(owned);
+    return false;
 }
 
 static inline void vkd3d_init_write_descriptor_set(VkWriteDescriptorSet *vk_write, const struct d3d12_desc_split *split,

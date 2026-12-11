@@ -13498,18 +13498,32 @@ enum vkd3d_resolve_image_path d3d12_command_list_select_resolve_path(struct d3d1
     if ((path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE || path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_ATTACHMENT) &&
             !(dst_resource->desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
     {
-        FIXME("Selected resolve path %u for mode %u, format %u, but destination image cannot be used as a render target.\n",
-                path, mode, format);
+        const bool is_color = !!(vkd3d_format->vk_aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT);
+        const VkFormatFeatureFlags required = is_color
+                ? (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)
+                : (VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT);
 
-        /* Fallback when trying to do MIN/MAX resolve on color and there is no RTV usage.
-         * AVERAGE is almost correct and better than rendering nothing.
-         * TODO: maintenance10 adds depth-stencil resolve support.
-         * Either way, the aspects must match. */
-        if (dst_resource->format->vk_aspect_mask == src_resource->format->vk_aspect_mask &&
-                (vkd3d_format->vk_aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT))
+        if ((vkd3d_format->vk_format_features & required) == required &&
+                (is_color || dst_resource->format->vk_format == vkd3d_format->vk_format))
+        {
+            /* Resolve via shader into a properly-formatted scratch image and copy to dst.
+             * Never drop explicit view casts onto formatless vkCmdResolveImage2. */
+            path = VKD3D_RESOLVE_IMAGE_PATH_SCRATCH_RENDER_PASS_PIPELINE;
+        }
+        else if (mode == D3D12_RESOLVE_MODE_AVERAGE &&
+                dst_resource->format->vk_aspect_mask == src_resource->format->vk_aspect_mask &&
+                dst_resource->format->vk_format == vkd3d_format->vk_format &&
+                src_resource->format->vk_format == vkd3d_format->vk_format &&
+                is_color)
+        {
             path = VKD3D_RESOLVE_IMAGE_PATH_DIRECT;
+        }
         else
+        {
+            FIXME("Selected resolve path %u for mode %u, format %u, but destination image cannot be used as a render target.\n",
+                    path, mode, format);
             path = VKD3D_RESOLVE_IMAGE_PATH_UNSUPPORTED;
+        }
     }
 
     return path;
@@ -13529,6 +13543,13 @@ static void d3d12_get_resolve_barrier_for_dst_resource(struct d3d12_resource *re
         resolve_stages = VK_PIPELINE_STAGE_2_RESOLVE_BIT;
         /* ResourceBarrier has already handled this. */
         resolve_access = post_resolve ? VK_ACCESS_TRANSFER_WRITE_BIT : 0;
+    }
+    else if (path == VKD3D_RESOLVE_IMAGE_PATH_SCRATCH_RENDER_PASS_PIPELINE)
+    {
+        resolve_layout = d3d12_resource_pick_layout(resource, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        resolve_stages = VK_PIPELINE_STAGE_2_COPY_BIT;
+        resolve_access = post_resolve ? VK_ACCESS_2_TRANSFER_WRITE_BIT
+                : (VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
     }
     else if (path == VKD3D_RESOLVE_IMAGE_PATH_COMPUTE_PIPELINE)
     {
@@ -13633,7 +13654,8 @@ static void d3d12_get_resolve_barrier_for_src_resource(struct d3d12_resource *re
     else
     {
         resolve_layout = d3d12_resource_pick_layout(resource, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        resolve_stages = (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE)
+        resolve_stages = (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE ||
+                path == VKD3D_RESOLVE_IMAGE_PATH_SCRATCH_RENDER_PASS_PIPELINE)
                 ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         resolve_access = VK_ACCESS_2_SHADER_READ_BIT;
     }
@@ -13862,6 +13884,9 @@ cleanup_compute:
 
         vk_format = d3d12_command_list_get_resolve_format(list, dst_resource, src_resource, format);
 
+        const bool is_scratch = path == VKD3D_RESOLVE_IMAGE_PATH_SCRATCH_RENDER_PASS_PIPELINE;
+        const bool is_color = !!(vk_format->vk_aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT);
+
         memset(&attachment_info, 0, sizeof(attachment_info));
         attachment_info.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 
@@ -13869,7 +13894,7 @@ cleanup_compute:
         rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         rendering_info.flags = d3d12_device_get_rendering_flags(list->device);
 
-        if (vk_format->vk_aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT)
+        if (is_color)
         {
             rendering_info.colorAttachmentCount = 1;
             rendering_info.pColorAttachments = &attachment_info;
@@ -13879,6 +13904,8 @@ cleanup_compute:
                 attachment_info.imageLayout = d3d12_resource_pick_layout(src_resource, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 attachment_info.resolveImageLayout = d3d12_resource_pick_layout(dst_resource, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             }
+            else if (is_scratch)
+                attachment_info.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             else
                 attachment_info.imageLayout = d3d12_resource_pick_layout(dst_resource, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         }
@@ -13889,6 +13916,8 @@ cleanup_compute:
                 attachment_info.imageLayout = d3d12_resource_pick_layout(src_resource, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 attachment_info.resolveImageLayout = d3d12_resource_pick_layout(dst_resource, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             }
+            else if (is_scratch)
+                attachment_info.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             else
                 attachment_info.imageLayout = d3d12_resource_pick_layout(dst_resource, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         }
@@ -13900,8 +13929,10 @@ cleanup_compute:
             bool is_predicated;
             bool use_heap;
 
-            rendering_info.renderArea.offset.x = region->dstOffset.x;
-            rendering_info.renderArea.offset.y = region->dstOffset.y;
+            is_predicated = d3d12_command_list_is_predicated(list);
+
+            rendering_info.renderArea.offset.x = is_scratch ? 0 : region->dstOffset.x;
+            rendering_info.renderArea.offset.y = is_scratch ? 0 : region->dstOffset.y;
             rendering_info.renderArea.extent.width = region->extent.width;
             rendering_info.renderArea.extent.height = region->extent.height;
             rendering_info.layerCount = region->dstSubresource.layerCount;
@@ -13910,18 +13941,6 @@ cleanup_compute:
 
             if (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_ATTACHMENT)
                 attachment_info.resolveMode = vk_resolve_mode_from_d3d12(mode);
-
-            memset(&dst_view_desc, 0, sizeof(dst_view_desc));
-            dst_view_desc.image = dst_resource->res.vk_image;
-            dst_view_desc.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-            dst_view_desc.format = vk_format;
-            dst_view_desc.miplevel_idx = region->dstSubresource.mipLevel;
-            dst_view_desc.miplevel_count = 1;
-            dst_view_desc.layer_idx = region->dstSubresource.baseArrayLayer;
-            dst_view_desc.layer_count = region->dstSubresource.layerCount;
-            dst_view_desc.aspect_mask = vk_format->vk_aspect_mask;
-            dst_view_desc.image_usage = (vk_format->vk_aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) ?
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 
             memset(&src_view_desc, 0, sizeof(src_view_desc));
             src_view_desc.image = src_resource->res.vk_image;
@@ -13935,7 +13954,8 @@ cleanup_compute:
             if (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_ATTACHMENT)
             {
                 src_view_desc.aspect_mask = vk_format->vk_aspect_mask;
-                src_view_desc.image_usage = dst_view_desc.image_usage;
+                src_view_desc.image_usage = is_color ?
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
                 src_index = UINT32_MAX;
             }
             else
@@ -13947,11 +13967,42 @@ cleanup_compute:
                         d3d12_resource_pick_layout(src_resource, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
             }
 
-            if (!vkd3d_create_texture_view(list->device, &dst_view_desc, &dst_view) ||
-                !d3d12_command_allocator_add_view(list->allocator, dst_view))
+            if (is_scratch)
             {
-                ERR("Failed to create image views.\n");
-                goto cleanup_graphics;
+                VkImageUsageFlags scratch_usage = (is_color ?
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) |
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        (is_predicated ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
+
+                if (!vkd3d_create_owned_image_view(list->device, VKD3D_VIEW_TYPE_OWNED_IMAGE, vk_format,
+                        region->extent.width, region->extent.height, region->dstSubresource.layerCount,
+                        VK_IMAGE_VIEW_TYPE_2D_ARRAY, vk_format->vk_aspect_mask, scratch_usage, 0, 0, &dst_view) ||
+                        !d3d12_command_allocator_add_view(list->allocator, dst_view))
+                {
+                    ERR("Failed to create scratch image view for resolve.\n");
+                    goto cleanup_graphics;
+                }
+            }
+            else
+            {
+                memset(&dst_view_desc, 0, sizeof(dst_view_desc));
+                dst_view_desc.image = dst_resource->res.vk_image;
+                dst_view_desc.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+                dst_view_desc.format = vk_format;
+                dst_view_desc.miplevel_idx = region->dstSubresource.mipLevel;
+                dst_view_desc.miplevel_count = 1;
+                dst_view_desc.layer_idx = region->dstSubresource.baseArrayLayer;
+                dst_view_desc.layer_count = region->dstSubresource.layerCount;
+                dst_view_desc.aspect_mask = vk_format->vk_aspect_mask;
+                dst_view_desc.image_usage = is_color ?
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+
+                if (!vkd3d_create_texture_view(list->device, &dst_view_desc, &dst_view) ||
+                        !d3d12_command_allocator_add_view(list->allocator, dst_view))
+                {
+                    ERR("Failed to create image views.\n");
+                    goto cleanup_graphics;
+                }
             }
 
             use_heap = src_index != UINT32_MAX;
@@ -13959,14 +14010,12 @@ cleanup_compute:
             if (!use_heap)
             {
                 if (!vkd3d_create_texture_view(list->device, &src_view_desc, &src_view) ||
-                    !d3d12_command_allocator_add_view(list->allocator, src_view))
+                        !d3d12_command_allocator_add_view(list->allocator, src_view))
                 {
                     ERR("Failed to create image views.\n");
                     goto cleanup_graphics;
                 }
             }
-
-            is_predicated = d3d12_command_list_is_predicated(list);
 
             if (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_ATTACHMENT)
             {
@@ -13978,7 +14027,7 @@ cleanup_compute:
             else
             {
                 memset(&resolve_pipeline_key, 0, sizeof(resolve_pipeline_key));
-                resolve_pipeline_key.path = path;
+                resolve_pipeline_key.path = VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE;
                 resolve_pipeline_key.graphics.format = vk_format;
                 resolve_pipeline_key.graphics.dst_aspect = (VkImageAspectFlagBits)region->dstSubresource.aspectMask;
                 resolve_pipeline_key.graphics.mode = mode;
@@ -13987,7 +14036,7 @@ cleanup_compute:
                     &list->device->meta_ops, &resolve_pipeline_key, &resolve_pipeline_info, use_heap)))
                 {
                     ERR("Failed to get resolve pipeline.\n");
-                    return;
+                    goto cleanup_graphics;
                 }
 
                 attachment_info.loadOp = is_predicated ? VK_ATTACHMENT_LOAD_OP_LOAD
@@ -13997,21 +14046,148 @@ cleanup_compute:
             }
 
             d3d12_command_list_update_conditional_rendering_state(list, true);
+
+            if (is_scratch)
+            {
+                VkPipelineStageFlags2 att_stage = is_color ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                        : (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT);
+                VkAccessFlags2 att_access = is_color
+                        ? (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+                        : (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+                VkImageMemoryBarrier2 barriers[2];
+                VkDependencyInfo dep_info;
+
+                memset(&dep_info, 0, sizeof(dep_info));
+                dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_info.pImageMemoryBarriers = barriers;
+
+                if (is_predicated)
+                {
+                    VkImageLayout dst_layout = d3d12_resource_pick_layout(dst_resource, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    VkImageLayout dst_src_layout = d3d12_resource_pick_layout(dst_resource, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    VkCopyImageInfo2 copy_info;
+                    VkImageCopy2 copy_region;
+
+                    memset(barriers, 0, sizeof(barriers));
+                    barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    barriers[0].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                    barriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                    barriers[0].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    barriers[0].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    barriers[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barriers[0].image = dst_view->owned_image->vk_image;
+                    barriers[0].subresourceRange.aspectMask = vk_format->vk_aspect_mask;
+                    barriers[0].subresourceRange.levelCount = 1;
+                    barriers[0].subresourceRange.layerCount = region->dstSubresource.layerCount;
+                    dep_info.imageMemoryBarrierCount = 1;
+
+                    if (dst_layout != dst_src_layout)
+                    {
+                        barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                        barriers[1].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                        barriers[1].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                        barriers[1].dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                        barriers[1].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                        barriers[1].oldLayout = dst_layout;
+                        barriers[1].newLayout = dst_src_layout;
+                        barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barriers[1].image = dst_resource->res.vk_image;
+                        barriers[1].subresourceRange = vk_subresource_range_from_layers(&region->dstSubresource);
+                        dep_info.imageMemoryBarrierCount = 2;
+                    }
+                    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+
+                    memset(&copy_region, 0, sizeof(copy_region));
+                    copy_region.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+                    copy_region.srcSubresource = region->dstSubresource;
+                    copy_region.srcOffset = region->dstOffset;
+                    copy_region.dstSubresource.aspectMask = region->dstSubresource.aspectMask;
+                    copy_region.dstSubresource.mipLevel = 0;
+                    copy_region.dstSubresource.baseArrayLayer = 0;
+                    copy_region.dstSubresource.layerCount = region->dstSubresource.layerCount;
+                    copy_region.extent = region->extent;
+
+                    memset(&copy_info, 0, sizeof(copy_info));
+                    copy_info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+                    copy_info.srcImage = dst_resource->res.vk_image;
+                    copy_info.srcImageLayout = dst_src_layout;
+                    copy_info.dstImage = dst_view->owned_image->vk_image;
+                    copy_info.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    copy_info.regionCount = 1;
+                    copy_info.pRegions = &copy_region;
+                    VK_CALL(vkCmdCopyImage2(list->cmd.vk_command_buffer, &copy_info));
+
+                    memset(barriers, 0, sizeof(barriers));
+                    barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    barriers[0].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                    barriers[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    barriers[0].dstStageMask = att_stage;
+                    barriers[0].dstAccessMask = att_access;
+                    barriers[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    barriers[0].newLayout = attachment_info.imageLayout;
+                    barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barriers[0].image = dst_view->owned_image->vk_image;
+                    barriers[0].subresourceRange.aspectMask = vk_format->vk_aspect_mask;
+                    barriers[0].subresourceRange.levelCount = 1;
+                    barriers[0].subresourceRange.layerCount = region->dstSubresource.layerCount;
+                    dep_info.imageMemoryBarrierCount = 1;
+
+                    if (dst_layout != dst_src_layout)
+                    {
+                        barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                        barriers[1].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                        barriers[1].srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                        barriers[1].dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                        barriers[1].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                        barriers[1].oldLayout = dst_src_layout;
+                        barriers[1].newLayout = dst_layout;
+                        barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        barriers[1].image = dst_resource->res.vk_image;
+                        barriers[1].subresourceRange = vk_subresource_range_from_layers(&region->dstSubresource);
+                        dep_info.imageMemoryBarrierCount = 2;
+                    }
+                    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+                }
+                else
+                {
+                    memset(&barriers[0], 0, sizeof(barriers[0]));
+                    barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    barriers[0].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                    barriers[0].dstStageMask = att_stage;
+                    barriers[0].dstAccessMask = att_access;
+                    barriers[0].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    barriers[0].newLayout = attachment_info.imageLayout;
+                    barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    barriers[0].image = dst_view->owned_image->vk_image;
+                    barriers[0].subresourceRange.aspectMask = vk_format->vk_aspect_mask;
+                    barriers[0].subresourceRange.levelCount = 1;
+                    barriers[0].subresourceRange.layerCount = region->dstSubresource.layerCount;
+                    dep_info.imageMemoryBarrierCount = 1;
+                    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+                }
+            }
+
             VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
             d3d12_command_list_update_conditional_rendering_state(list, false);
 
-            if (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE)
+            if (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE || is_scratch)
             {
-                viewport.x = (float)region->dstOffset.x;
-                viewport.y = (float)region->dstOffset.y;
+                viewport.x = is_scratch ? 0.0f : (float)region->dstOffset.x;
+                viewport.y = is_scratch ? 0.0f : (float)region->dstOffset.y;
                 viewport.width = (float)region->extent.width;
                 viewport.height = (float)region->extent.height;
                 viewport.minDepth = 0.0f;
                 viewport.maxDepth = 1.0f;
 
                 memset(&resolve_args, 0, sizeof(resolve_args));
-                resolve_args.offset.x = region->srcOffset.x - region->dstOffset.x;
-                resolve_args.offset.y = region->srcOffset.y - region->dstOffset.y;
+                resolve_args.offset.x = is_scratch ? region->srcOffset.x : (region->srcOffset.x - region->dstOffset.x);
+                resolve_args.offset.y = is_scratch ? region->srcOffset.y : (region->srcOffset.y - region->dstOffset.y);
 
                 if (use_heap)
                 {
@@ -14071,14 +14247,72 @@ cleanup_compute:
 
             d3d12_command_list_update_conditional_rendering_state(list, true);
             VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
+
+            if (is_scratch)
+            {
+                VkImageMemoryBarrier2 barrier;
+                VkDependencyInfo dep_info;
+                VkCopyImageInfo2 copy_info;
+                VkImageCopy2 copy_region;
+
+                memset(&barrier, 0, sizeof(barrier));
+                barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                barrier.srcStageMask = is_color ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                        : (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT);
+                barrier.srcAccessMask = is_color ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                        : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                barrier.oldLayout = attachment_info.imageLayout;
+                barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier.image = dst_view->owned_image->vk_image;
+                barrier.subresourceRange.aspectMask = vk_format->vk_aspect_mask;
+                barrier.subresourceRange.levelCount = 1;
+                barrier.subresourceRange.layerCount = region->dstSubresource.layerCount;
+
+                memset(&dep_info, 0, sizeof(dep_info));
+                dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                dep_info.imageMemoryBarrierCount = 1;
+                dep_info.pImageMemoryBarriers = &barrier;
+                VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+
+                memset(&copy_region, 0, sizeof(copy_region));
+                copy_region.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+                copy_region.srcSubresource.aspectMask = region->dstSubresource.aspectMask;
+                copy_region.srcSubresource.mipLevel = 0;
+                copy_region.srcSubresource.baseArrayLayer = 0;
+                copy_region.srcSubresource.layerCount = region->dstSubresource.layerCount;
+                copy_region.dstSubresource = region->dstSubresource;
+                copy_region.dstOffset = region->dstOffset;
+                copy_region.extent = region->extent;
+
+                memset(&copy_info, 0, sizeof(copy_info));
+                copy_info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+                copy_info.srcImage = dst_view->owned_image->vk_image;
+                copy_info.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                copy_info.dstImage = dst_resource->res.vk_image;
+                copy_info.dstImageLayout = d3d12_resource_pick_layout(dst_resource, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                copy_info.regionCount = 1;
+                copy_info.pRegions = &copy_region;
+                VK_CALL(vkCmdCopyImage2(list->cmd.vk_command_buffer, &copy_info));
+            }
+
             if (!(list->rendering_info.state_flags & VKD3D_RENDERING_END_OF_COMMAND_LIST))
                 d3d12_command_list_update_conditional_rendering_state(list, false);
 
 cleanup_graphics:
             if (dst_view)
+            {
                 vkd3d_view_decref(dst_view, list->device);
+                dst_view = NULL;
+            }
             if (src_view)
+            {
                 vkd3d_view_decref(src_view, list->device);
+                src_view = NULL;
+            }
         }
     }
 }
