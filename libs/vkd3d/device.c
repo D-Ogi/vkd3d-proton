@@ -3162,13 +3162,23 @@ out_destroy_queues:
 
 #define VKD3D_MAX_QUEUE_COUNT_PER_FAMILY (4u)
 /* Inline queue mode: every D3D12 queue needs a VkQueue of its own, so take what the family has. */
-#define VKD3D_MAX_QUEUE_COUNT_PER_FAMILY_INLINE (16u)
+#define VKD3D_MAX_QUEUE_COUNT_PER_FAMILY_INLINE (64u)
 
 /* The queue priorities list contains VKD3D_MAX_QUEUE_COUNT_PER_FAMILY_INLINE + 1 priorities
  * because it is possible for low latency to add an additional queue for out of band work
  * submission. */
-static float queue_priorities[] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
-        1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+static float queue_priorities[] = {
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+    1.0f,
+};
+STATIC_ASSERT(ARRAY_SIZE(queue_priorities) == VKD3D_MAX_QUEUE_COUNT_PER_FAMILY_INLINE + 1);
 
 static uint32_t vkd3d_find_queue(unsigned int count, const VkQueueFamilyProperties *properties,
         VkQueueFlags mask, VkQueueFlags flags)
