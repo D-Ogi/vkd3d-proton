@@ -17467,6 +17467,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearDepthStencilView(d3d12_com
     d3d12_command_list_check_render_pass_validation(list, "ClearDepthStencilView called within a render pass.\n", true);
     d3d12_command_list_flush_dgc_batch(list);
 
+    if (!dsv_desc || !dsv_desc->resource || !dsv_desc->view || !dsv_desc->format)
+    {
+        WARN("Invalid or null DSV descriptor.\n");
+        return;
+    }
+
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
 
     if (flags & D3D12_CLEAR_FLAG_DEPTH)
@@ -17600,6 +17606,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearRenderTargetView(d3d12_com
 
     d3d12_command_list_check_render_pass_validation(list, "ClearRenderTargetView called within a render pass.\n", true);
     d3d12_command_list_flush_dgc_batch(list);
+
+    if (!rtv_desc || !rtv_desc->resource || !rtv_desc->view || !rtv_desc->format)
+    {
+        WARN("Invalid or null RTV descriptor.\n");
+        return;
+    }
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
 
