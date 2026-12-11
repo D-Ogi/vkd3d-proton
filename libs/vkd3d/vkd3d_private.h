@@ -3981,7 +3981,7 @@ struct d3d12_command_list
 
     unsigned int xfb_buffer_count;
 
-    struct
+    struct vkd3d_predication_state
     {
         VkDeviceAddress va;
         VkBuffer vk_buffer;

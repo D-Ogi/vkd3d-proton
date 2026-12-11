@@ -4867,7 +4867,7 @@ void d3d12_command_list_debug_mark_end_region(struct d3d12_command_list *list)
 
 static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, struct d3d12_resource *resource,
         struct vkd3d_view *view, VkImageAspectFlags clear_aspects, const VkClearValue *clear_value, UINT rect_count,
-        const D3D12_RECT *rects, VkAttachmentLoadOp load_op)
+        const D3D12_RECT *rects, VkAttachmentLoadOp load_op, bool predicated)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
     VkRenderingAttachmentInfo attachment_info, stencil_attachment_info;
@@ -4989,7 +4989,7 @@ static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, 
         final_layouts[0] = attachment_info.imageLayout;
     }
 
-    if ((clear_op = !rect_count && !d3d12_command_list_is_predicated(list)))
+    if ((clear_op = !rect_count && !predicated))
     {
         if (clear_aspects & (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT))
             attachment_info.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -5106,17 +5106,20 @@ static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, 
         /* Conditional rendering must not straddle vkCmdBeginRendering / vkCmdEndRendering. */
         d3d12_command_list_update_conditional_rendering_state(list, true);
         VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
-        d3d12_command_list_update_conditional_rendering_state(list, false);
 
         if (!clear_op)
         {
+            if (predicated)
+                d3d12_command_list_update_conditional_rendering_state(list, false);
             d3d12_command_list_clear_attachment_inline(list, resource, view, 0,
                     clear_aspects, clear_value, rect_count, rects);
+            if (predicated)
+                d3d12_command_list_update_conditional_rendering_state(list, true);
         }
 
-        d3d12_command_list_update_conditional_rendering_state(list, true);
         VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
-        d3d12_command_list_update_conditional_rendering_state(list, false);
+        if (!(list->rendering_info.state_flags & VKD3D_RENDERING_END_OF_COMMAND_LIST))
+            d3d12_command_list_update_conditional_rendering_state(list, false);
         d3d12_command_list_sync_tiler_renderpass_writes(list, &rendering_info);
     }
 
@@ -6334,7 +6337,7 @@ static void d3d12_command_list_execute_deferred_clear(struct d3d12_command_list 
     const struct vkd3d_deferred_clear *clear)
 {
     d3d12_command_list_load_attachment(list, clear->resource, clear->view,
-            clear->clear_aspects, &clear->clear_value, 0u, NULL, VK_ATTACHMENT_LOAD_OP_CLEAR);
+            clear->clear_aspects, &clear->clear_value, 0u, NULL, VK_ATTACHMENT_LOAD_OP_CLEAR, false);
 }
 
 static bool vkd3d_check_rtv_overlap(const struct d3d12_rtv_desc *rtv,
@@ -7457,6 +7460,7 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(d3d12_command_list_ifa
     }
 
     d3d12_command_list_flush_dgc_batch(list);
+    d3d12_command_list_end_transfer_batch(list, false);
     d3d12_command_list_update_conditional_rendering_state(list, true);
 
 #ifdef VKD3D_ENABLE_PROFILING
@@ -11509,7 +11513,8 @@ static void d3d12_command_list_copy_image(struct d3d12_command_list *list,
 
         d3d12_command_list_update_conditional_rendering_state(list, true);
         VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
-        d3d12_command_list_update_conditional_rendering_state(list, false);
+        if (!(list->rendering_info.state_flags & VKD3D_RENDERING_END_OF_COMMAND_LIST))
+            d3d12_command_list_update_conditional_rendering_state(list, false);
         d3d12_command_list_debug_mark_end_region(list);
 
 cleanup:
@@ -14061,7 +14066,8 @@ cleanup_compute:
 
             d3d12_command_list_update_conditional_rendering_state(list, true);
             VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
-            d3d12_command_list_update_conditional_rendering_state(list, false);
+            if (!(list->rendering_info.state_flags & VKD3D_RENDERING_END_OF_COMMAND_LIST))
+                d3d12_command_list_update_conditional_rendering_state(list, false);
 
 cleanup_graphics:
             if (dst_view)
@@ -17423,7 +17429,7 @@ static void d3d12_command_list_clear_attachment(struct d3d12_command_list *list,
 
             d3d12_command_list_load_attachment(list, resource, view,
                     clear_aspects, clear_value, rect_count, rects,
-                    VK_ATTACHMENT_LOAD_OP_CLEAR);
+                    VK_ATTACHMENT_LOAD_OP_CLEAR, is_predicated);
         }
     }
     else
@@ -21562,6 +21568,8 @@ static void d3d12_command_list_decode_sampler_feedback(struct d3d12_command_list
     }
     else
     {
+        bool is_predicated = d3d12_command_list_is_predicated(list);
+
         vk_image_barrier[0].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 
         memset(&dst_image_view_desc, 0, sizeof(dst_image_view_desc));
@@ -21582,6 +21590,8 @@ static void d3d12_command_list_decode_sampler_feedback(struct d3d12_command_list
         vk_image_barrier[1].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         vk_image_barrier[1].srcAccessMask = 0;
         vk_image_barrier[1].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        if (is_predicated)
+            vk_image_barrier[1].dstAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
         vk_image_barrier[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         vk_image_barrier[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         vk_image_barrier[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -21669,7 +21679,7 @@ static void d3d12_command_list_decode_sampler_feedback(struct d3d12_command_list
         memset(&attachment_info, 0, sizeof(attachment_info));
         attachment_info.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         attachment_info.imageLayout = vk_image_barrier[1].newLayout;
-        attachment_info.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachment_info.loadOp = is_predicated ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         attachment_info.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
         viewport.x = (float)rendering_info.renderArea.offset.x;
@@ -21754,7 +21764,9 @@ static void d3d12_command_list_decode_sampler_feedback(struct d3d12_command_list
             viewport.width = (float)rendering_info.renderArea.extent.width;
             viewport.height = (float)rendering_info.renderArea.extent.height;
 
+            d3d12_command_list_update_conditional_rendering_state(list, true);
             VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
+            d3d12_command_list_update_conditional_rendering_state(list, false);
             VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                     pipeline_info.vk_pipeline));
             VK_CALL(vkCmdSetViewport(list->cmd.vk_command_buffer, 0, 1, &viewport));
@@ -21765,7 +21777,10 @@ static void d3d12_command_list_decode_sampler_feedback(struct d3d12_command_list
                     sizeof(args), &args);
 
             VK_CALL(vkCmdDraw(list->cmd.vk_command_buffer, 3, dst_image_view_desc.layer_count, 0, 0));
+            d3d12_command_list_update_conditional_rendering_state(list, true);
             VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
+            if (!(list->rendering_info.state_flags & VKD3D_RENDERING_END_OF_COMMAND_LIST))
+                d3d12_command_list_update_conditional_rendering_state(list, false);
 
             dst_image_view_desc.miplevel_idx++;
             args.mip_level++;
@@ -22987,6 +23002,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
 static void STDMETHODCALLTYPE d3d12_command_list_EndRenderPass(d3d12_command_list_iface *iface)
 {
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+    struct vkd3d_predication_state saved_predication;
     bool terminating;
 
     TRACE("iface %p.\n", iface);
@@ -23020,7 +23036,15 @@ static void STDMETHODCALLTYPE d3d12_command_list_EndRenderPass(d3d12_command_lis
         d3d12_command_list_end_current_render_pass(list, false);
         list->rendering_info.keep_resolves_and_discards = false;
         d3d12_command_list_debug_mark_begin_region(list, "EndRenderPass");
+        /* Per D3D12 spec, EndRenderPass EndingAccess resolves are not affected by SetPredication. */
+        saved_predication = list->predication;
+        d3d12_command_list_update_conditional_rendering_state(list, true);
+        memset(&list->predication, 0, sizeof(list->predication));
         d3d12_command_list_resolve_render_pass_attachments(list);
+        list->predication = saved_predication;
+        list->predication.current_enabled = false;
+        if (saved_predication.current_enabled)
+            d3d12_command_list_update_conditional_rendering_state(list, false);
 
         /* Bound render targets are implicitly unbound after the render pass */
 
