@@ -6462,7 +6462,13 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     if (vk_info->EXT_depth_clip_enable)
         rs_depth_clip_info_from_d3d12(&graphics->rs_depth_clip_info, &graphics->rs_desc, &desc->rasterizer_state);
 
-    graphics->sample_mask = desc->sample_mask;
+    /* Per D3D11.1/D3D12 TIR spec, SampleMask only masks RTV/DSV outputs and does not
+     * mask rasterizer or UAV coverage when ForcedSampleCount > 0 with no RTV/DSV. */
+    if (!desc->rtv_formats.NumRenderTargets && desc->dsv_format == DXGI_FORMAT_UNKNOWN &&
+            desc->rasterizer_state.ForcedSampleCount > 0)
+        graphics->sample_mask = ~0u;
+    else
+        graphics->sample_mask = desc->sample_mask;
 
     graphics->ms_desc.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     graphics->ms_desc.pNext = NULL;
@@ -7608,6 +7614,7 @@ static HRESULT d3d12_partial_graphics_library_create_base(struct d3d12_device *d
     memset(&no_outputs.rtv_formats, 0, sizeof(no_outputs.rtv_formats));
     no_outputs.sample_desc.Count = 1;
     no_outputs.sample_desc.Quality = 0;
+    no_outputs.sample_mask = ~0u;
     hr = d3d12_partial_graphics_library_create_single(device, &no_outputs, subsets,
             exclude_pixel_shader, false, dual_source_blend, input, library, false, false);
     if (FAILED(hr))
