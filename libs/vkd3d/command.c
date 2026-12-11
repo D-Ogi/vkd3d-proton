@@ -4177,7 +4177,27 @@ static int d3d12_command_list_find_attachment_view(struct d3d12_command_list *li
 static int d3d12_command_list_find_attachment(struct d3d12_command_list *list,
         const struct d3d12_resource *resource, const struct vkd3d_view *view)
 {
-    VkImageSubresourceLayers subresource = vk_subresource_layers_from_view(view);
+    VkImageSubresourceLayers subresource;
+
+    if (view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
+    {
+        unsigned int i;
+
+        if (!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE))
+            return -1;
+
+        for (i = 0; i < list->rendering_info.info.colorAttachmentCount; i++)
+        {
+            if (!(list->rendering_info.rtv_mask & (1u << i)))
+                continue;
+
+            if (list->rtvs[i].view == view)
+                return i;
+        }
+        return -1;
+    }
+
+    subresource = vk_subresource_layers_from_view(view);
     return d3d12_command_list_find_attachment_view(list, resource, &subresource);
 }
 
@@ -5497,6 +5517,196 @@ static void d3d12_command_list_flush_subresource_updates(struct d3d12_command_li
      * barrier is necessary as submissions will emit a host barrier. */
 }
 
+static bool d3d12_command_list_has_buffer_rtv(const struct d3d12_command_list *list)
+{
+    unsigned int i;
+
+    for (i = 0; i < list->rendering_info.info.colorAttachmentCount; i++)
+    {
+        if (list->rtvs[i].view && list->rtvs[i].view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
+            return true;
+    }
+
+    return false;
+}
+
+static void d3d12_command_list_buffer_rtv_upload(struct d3d12_command_list *list,
+        struct d3d12_resource *resource, struct vkd3d_view *view)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    struct vkd3d_owned_image *owned = view->owned_image;
+    VkBufferMemoryBarrier2 buf_barrier;
+    VkImageMemoryBarrier2 img_barrier;
+    VkCopyBufferToImageInfo2 copy_info;
+    VkBufferImageCopy2 copy_region;
+    VkDependencyInfo dep_info;
+
+    assert(owned && view->type == VKD3D_VIEW_TYPE_BUFFER_RTV);
+
+    memset(&buf_barrier, 0, sizeof(buf_barrier));
+    buf_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    buf_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    buf_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    buf_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    buf_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    buf_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buf_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buf_barrier.buffer = resource->res.vk_buffer;
+    buf_barrier.offset = owned->buffer_offset;
+    buf_barrier.size = (VkDeviceSize)owned->element_count * view->format->byte_count;
+
+    memset(&img_barrier, 0, sizeof(img_barrier));
+    img_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    img_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+    img_barrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+    img_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    img_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    img_barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    img_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    img_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    img_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    img_barrier.image = owned->vk_image;
+    img_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    img_barrier.subresourceRange.levelCount = 1;
+    img_barrier.subresourceRange.layerCount = 1;
+
+    memset(&dep_info, 0, sizeof(dep_info));
+    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep_info.bufferMemoryBarrierCount = 1;
+    dep_info.pBufferMemoryBarriers = &buf_barrier;
+    dep_info.imageMemoryBarrierCount = 1;
+    dep_info.pImageMemoryBarriers = &img_barrier;
+    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+
+    memset(&copy_region, 0, sizeof(copy_region));
+    copy_region.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
+    copy_region.bufferOffset = owned->buffer_offset;
+    copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy_region.imageSubresource.layerCount = 1;
+    copy_region.imageExtent.width = owned->element_count;
+    copy_region.imageExtent.height = 1;
+    copy_region.imageExtent.depth = 1;
+
+    memset(&copy_info, 0, sizeof(copy_info));
+    copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2;
+    copy_info.srcBuffer = resource->res.vk_buffer;
+    copy_info.dstImage = owned->vk_image;
+    copy_info.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    copy_info.regionCount = 1;
+    copy_info.pRegions = &copy_region;
+    VK_CALL(vkCmdCopyBufferToImage2(list->cmd.vk_command_buffer, &copy_info));
+
+    memset(&img_barrier, 0, sizeof(img_barrier));
+    img_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    img_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    img_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    img_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    img_barrier.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    img_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    img_barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    img_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    img_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    img_barrier.image = owned->vk_image;
+    img_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    img_barrier.subresourceRange.levelCount = 1;
+    img_barrier.subresourceRange.layerCount = 1;
+
+    dep_info.bufferMemoryBarrierCount = 0;
+    dep_info.pBufferMemoryBarriers = NULL;
+    dep_info.imageMemoryBarrierCount = 1;
+    dep_info.pImageMemoryBarriers = &img_barrier;
+    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+}
+
+static void d3d12_command_list_buffer_rtv_download(struct d3d12_command_list *list,
+        struct d3d12_resource *resource, struct vkd3d_view *view)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    struct vkd3d_owned_image *owned = view->owned_image;
+    VkBufferMemoryBarrier2 buf_barrier;
+    VkImageMemoryBarrier2 img_barrier;
+    VkCopyImageToBufferInfo2 copy_info;
+    VkBufferImageCopy2 copy_region;
+    VkDependencyInfo dep_info;
+
+    assert(owned && view->type == VKD3D_VIEW_TYPE_BUFFER_RTV);
+
+    memset(&buf_barrier, 0, sizeof(buf_barrier));
+    buf_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    buf_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    buf_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    buf_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    buf_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    buf_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buf_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buf_barrier.buffer = resource->res.vk_buffer;
+    buf_barrier.offset = owned->buffer_offset;
+    buf_barrier.size = (VkDeviceSize)owned->element_count * view->format->byte_count;
+
+    memset(&img_barrier, 0, sizeof(img_barrier));
+    img_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    img_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    img_barrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    img_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    img_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    img_barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    img_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    img_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    img_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    img_barrier.image = owned->vk_image;
+    img_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    img_barrier.subresourceRange.levelCount = 1;
+    img_barrier.subresourceRange.layerCount = 1;
+
+    memset(&dep_info, 0, sizeof(dep_info));
+    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep_info.bufferMemoryBarrierCount = 1;
+    dep_info.pBufferMemoryBarriers = &buf_barrier;
+    dep_info.imageMemoryBarrierCount = 1;
+    dep_info.pImageMemoryBarriers = &img_barrier;
+    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+
+    memset(&copy_region, 0, sizeof(copy_region));
+    copy_region.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
+    copy_region.bufferOffset = owned->buffer_offset;
+    copy_region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    copy_region.imageSubresource.layerCount = 1;
+    copy_region.imageExtent.width = owned->element_count;
+    copy_region.imageExtent.height = 1;
+    copy_region.imageExtent.depth = 1;
+
+    memset(&copy_info, 0, sizeof(copy_info));
+    copy_info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2;
+    copy_info.srcImage = owned->vk_image;
+    copy_info.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    copy_info.dstBuffer = resource->res.vk_buffer;
+    copy_info.regionCount = 1;
+    copy_info.pRegions = &copy_region;
+    VK_CALL(vkCmdCopyImageToBuffer2(list->cmd.vk_command_buffer, &copy_info));
+}
+
+static void d3d12_command_list_upload_buffer_rtvs(struct d3d12_command_list *list)
+{
+    unsigned int i;
+
+    for (i = 0; i < list->rendering_info.info.colorAttachmentCount; i++)
+    {
+        if (list->rtvs[i].view && list->rtvs[i].view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
+            d3d12_command_list_buffer_rtv_upload(list, list->rtvs[i].resource, list->rtvs[i].view);
+    }
+}
+
+static void d3d12_command_list_download_buffer_rtvs(struct d3d12_command_list *list)
+{
+    unsigned int i;
+
+    for (i = 0; i < list->rendering_info.info.colorAttachmentCount; i++)
+    {
+        if (list->rtvs[i].view && list->rtvs[i].view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
+            d3d12_command_list_buffer_rtv_download(list, list->rtvs[i].resource, list->rtvs[i].view);
+    }
+}
+
 static void d3d12_command_list_emit_render_pass_transition(struct d3d12_command_list *list,
         enum vkd3d_render_pass_transition_mode mode)
 {
@@ -5518,6 +5728,13 @@ static void d3d12_command_list_emit_render_pass_transition(struct d3d12_command_
 
         if (!rtv->view)
             continue;
+
+        if (rtv->view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
+        {
+            if (mode == VKD3D_RENDER_PASS_TRANSITION_MODE_BEGIN)
+                d3d12_command_list_track_resource_usage(list, rtv->resource, true);
+            continue;
+        }
 
         if (mode == VKD3D_RENDER_PASS_TRANSITION_MODE_BEGIN)
         {
@@ -6626,7 +6843,8 @@ static void d3d12_command_list_end_rendering(struct d3d12_command_list *list)
     if (!vkd3d_debug_control_is_test_suite())
         d3d12_command_list_debug_mark_end_region(list);
 
-    suspend_resume = list->device->workarounds.tiler_suspend_resume;
+    suspend_resume = list->device->workarounds.tiler_suspend_resume &&
+            !d3d12_command_list_has_buffer_rtv(list);
 
     if (suspend_resume && (list->rendering_info.state_flags & VKD3D_RENDERING_END_OF_COMMAND_LIST))
     {
@@ -6762,11 +6980,15 @@ void d3d12_command_list_end_current_render_pass(struct d3d12_command_list *list,
                 list->so_counter_buffers, list->so_counter_buffer_offsets));
     }
 
+    if (d3d12_command_list_has_buffer_rtv(list))
+        suspend = false;
+
     if (list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE)
     {
         /* Conditional rendering must be fully inside or fully outside a render pass. */
         d3d12_command_list_update_conditional_rendering_state(list, true);
         d3d12_command_list_end_rendering(list);
+        d3d12_command_list_download_buffer_rtvs(list);
 
         /* Don't break suspend-resume. */
         if (!(list->rendering_info.state_flags & VKD3D_RENDERING_END_OF_COMMAND_LIST))
@@ -6920,6 +7142,11 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
             case D3D12_RESOURCE_STATE_RENDER_TARGET:
                 *stages |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
                 *access |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+                if (resource && d3d12_resource_is_buffer(resource))
+                {
+                    *stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
+                    *access |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                }
                 break;
 
             case D3D12_RESOURCE_STATE_UNORDERED_ACCESS:
@@ -7989,13 +8216,21 @@ static bool d3d12_command_list_update_rendering_info(struct d3d12_command_list *
         if (list->rtvs[i].view)
         {
             attachment->imageView = list->rtvs[i].view->vk_image_view;
-            attachment->imageLayout = d3d12_resource_pick_layout(
-                    list->rtvs[i].resource, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            if (list->rtvs[i].view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
+            {
+                attachment->imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                rendering_info->rtv_mask |= 1u << i;
+            }
+            else
+            {
+                attachment->imageLayout = d3d12_resource_pick_layout(
+                        list->rtvs[i].resource, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
-            rendering_info->rtv_mask |= 1u << i;
+                rendering_info->rtv_mask |= 1u << i;
 
-            d3d12_command_list_fuse_attachment_clear(list, attachment, NULL,
-                list->rtvs[i].resource, list->rtvs[i].view, VK_IMAGE_ASPECT_COLOR_BIT, &barrier);
+                d3d12_command_list_fuse_attachment_clear(list, attachment, NULL,
+                    list->rtvs[i].resource, list->rtvs[i].view, VK_IMAGE_ASPECT_COLOR_BIT, &barrier);
+            }
         }
         else
         {
@@ -9874,7 +10109,8 @@ static void d3d12_command_list_begin_rendering(struct d3d12_command_list *list)
     bool suspend_resume;
     VkResult vr;
 
-    suspend_resume = list->device->workarounds.tiler_suspend_resume;
+    suspend_resume = list->device->workarounds.tiler_suspend_resume &&
+            !d3d12_command_list_has_buffer_rtv(list);
 
     if (suspend_resume && !list->cmd.suspend_resume.block_resume)
     {
@@ -10010,6 +10246,7 @@ static bool d3d12_command_list_begin_render_pass(struct d3d12_command_list *list
 
     /* Conditional rendering must be fully inside or fully outside a render pass. */
     d3d12_command_list_update_conditional_rendering_state(list, true);
+    d3d12_command_list_upload_buffer_rtvs(list);
     d3d12_command_list_begin_rendering(list);
     d3d12_command_list_update_conditional_rendering_state(list, false);
 
@@ -17484,6 +17721,9 @@ static bool d3d12_rect_fully_covers_region(const D3D12_RECT *a, const D3D12_RECT
 static bool vkd3d_rtv_and_aspects_fully_cover_resource(const struct d3d12_resource *resource,
         const struct vkd3d_view *view, VkImageAspectFlags clear_aspects)
 {
+    if (!resource->format || view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
+        return false;
+
     /* Check that we're clearing all aspects. */
     return resource->format->vk_aspect_mask == clear_aspects &&
             resource->desc.MipLevels == 1 &&
@@ -17599,6 +17839,161 @@ static void d3d12_command_list_defer_attachment_clear(struct d3d12_command_list 
         d3d12_command_list_end_current_render_pass(list, false);
 }
 
+static void d3d12_command_list_clear_buffer_rtv(struct d3d12_command_list *list, struct d3d12_resource *resource,
+        struct vkd3d_view *view, const VkClearValue *clear_value, UINT rect_count, const D3D12_RECT *rects,
+        bool allow_predication)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    struct vkd3d_owned_image *owned = view->owned_image;
+    VkRenderingAttachmentInfo attachment_info;
+    VkRenderingInfo rendering_info;
+    VkClearRect stack_rects[16];
+    VkClearRect *clear_rects = stack_rects;
+    uint32_t vk_rect_count = 0;
+    D3D12_RECT full_rect;
+    bool full_clear, is_predicated;
+    unsigned int i;
+
+    assert(owned && view->type == VKD3D_VIEW_TYPE_BUFFER_RTV);
+
+    full_rect.left = 0;
+    full_rect.top = 0;
+    full_rect.right = (LONG)owned->element_count;
+    full_rect.bottom = 1;
+
+    full_clear = !rect_count;
+    for (i = 0; i < rect_count && !full_clear; i++)
+        full_clear = d3d12_rect_fully_covers_region(&rects[i], &full_rect);
+
+    if (full_clear)
+        rect_count = 0;
+
+    is_predicated = allow_predication && d3d12_command_list_is_predicated(list);
+
+    if (!full_clear || is_predicated)
+    {
+        if (rect_count > ARRAY_SIZE(stack_rects))
+        {
+            if (!(clear_rects = vkd3d_calloc(rect_count, sizeof(*clear_rects))))
+            {
+                ERR("Failed to allocate clear rects for buffer RTV.\n");
+                return;
+            }
+        }
+
+        if (rect_count)
+        {
+            for (i = 0; i < rect_count; i++)
+            {
+                if (vk_rect_from_d3d12(&rects[i], &clear_rects[vk_rect_count].rect, &full_rect))
+                {
+                    clear_rects[vk_rect_count].baseArrayLayer = 0;
+                    clear_rects[vk_rect_count].layerCount = 1;
+                    vk_rect_count++;
+                }
+            }
+            if (!vk_rect_count)
+            {
+                if (clear_rects != stack_rects)
+                    vkd3d_free(clear_rects);
+                return;
+            }
+        }
+        else
+        {
+            clear_rects[0].rect.offset.x = 0;
+            clear_rects[0].rect.offset.y = 0;
+            clear_rects[0].rect.extent.width = owned->element_count;
+            clear_rects[0].rect.extent.height = 1;
+            clear_rects[0].baseArrayLayer = 0;
+            clear_rects[0].layerCount = 1;
+            vk_rect_count = 1;
+        }
+    }
+
+    d3d12_command_list_end_current_render_pass(list, false);
+    d3d12_command_list_end_transfer_batch(list, false);
+    d3d12_command_list_track_resource_usage(list, resource, true);
+
+    memset(&attachment_info, 0, sizeof(attachment_info));
+    attachment_info.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    attachment_info.imageView = view->vk_image_view;
+    attachment_info.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    attachment_info.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+    memset(&rendering_info, 0, sizeof(rendering_info));
+    rendering_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    rendering_info.flags = d3d12_device_get_rendering_flags(list->device);
+    rendering_info.renderArea.extent.width = owned->element_count;
+    rendering_info.renderArea.extent.height = 1;
+    rendering_info.layerCount = 1;
+    rendering_info.colorAttachmentCount = 1;
+    rendering_info.pColorAttachments = &attachment_info;
+
+    d3d12_command_list_update_conditional_rendering_state(list, true);
+
+    if (full_clear && !is_predicated)
+    {
+        VkImageMemoryBarrier2 img_barrier;
+        VkDependencyInfo dep_info;
+
+        memset(&img_barrier, 0, sizeof(img_barrier));
+        img_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        img_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+        img_barrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
+        img_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        img_barrier.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        img_barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        img_barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        img_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        img_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        img_barrier.image = owned->vk_image;
+        img_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        img_barrier.subresourceRange.levelCount = 1;
+        img_barrier.subresourceRange.layerCount = 1;
+
+        memset(&dep_info, 0, sizeof(dep_info));
+        dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep_info.imageMemoryBarrierCount = 1;
+        dep_info.pImageMemoryBarriers = &img_barrier;
+        VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+
+        attachment_info.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        attachment_info.clearValue = *clear_value;
+
+        VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
+        VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
+    }
+    else
+    {
+        VkClearAttachment clear_attachment;
+
+        d3d12_command_list_buffer_rtv_upload(list, resource, view);
+
+        attachment_info.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        VK_CALL(vkCmdBeginRendering(list->cmd.vk_command_buffer, &rendering_info));
+        d3d12_command_list_update_conditional_rendering_state(list, false);
+
+        memset(&clear_attachment, 0, sizeof(clear_attachment));
+        clear_attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        clear_attachment.colorAttachment = 0;
+        clear_attachment.clearValue = *clear_value;
+        VK_CALL(vkCmdClearAttachments(list->cmd.vk_command_buffer, 1, &clear_attachment,
+                vk_rect_count, clear_rects));
+
+        d3d12_command_list_update_conditional_rendering_state(list, true);
+        VK_CALL(vkCmdEndRendering(list->cmd.vk_command_buffer));
+    }
+
+    d3d12_command_list_buffer_rtv_download(list, resource, view);
+
+    if (!(list->rendering_info.state_flags & VKD3D_RENDERING_END_OF_COMMAND_LIST))
+        d3d12_command_list_update_conditional_rendering_state(list, false);
+
+    if (clear_rects != stack_rects)
+        vkd3d_free(clear_rects);
+}
+
 static void d3d12_command_list_clear_attachment(struct d3d12_command_list *list, struct d3d12_resource *resource,
         struct vkd3d_view *view, VkImageAspectFlags clear_aspects, const VkClearValue *clear_value, UINT rect_count,
         const D3D12_RECT *rects)
@@ -17611,6 +18006,12 @@ static void d3d12_command_list_clear_attachment(struct d3d12_command_list *list,
     D3D12_RECT full_rect;
     int attachment_idx;
     unsigned int i;
+
+    if (view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
+    {
+        d3d12_command_list_clear_buffer_rtv(list, resource, view, clear_value, rect_count, rects, true);
+        return;
+    }
 
     vk_subresource_layers = vk_subresource_layers_from_view(view);
 
@@ -22410,6 +22811,15 @@ static void d3d12_command_list_load_render_pass_rtv(struct d3d12_command_list *l
 
     vk_clear_color_value_from_d3d12(&clear_value.color, &rt->BeginningAccess.Clear.ClearValue);
 
+    if (rtv_info->view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
+    {
+        if (load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
+            d3d12_command_list_clear_buffer_rtv(list, rtv_info->resource, rtv_info->view, &clear_value, 0, NULL, false);
+        else
+            d3d12_command_list_track_resource_usage(list, rtv_info->resource, true);
+        return;
+    }
+
     full_resource_clear = d3d12_resource_may_alias_other_resources(rtv_info->resource) &&
             vkd3d_rtv_and_aspects_fully_cover_resource(rtv_info->resource, rtv_info->view,
                     load_op != VK_ATTACHMENT_LOAD_OP_LOAD ? rtv_info->format->vk_aspect_mask : 0u);
@@ -23036,7 +23446,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
                 {
                     d3d12_command_list_load_render_pass_rtv(list, &list->rtvs[rt_index], rt);
                 }
-                else if (relaxed_attachment_op && !list->cmd.suspend_resume.block_resume)
+                else if (relaxed_attachment_op && !list->cmd.suspend_resume.block_resume &&
+                        rtv_desc->view->type != VKD3D_VIEW_TYPE_BUFFER_RTV)
                 {
                     /* Purely here so that we can observe correct loadOp compatibility. */
 
@@ -23056,7 +23467,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
                     }
                 }
 
-                if (relaxed_attachment_op && d3d12_render_pass_ending_access_discards(&rt->EndingAccess))
+                if (relaxed_attachment_op && rtv_desc->view->type != VKD3D_VIEW_TYPE_BUFFER_RTV &&
+                        d3d12_render_pass_ending_access_discards(&rt->EndingAccess))
                     list->rendering_info.rtv[rt_index].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             }
             else
@@ -24835,6 +25247,24 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
     src_access = vk_access_flags_from_d3d12_barrier(list, barrier->SyncBefore, barrier->AccessBefore);
     dst_access = vk_access_flags_from_d3d12_barrier(list, barrier->SyncAfter, barrier->AccessAfter);
 
+    /* Buffer RTVs synchronize their shadow image via transfer copies; global barriers
+     * referencing RENDER_TARGET access (or COMMON with RENDER_TARGET/DRAW sync) must
+     * also cover those transfer operations. */
+    if ((barrier->AccessBefore & D3D12_BARRIER_ACCESS_RENDER_TARGET) ||
+            (barrier->AccessBefore == D3D12_BARRIER_ACCESS_COMMON &&
+             (barrier->SyncBefore & (D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DRAW))))
+    {
+        src_stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
+        src_access |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    }
+    if ((barrier->AccessAfter & D3D12_BARRIER_ACCESS_RENDER_TARGET) ||
+            (barrier->AccessAfter == D3D12_BARRIER_ACCESS_COMMON &&
+             (barrier->SyncAfter & (D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DRAW))))
+    {
+        dst_stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
+        dst_access |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    }
+
     src_stages = vk_sanitize_stage_flags_for_access(list, src_stages, src_access);
     dst_stages = vk_sanitize_stage_flags_for_access(list, dst_stages, dst_access);
 
@@ -24884,6 +25314,14 @@ static void d3d12_command_list_process_enhanced_barrier_buffer(struct d3d12_comm
     global.SyncAfter = barrier->SyncAfter;
     global.AccessBefore = barrier->AccessBefore;
     global.AccessAfter = barrier->AccessAfter;
+    if (global.SyncBefore & (D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DRAW))
+        global.SyncBefore |= D3D12_BARRIER_SYNC_COPY;
+    if (global.SyncAfter & (D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DRAW))
+        global.SyncAfter |= D3D12_BARRIER_SYNC_COPY;
+    if (global.AccessBefore & D3D12_BARRIER_ACCESS_RENDER_TARGET)
+        global.AccessBefore |= D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST;
+    if (global.AccessAfter & D3D12_BARRIER_ACCESS_RENDER_TARGET)
+        global.AccessAfter |= D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST;
     d3d12_command_list_process_enhanced_barrier_global(list, batch, &global);
 
     if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))

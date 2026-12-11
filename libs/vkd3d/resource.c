@@ -1485,6 +1485,7 @@ static uint32_t vkd3d_view_entry_hash(const void *key)
     switch (k->view_type)
     {
         case VKD3D_VIEW_TYPE_BUFFER:
+        case VKD3D_VIEW_TYPE_BUFFER_RTV:
         case VKD3D_VIEW_TYPE_ACCELERATION_STRUCTURE:
             hash = hash_uint64((uint64_t)k->u.buffer.buffer);
             hash = hash_combine(hash, hash_uint64(k->u.buffer.offset));
@@ -1553,6 +1554,7 @@ static bool vkd3d_view_entry_compare(const void *key, const struct hash_map_entr
     switch (k->view_type)
     {
         case VKD3D_VIEW_TYPE_BUFFER:
+        case VKD3D_VIEW_TYPE_BUFFER_RTV:
         case VKD3D_VIEW_TYPE_ACCELERATION_STRUCTURE:
             return k->u.buffer.buffer == e->key.u.buffer.buffer &&
                     k->u.buffer.format == e->key.u.buffer.format &&
@@ -1637,7 +1639,8 @@ static void vkd3d_view_tag_debug_name(struct vkd3d_view *view, struct d3d12_devi
     uint64_t vk_object = 0;
     const char *tag = "";
 
-    if (view->type == VKD3D_VIEW_TYPE_IMAGE || view->type == VKD3D_VIEW_TYPE_OWNED_IMAGE)
+    if (view->type == VKD3D_VIEW_TYPE_IMAGE || view->type == VKD3D_VIEW_TYPE_OWNED_IMAGE ||
+            view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
     {
         tag = "ImageView";
         vk_object = (uint64_t)view->vk_image_view;
@@ -1704,6 +1707,18 @@ struct vkd3d_view *vkd3d_view_map_create_view2(struct vkd3d_view_map *view_map,
 
         case VKD3D_VIEW_TYPE_IMAGE:
             success = vkd3d_create_texture_view(device, &key->u.texture, &view);
+            break;
+
+        case VKD3D_VIEW_TYPE_BUFFER_RTV:
+            success = vkd3d_create_owned_image_view(device, VKD3D_VIEW_TYPE_BUFFER_RTV,
+                    key->u.buffer.format,
+                    (uint32_t)(key->u.buffer.size / key->u.buffer.format->byte_count), 1, 1,
+                    VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    key->u.buffer.offset,
+                    (uint32_t)(key->u.buffer.size / key->u.buffer.format->byte_count),
+                    &view);
             break;
 
         case VKD3D_VIEW_TYPE_SAMPLER:
@@ -5452,6 +5467,7 @@ static void vkd3d_view_destroy(struct vkd3d_view *view, struct d3d12_device *dev
             VK_CALL(vkDestroyBufferView(device->vk_device, view->vk_buffer_view, NULL));
             break;
         case VKD3D_VIEW_TYPE_IMAGE:
+        case VKD3D_VIEW_TYPE_BUFFER_RTV:
         case VKD3D_VIEW_TYPE_OWNED_IMAGE:
             VK_CALL(vkDestroyImageView(device->vk_device, view->vk_image_view, NULL));
             if (view->owned_image)
@@ -9566,6 +9582,81 @@ void d3d12_rtv_desc_create_rtv(struct d3d12_rtv_desc *rtv_desc, struct d3d12_dev
 
     if (!(resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
         FIXME("Resource %p does not set D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.\n", resource);
+
+    if (d3d12_resource_is_buffer(resource))
+    {
+        const VkFormatFeatureFlags required_features =
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        const struct vkd3d_format *format;
+        uint64_t bpp, byte_offset, max_elements, element_count;
+
+        if (!resource->res.vk_buffer)
+        {
+            WARN("Buffer resource %p has no backing VkBuffer for RTV.\n", resource);
+            return;
+        }
+
+        if (!desc || desc->ViewDimension != D3D12_RTV_DIMENSION_BUFFER)
+        {
+            WARN("Invalid RTV desc for buffer resource %p.\n", resource);
+            return;
+        }
+
+        if (!(format = vkd3d_get_format(device, desc->Format, false)) ||
+                format->type == VKD3D_FORMAT_TYPE_TYPELESS ||
+                format->vk_aspect_mask != VK_IMAGE_ASPECT_COLOR_BIT || !format->byte_count ||
+                (format->vk_format_features & required_features) != required_features)
+        {
+            WARN("Unsupported buffer RTV format %#x.\n", desc->Format);
+            return;
+        }
+
+        bpp = format->byte_count;
+        if (desc->Buffer.FirstElement > resource->desc.Width / bpp)
+        {
+            WARN("Buffer RTV FirstElement %"PRIu64" out of bounds (width %"PRIu64", bpp %"PRIu64").\n",
+                    desc->Buffer.FirstElement, resource->desc.Width, bpp);
+            return;
+        }
+
+        byte_offset = desc->Buffer.FirstElement * bpp;
+        if (byte_offset >= resource->desc.Width)
+            return;
+
+        max_elements = (resource->desc.Width - byte_offset) / bpp;
+        element_count = min((uint64_t)desc->Buffer.NumElements, max_elements);
+        if (!element_count || element_count > device->device_info.properties2.properties.limits.maxImageDimension2D)
+        {
+            WARN("Unsupported buffer RTV element count %"PRIu64" (first %"PRIu64", num %u, width %"PRIu64").\n",
+                    element_count, desc->Buffer.FirstElement, desc->Buffer.NumElements, resource->desc.Width);
+            return;
+        }
+
+        memset(&key, 0, sizeof(key));
+        key.view_type = VKD3D_VIEW_TYPE_BUFFER_RTV;
+        key.u.buffer.buffer = resource->res.vk_buffer;
+        key.u.buffer.format = format;
+        key.u.buffer.offset = resource->mem.offset + byte_offset;
+        key.u.buffer.size = element_count * bpp;
+        key.u.buffer.usage = 0;
+
+        if (!(view = vkd3d_view_map_create_view(&resource->view_map, device, &key)))
+            return;
+
+        vkd3d_descriptor_debug_register_view_cookie(device->descriptor_qa_global_info, view->cookie, resource->res.cookie);
+
+        rtv_desc->sample_count = VK_SAMPLE_COUNT_1_BIT;
+        rtv_desc->format = format;
+        rtv_desc->width = (uint32_t)element_count;
+        rtv_desc->height = 1;
+        rtv_desc->layer_count = 1;
+        rtv_desc->view = view;
+        rtv_desc->resource = resource;
+        rtv_desc->plane_write_enable = 1u << 0;
+        return;
+    }
 
     if (!init_default_texture_view_desc(&key.u.texture, resource, desc ? desc->Format : 0))
         return;

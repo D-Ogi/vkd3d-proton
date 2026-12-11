@@ -1380,6 +1380,7 @@ enum vkd3d_view_type
 {
     VKD3D_VIEW_TYPE_BUFFER,
     VKD3D_VIEW_TYPE_IMAGE,
+    VKD3D_VIEW_TYPE_BUFFER_RTV,
     VKD3D_VIEW_TYPE_OWNED_IMAGE,
     VKD3D_VIEW_TYPE_SAMPLER,
     VKD3D_VIEW_TYPE_ACCELERATION_STRUCTURE
@@ -7756,7 +7757,15 @@ static inline VkExtent3D d3d12_resource_desc_get_subresource_extent(const struct
 
 static inline VkExtent3D d3d12_resource_get_view_subresource_extent(const struct d3d12_resource *resource, const struct vkd3d_view *view)
 {
-    VkImageSubresourceLayers vk_subresource = vk_subresource_layers_from_view(view);
+    VkImageSubresourceLayers vk_subresource;
+
+    if (view->type == VKD3D_VIEW_TYPE_BUFFER_RTV)
+    {
+        VkExtent3D extent = { view->owned_image->element_count, 1, 1 };
+        return extent;
+    }
+
+    vk_subresource = vk_subresource_layers_from_view(view);
     return d3d12_resource_desc_get_vk_subresource_extent(&resource->desc, resource->format, &vk_subresource);
 }
 
