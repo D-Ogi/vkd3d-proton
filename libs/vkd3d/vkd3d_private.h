@@ -177,6 +177,7 @@ struct vkd3d_vulkan_info
     bool EXT_device_generated_commands;
     bool EXT_image_view_min_lod;
     bool EXT_robustness2;
+    bool EXT_sample_locations;
     bool EXT_shader_stencil_export;
     bool EXT_transform_feedback;
     bool EXT_vertex_attribute_divisor;
@@ -2306,6 +2307,7 @@ struct vkd3d_fragment_output_pipeline_desc
 
     VkSampleMask ms_sample_mask;
     VkPipelineMultisampleStateCreateInfo ms_info;
+    bool use_center_sample_locations;
 
     VkFormat rt_formats[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     VkPipelineRenderingCreateInfo rt_info;
@@ -2402,6 +2404,7 @@ struct d3d12_graphics_pipeline_state
     D3D12_INDEX_BUFFER_STRIP_CUT_VALUE index_buffer_strip_cut_value;
     VkPipelineRasterizationStateCreateInfo rs_desc;
     VkPipelineMultisampleStateCreateInfo ms_desc;
+    bool use_center_sample_locations;
     unsigned int forced_sample_count;
     unsigned int partial_fixed_forced_samples;
     bool partial_tir_outputs;
@@ -6188,6 +6191,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceAccelerationStructurePropertiesKHR acceleration_structure_properties;
     VkPhysicalDeviceFragmentShadingRatePropertiesKHR fragment_shading_rate_properties;
     VkPhysicalDeviceConservativeRasterizationPropertiesEXT conservative_rasterization_properties;
+    VkPhysicalDeviceSampleLocationsPropertiesEXT sample_locations_properties;
     VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT device_generated_commands_properties;
     VkPhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties;
     VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT shader_module_identifier_properties;

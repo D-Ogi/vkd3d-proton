@@ -1003,7 +1003,12 @@ static HRESULT vkd3d_get_image_create_info_tiling(struct d3d12_device *device,
     }
 
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    {
         image_info->usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        if (device->vk_info.EXT_sample_locations && desc->SampleDesc.Count > 1 &&
+                (format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT))
+            image_info->flags |= VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
+    }
     if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
         image_info->usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     /* Multisample resolve may require shader access */

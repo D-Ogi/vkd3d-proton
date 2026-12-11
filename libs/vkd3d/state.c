@@ -4769,6 +4769,37 @@ void vkd3d_vertex_input_pipeline_free(struct hash_map_entry *entry, void *userda
 
 
 
+#ifndef D3D12_STANDARD_MULTISAMPLE_PATTERN
+#define D3D12_STANDARD_MULTISAMPLE_PATTERN 0xffffffffu
+#endif
+#ifndef D3D12_CENTER_MULTISAMPLE_PATTERN
+#define D3D12_CENTER_MULTISAMPLE_PATTERN 0xfffffffeu
+#endif
+
+static void vkd3d_init_center_sample_locations(VkPipelineSampleLocationsStateCreateInfoEXT *info,
+        VkSampleLocationEXT *locations, VkSampleCountFlagBits sample_count)
+{
+    uint32_t count = (uint32_t)sample_count;
+    uint32_t i;
+
+    assert(count > 1 && count <= 16);
+    for (i = 0; i < count; ++i)
+    {
+        locations[i].x = 0.5f;
+        locations[i].y = 0.5f;
+    }
+
+    memset(info, 0, sizeof(*info));
+    info->sType = VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT;
+    info->sampleLocationsEnable = VK_TRUE;
+    info->sampleLocationsInfo.sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
+    info->sampleLocationsInfo.sampleLocationsPerPixel = sample_count;
+    info->sampleLocationsInfo.sampleLocationGridSize.width = 1;
+    info->sampleLocationsInfo.sampleLocationGridSize.height = 1;
+    info->sampleLocationsInfo.sampleLocationsCount = count;
+    info->sampleLocationsInfo.pSampleLocations = locations;
+}
+
 void vkd3d_fragment_output_pipeline_desc_init(struct vkd3d_fragment_output_pipeline_desc *desc,
         struct d3d12_pipeline_state *state, const struct vkd3d_format *dsv_format,
         uint32_t dynamic_view_mask, uint32_t dynamic_state_flags)
@@ -4793,6 +4824,7 @@ void vkd3d_fragment_output_pipeline_desc_init(struct vkd3d_fragment_output_pipel
     desc->ms_info.minSampleShading = graphics->ms_desc.minSampleShading;
     desc->ms_info.alphaToCoverageEnable = graphics->ms_desc.alphaToCoverageEnable;
     desc->ms_info.alphaToOneEnable = graphics->ms_desc.alphaToOneEnable;
+    desc->use_center_sample_locations = graphics->use_center_sample_locations;
 
     for (i = 0; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; i++)
     {
@@ -4856,12 +4888,25 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct vkd3d_fragment_output_pipeline_desc desc_copy = *desc;
     VkGraphicsPipelineLibraryCreateInfoEXT library_create_info;
+    VkPipelineSampleLocationsStateCreateInfoEXT sample_locations_info;
+    VkSampleLocationEXT sample_locations[16];
     VkGraphicsPipelineCreateInfo create_info;
     VkPipelineCreateFlags2CreateInfo flags2;
     VkPipeline vk_pipeline;
     VkResult vr;
 
     vkd3d_fragment_output_pipeline_desc_prepare(&desc_copy);
+
+    if (desc_copy.use_center_sample_locations && device->vk_info.EXT_sample_locations &&
+            desc_copy.ms_info.rasterizationSamples > VK_SAMPLE_COUNT_1_BIT &&
+            desc_copy.ms_info.rasterizationSamples <= VK_SAMPLE_COUNT_16_BIT &&
+            (device->device_info.sample_locations_properties.sampleLocationSampleCounts &
+                desc_copy.ms_info.rasterizationSamples))
+    {
+        vkd3d_init_center_sample_locations(&sample_locations_info, sample_locations,
+                desc_copy.ms_info.rasterizationSamples);
+        vk_prepend_struct(&desc_copy.ms_info, &sample_locations_info);
+    }
 
     memset(&library_create_info, 0, sizeof(library_create_info));
     library_create_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
@@ -5005,7 +5050,7 @@ uint32_t d3d12_graphics_pipeline_state_get_dynamic_state_flags(struct d3d12_pipe
 
     /* Enable dynamic sample count for multisampled pipelines so we can work around
      * bugs where the app may render to a single sampled render target. */
-    if (!graphics->forced_sample_count &&
+    if (!graphics->forced_sample_count && !graphics->use_center_sample_locations &&
             d3d12_graphics_pipeline_needs_dynamic_rasterization_samples(&state->graphics) &&
             state->device->device_info.extended_dynamic_state3_features.extendedDynamicState3RasterizationSamples)
         dynamic_state_flags |= VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES;
@@ -5748,8 +5793,25 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     }
 
     sample_count = vk_samples_from_dxgi_sample_desc(&desc->sample_desc);
+    graphics->use_center_sample_locations = false;
     if (desc->sample_desc.Count != 1 && desc->sample_desc.Quality)
-        WARN("Ignoring sample quality %u.\n", desc->sample_desc.Quality);
+    {
+        if (desc->sample_desc.Quality == D3D12_CENTER_MULTISAMPLE_PATTERN &&
+                !desc->rasterizer_state.ForcedSampleCount)
+        {
+            if (device->vk_info.EXT_sample_locations &&
+                    sample_count > VK_SAMPLE_COUNT_1_BIT && sample_count <= VK_SAMPLE_COUNT_16_BIT &&
+                    (device->device_info.sample_locations_properties.sampleLocationSampleCounts & sample_count))
+                graphics->use_center_sample_locations = true;
+            else
+                WARN("Center multisample pattern requested, but VK_EXT_sample_locations does not support sample count %u.\n",
+                        desc->sample_desc.Count);
+        }
+        else if (desc->sample_desc.Quality != D3D12_STANDARD_MULTISAMPLE_PATTERN)
+        {
+            WARN("Ignoring sample quality %u.\n", desc->sample_desc.Quality);
+        }
+    }
 
     /* VulkanOn12.md, sample counts with no outputs: without render targets and depth-stencil
      * format, SampleDesc.Count can be any count of SupportedSampleCountsWithNoOutputs. If it is
@@ -8440,6 +8502,8 @@ static VkPipeline d3d12_pipeline_state_create_pipeline_variant_internal(struct d
     bool has_vertex_input_state, has_fragment_output_state;
     VkPipelineCreationFeedbackCreateInfoEXT feedback_info;
     VkPipelineMultisampleStateCreateInfo multisample_info;
+    VkPipelineSampleLocationsStateCreateInfoEXT sample_locations_info;
+    VkSampleLocationEXT sample_locations[16];
     VkPipelineDynamicStateCreateInfo dynamic_create_info;
     struct vkd3d_queue_timeline_trace_cookie cookie;
     struct d3d12_device *device = state->device;
@@ -8562,6 +8626,17 @@ static VkPipeline d3d12_pipeline_state_create_pipeline_variant_internal(struct d
 
     if (key && key->rasterization_samples)
         multisample_info.rasterizationSamples = key->rasterization_samples;
+
+    if (graphics->use_center_sample_locations && device->vk_info.EXT_sample_locations &&
+            multisample_info.rasterizationSamples > VK_SAMPLE_COUNT_1_BIT &&
+            multisample_info.rasterizationSamples <= VK_SAMPLE_COUNT_16_BIT &&
+            (device->device_info.sample_locations_properties.sampleLocationSampleCounts &
+                multisample_info.rasterizationSamples))
+    {
+        vkd3d_init_center_sample_locations(&sample_locations_info, sample_locations,
+                multisample_info.rasterizationSamples);
+        vk_prepend_struct(&multisample_info, &sample_locations_info);
+    }
 
     if (has_fragment_output_state)
         pipeline_desc.pColorBlendState = &fragment_output_desc.cb_info;
