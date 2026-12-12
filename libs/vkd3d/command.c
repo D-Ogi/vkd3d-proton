@@ -12705,7 +12705,7 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
 
     memset(&src_view_desc, 0, sizeof(src_view_desc));
     src_view_desc.image = src_resource->res.vk_image;
-    src_view_desc.view_type = VK_IMAGE_VIEW_TYPE_2D;
+    src_view_desc.view_type = vkd3d_meta_get_copy_image_to_buffer_view_type(src_resource->desc.Dimension);
     src_view_desc.format = vkd3d_format_from_d3d12_resource_desc(list->device, &src_resource->desc, src_resource->desc.Format);
     src_view_desc.image_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
     src_view_desc.allowed_swizzle = false;
@@ -12719,7 +12719,7 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
     use_heap = view_index != UINT32_MAX;
 
     if (FAILED(vkd3d_meta_get_copy_image_to_buffer_pipeline(&list->device->meta_ops,
-        src_view_desc.format, &copy_pipeline_info, use_heap)))
+        src_view_desc.format, src_view_desc.view_type, &copy_pipeline_info, use_heap)))
     {
         ERR("Failed to get copy image to buffer pipeline.\n");
         return;
@@ -12773,9 +12773,18 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
             copy_pipeline_info.vk_pipeline_layout,
             VK_SHADER_STAGE_COMPUTE_BIT, sizeof(compute_args), &compute_args);
 
-    VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer,
-            vkd3d_compute_workgroup_count(info->copy.buffer_image.imageExtent.width, 8),
-            vkd3d_compute_workgroup_count(info->copy.buffer_image.imageExtent.height, 8), 1u));
+    if (src_view_desc.view_type == VK_IMAGE_VIEW_TYPE_1D)
+    {
+        VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer,
+                vkd3d_compute_workgroup_count(info->copy.buffer_image.imageExtent.width, 64),
+                1u, 1u));
+    }
+    else
+    {
+        VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer,
+                vkd3d_compute_workgroup_count(info->copy.buffer_image.imageExtent.width, 8),
+                vkd3d_compute_workgroup_count(info->copy.buffer_image.imageExtent.height, 8), 1u));
+    }
 
     memset(&barrier, 0, sizeof(barrier));
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;

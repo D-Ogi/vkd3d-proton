@@ -35,8 +35,6 @@
 static UINT global_cookie_counter;
 static UINT global_cookie_va_timestamp;
 
-static bool d3d12_resource_supports_small_resource_alignment(const D3D12_RESOURCE_DESC1 *desc,
-        const struct vkd3d_format *format);
 
 struct vkd3d_cookie vkd3d_allocate_cookie(void)
 {
@@ -3127,10 +3125,13 @@ static bool d3d12_resource_validate_texture_format(const D3D12_RESOURCE_DESC1 *d
     return true;
 }
 
-static bool d3d12_resource_supports_small_resource_alignment(const D3D12_RESOURCE_DESC1 *desc,
+bool d3d12_resource_supports_small_resource_alignment(const D3D12_RESOURCE_DESC1 *desc,
         const struct vkd3d_format *format)
 {
-    uint64_t estimated_size;
+    uint64_t blocks_x, blocks_y, block_bytes, max_blocks, estimated_size;
+
+    if (!desc || !format)
+        return false;
 
     if (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
         return false;
@@ -3139,9 +3140,27 @@ static bool d3d12_resource_supports_small_resource_alignment(const D3D12_RESOURC
     if (desc->SampleDesc.Count > 1)
         return false;
 
+    /* Planar and multi-plane formats (e.g. NV12/P010/P016 where byte_count == 0) do not support 4K alignment. */
+    if (format->plane_count > 1 || !format->byte_count || !format->block_byte_count ||
+            !format->block_width || !format->block_height)
+        return false;
+
+    if (!desc->Width || !desc->Height)
+        return false;
+
+    if (desc->Width > UINT64_MAX - (format->block_width - 1))
+        return false;
+
+    blocks_x = (desc->Width + format->block_width - 1) / format->block_width;
+    blocks_y = ((uint64_t)desc->Height + format->block_height - 1) / format->block_height;
+    block_bytes = (uint64_t)format->byte_count * format->block_byte_count;
+    max_blocks = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT / block_bytes;
+
+    if (!max_blocks || blocks_x > max_blocks || blocks_y > max_blocks / blocks_x)
+        return false;
+
     /* Windows uses the slice size to determine small alignment eligibility. DepthOrArraySize is ignored. */
-    estimated_size = desc->Width * desc->Height * format->byte_count * format->block_byte_count
-            / (format->block_width * format->block_height);
+    estimated_size = blocks_x * blocks_y * block_bytes;
 
     return estimated_size <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
 }

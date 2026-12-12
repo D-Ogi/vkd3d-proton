@@ -1313,6 +1313,8 @@ static inline struct vkd3d_cookie vkd3d_null_cookie(void)
 }
 
 bool d3d12_resource_is_cpu_accessible(const struct d3d12_resource *resource);
+bool d3d12_resource_supports_small_resource_alignment(const D3D12_RESOURCE_DESC1 *desc,
+        const struct vkd3d_format *format);
 void d3d12_resource_promote_desc(const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_DESC1 *desc1);
 HRESULT d3d12_resource_validate_desc(const D3D12_RESOURCE_DESC1 *desc,
         UINT num_castable_formats, const DXGI_FORMAT *castable_formats,
@@ -5499,6 +5501,7 @@ struct vkd3d_copy_buffer_image_ops
     VkPipelineLayout vk_pipeline_layout_buffer_to_d24;
 
     VkPipeline vk_pipeline_buffer_to_d24;
+    VkPipeline vk_pipeline_d24_1d_to_buffer;
     VkPipeline vk_pipeline_d24_to_buffer;
 };
 
@@ -6213,10 +6216,12 @@ static inline VkExtent3D vkd3d_meta_get_clear_buffer_uav_workgroup_size()
 HRESULT vkd3d_meta_get_copy_image_pipeline(struct vkd3d_meta_ops *meta_ops,
         const struct vkd3d_copy_image_pipeline_key *key, struct vkd3d_copy_image_info *info, bool heap);
 HRESULT vkd3d_meta_get_copy_image_to_buffer_pipeline(struct vkd3d_meta_ops *meta_ops,
-        const struct vkd3d_format *image_format, struct vkd3d_copy_image_info *info, bool heap);
+        const struct vkd3d_format *image_format, VkImageViewType view_type,
+        struct vkd3d_copy_image_info *info, bool heap);
 HRESULT vkd3d_meta_get_copy_buffer_to_scratch_pipeline(struct vkd3d_meta_ops *meta_ops,
         const struct vkd3d_format *image_format, struct vkd3d_copy_image_info *info, bool heap);
 VkImageViewType vkd3d_meta_get_copy_image_view_type(D3D12_RESOURCE_DIMENSION dim);
+VkImageViewType vkd3d_meta_get_copy_image_to_buffer_view_type(D3D12_RESOURCE_DIMENSION dim);
 const struct vkd3d_format *vkd3d_meta_get_copy_image_attachment_format(struct vkd3d_meta_ops *meta_ops,
         const struct vkd3d_format *dst_format, const struct vkd3d_format *src_format,
         VkImageAspectFlags dst_aspect, VkImageAspectFlags src_aspect);

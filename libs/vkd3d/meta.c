@@ -764,6 +764,7 @@ static void vkd3d_copy_buffer_image_ops_cleanup(struct vkd3d_copy_buffer_image_o
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
     VK_CALL(vkDestroyPipeline(device->vk_device, meta_copy_buffer_image_ops->vk_pipeline_buffer_to_d24, NULL));
+    VK_CALL(vkDestroyPipeline(device->vk_device, meta_copy_buffer_image_ops->vk_pipeline_d24_1d_to_buffer, NULL));
     VK_CALL(vkDestroyPipeline(device->vk_device, meta_copy_buffer_image_ops->vk_pipeline_d24_to_buffer, NULL));
 
     VK_CALL(vkDestroyPipelineLayout(device->vk_device, meta_copy_buffer_image_ops->vk_pipeline_layout_buffer_to_d24, NULL));
@@ -818,6 +819,11 @@ static HRESULT vkd3d_copy_buffer_image_ops_init(struct vkd3d_copy_buffer_image_o
         goto fail;
     }
 
+    if ((vr = vkd3d_meta_create_compute_pipeline(device, sizeof(cs_copy_emulated_d24_1d_to_buffer),
+            cs_copy_emulated_d24_1d_to_buffer, meta_copy_buffer_image_ops->vk_pipeline_layout_d24_to_buffer,
+            NULL, true, NULL, &meta_copy_buffer_image_ops->vk_pipeline_d24_1d_to_buffer)) < 0)
+        goto fail;
+
     if ((vr = vkd3d_meta_create_compute_pipeline(device, sizeof(cs_copy_emulated_d24_to_buffer),
             cs_copy_emulated_d24_to_buffer, meta_copy_buffer_image_ops->vk_pipeline_layout_d24_to_buffer,
             NULL, true, NULL, &meta_copy_buffer_image_ops->vk_pipeline_d24_to_buffer)) < 0)
@@ -835,8 +841,23 @@ fail:
     return hresult_from_vk_result(vr);
 }
 
+VkImageViewType vkd3d_meta_get_copy_image_to_buffer_view_type(D3D12_RESOURCE_DIMENSION dim)
+{
+    switch (dim)
+    {
+        case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+            return VK_IMAGE_VIEW_TYPE_1D;
+        case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+            return VK_IMAGE_VIEW_TYPE_2D;
+        default:
+            ERR("Unhandled resource dimension %u for copy image to buffer.\n", dim);
+            return VK_IMAGE_VIEW_TYPE_2D;
+    }
+}
+
 HRESULT vkd3d_meta_get_copy_image_to_buffer_pipeline(struct vkd3d_meta_ops *meta_ops,
-        const struct vkd3d_format *image_format, struct vkd3d_copy_image_info *info, bool heap)
+        const struct vkd3d_format *image_format, VkImageViewType view_type,
+        struct vkd3d_copy_image_info *info, bool heap)
 {
     const struct vkd3d_copy_buffer_image_ops *ops = heap
             ? &meta_ops->copy_buffer_image_heap
@@ -846,7 +867,13 @@ HRESULT vkd3d_meta_get_copy_image_to_buffer_pipeline(struct vkd3d_meta_ops *meta
 
     if ((image_format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) && image_format->is_emulated)
     {
-        info->vk_pipeline = ops->vk_pipeline_d24_to_buffer;
+        if (view_type == VK_IMAGE_VIEW_TYPE_1D)
+            info->vk_pipeline = ops->vk_pipeline_d24_1d_to_buffer;
+        else if (view_type == VK_IMAGE_VIEW_TYPE_2D)
+            info->vk_pipeline = ops->vk_pipeline_d24_to_buffer;
+        else
+            return E_INVALIDARG;
+
         info->vk_pipeline_layout = ops->vk_pipeline_layout_d24_to_buffer;
         info->vk_set_layout = ops->vk_set_layout_d24_to_buffer;
         return S_OK;
