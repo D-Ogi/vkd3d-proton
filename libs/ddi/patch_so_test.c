@@ -1952,6 +1952,279 @@ static void test_center_sample_locations_view_pnext(void)
     free(device);
 }
 
+static void inspect_vs_pos_mirror_spirv(const char *name, const struct vkd3d_shader_code *spirv,
+        bool expect_loc0_mirror)
+{
+    const uint32_t *words = spirv->code;
+    size_t word_count = spirv->size / sizeof(uint32_t);
+    size_t off = 5;
+    uint32_t pos_builtin_var = 0;
+    uint32_t loc0_out_var = 0;
+    uint32_t loc1_out_var = 0;
+    uint32_t out_vars[16];
+    unsigned int out_var_count = 0;
+    uint32_t loc_vars[16];
+    uint32_t loc_vals[16];
+    unsigned int loc_count = 0;
+    uint32_t pos_chains[16], loc0_chains[16];
+    unsigned int pos_chain_count = 0, loc0_chain_count = 0;
+    unsigned int pos_stores = 0, loc0_stores = 0;
+    unsigned int i;
+
+    while (off < word_count)
+    {
+        uint32_t hdr = words[off];
+        uint32_t op = hdr & SpvOpCodeMask;
+        uint32_t len = hdr >> SpvWordCountShift;
+        if (!len || off + len > word_count)
+            break;
+
+        if (op == SpvOpDecorate && len == 4)
+        {
+            uint32_t target = words[off + 1];
+            uint32_t dec = words[off + 2];
+            uint32_t val = words[off + 3];
+            if (dec == SpvDecorationBuiltIn && val == SpvBuiltInPosition)
+                pos_builtin_var = target;
+            else if (dec == SpvDecorationLocation && loc_count < ARRAY_SIZE(loc_vars))
+            {
+                loc_vars[loc_count] = target;
+                loc_vals[loc_count] = val;
+                loc_count++;
+            }
+        }
+        else if (op == SpvOpVariable && len >= 4 && words[off + 3] == SpvStorageClassOutput)
+        {
+            if (out_var_count < ARRAY_SIZE(out_vars))
+                out_vars[out_var_count++] = words[off + 2];
+        }
+        else if (op == SpvOpAccessChain && len >= 4)
+        {
+            uint32_t res = words[off + 2];
+            uint32_t base = words[off + 3];
+            if (pos_builtin_var && base == pos_builtin_var && pos_chain_count < ARRAY_SIZE(pos_chains))
+                pos_chains[pos_chain_count++] = res;
+            if (!loc0_out_var)
+            {
+                for (i = 0; i < loc_count; i++)
+                {
+                    unsigned int k;
+                    for (k = 0; k < out_var_count; k++)
+                    {
+                        if (loc_vars[i] == out_vars[k])
+                        {
+                            if (loc_vals[i] == 0u)
+                                loc0_out_var = out_vars[k];
+                            else if (loc_vals[i] == 1u)
+                                loc1_out_var = out_vars[k];
+                        }
+                    }
+                }
+            }
+            if (loc0_out_var && base == loc0_out_var && loc0_chain_count < ARRAY_SIZE(loc0_chains))
+                loc0_chains[loc0_chain_count++] = res;
+        }
+        else if (op == SpvOpStore && len >= 3)
+        {
+            uint32_t ptr = words[off + 1];
+            for (i = 0; i < pos_chain_count; i++)
+                if (pos_chains[i] == ptr)
+                    pos_stores++;
+            for (i = 0; i < loc0_chain_count; i++)
+                if (loc0_chains[i] == ptr)
+                    loc0_stores++;
+        }
+
+        off += len;
+    }
+
+    if (!loc0_out_var || !loc1_out_var)
+    {
+        for (i = 0; i < loc_count; i++)
+        {
+            unsigned int k;
+            for (k = 0; k < out_var_count; k++)
+            {
+                if (loc_vars[i] == out_vars[k])
+                {
+                    if (loc_vals[i] == 0u)
+                        loc0_out_var = out_vars[k];
+                    else if (loc_vals[i] == 1u)
+                        loc1_out_var = out_vars[k];
+                }
+            }
+        }
+    }
+
+    CHECK(pos_builtin_var != 0 && pos_stores == 4,
+            "%s: expected BuiltInPosition output with 4 component stores (var=%u stores=%u)",
+            name, pos_builtin_var, pos_stores);
+    CHECK(loc1_out_var != 0, "%s: expected TEXCOORD0 output at Location 1", name);
+
+    if (expect_loc0_mirror)
+    {
+        CHECK(loc0_out_var != 0 && loc0_out_var != pos_builtin_var && loc0_stores == 4,
+                "%s: expected mirrored Location 0 output with 4 component stores (var=%u stores=%u)",
+                name, loc0_out_var, loc0_stores);
+    }
+    else
+    {
+        CHECK(loc0_out_var == 0 && loc0_stores == 0,
+                "%s: non-mirrored VS must NOT emit Location 0 output (var=%u stores=%u)",
+                name, loc0_out_var, loc0_stores);
+    }
+}
+
+static void test_s5x_position_location_mirror(void)
+{
+    struct vkd3d_shader_code vs_in = { vs_s5x_pos_mirror_dxil_code, sizeof(vs_s5x_pos_mirror_dxil_code) };
+    struct vkd3d_shader_code gs_in = { gs_s5x_maskswizzle_dxil_code, sizeof(gs_s5x_maskswizzle_dxil_code) };
+    struct vkd3d_shader_signature vs_out_sig, gs_in_sig;
+    struct vkd3d_shader_signature_element uncovered_el, sv_pos_el, ds_in_els[2];
+    struct vkd3d_shader_signature uncovered_sig, sv_pos_sig, ds_in_sig;
+    struct vkd3d_shader_interface_info iface;
+    struct vkd3d_shader_compile_arguments args;
+    struct vkd3d_shader_code vs_spv_nomirror, vs_spv_mirror, gs_spv;
+    vkd3d_shader_hash_t hash_nomirror, hash_mirror;
+    int ret;
+
+    memset(&vs_out_sig, 0, sizeof(vs_out_sig));
+    memset(&gs_in_sig, 0, sizeof(gs_in_sig));
+    CHECK(vkd3d_shader_parse_output_signature(&vs_in, &vs_out_sig) == VKD3D_OK,
+            "parse VS output signature for BD-493");
+    CHECK(vkd3d_shader_parse_input_signature(&gs_in, &gs_in_sig) == VKD3D_OK,
+            "parse GS input signature for BD-493");
+
+    /* 1. VS(SV_Position reg 0) -> GS(RAW0 uint reg 0): valid + requires position location mirror. */
+    CHECK(vkd3d_validate_shader_io_signatures(VK_SHADER_STAGE_VERTEX_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_GEOMETRY_BIT, &gs_in_sig),
+            "BD-493: VS SV_Position -> GS non-sysval reg 0 must validate");
+    CHECK(vkd3d_shader_stage_needs_position_location_mirror(VK_SHADER_STAGE_VERTEX_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_GEOMETRY_BIT, &gs_in_sig),
+            "BD-493: VS SV_Position -> GS non-sysval reg 0 must request position location mirror");
+
+    /* 2. VS -> HS and HS -> DS non-sysval reg 0 also validate and request mirror. */
+    CHECK(vkd3d_validate_shader_io_signatures(VK_SHADER_STAGE_VERTEX_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, &gs_in_sig),
+            "BD-493: VS SV_Position -> HS non-sysval reg 0 must validate");
+    CHECK(vkd3d_shader_stage_needs_position_location_mirror(VK_SHADER_STAGE_VERTEX_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, &gs_in_sig),
+            "BD-493: VS SV_Position -> HS non-sysval reg 0 must request mirror");
+    /* DS must consume all HS outputs (missing reg 1 must fail, consuming both reg 0+1 must pass). */
+    CHECK(!vkd3d_validate_shader_io_signatures(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, &gs_in_sig),
+            "BD-493: HS -> DS missing TEXCOORD0 reg 1 must fail DS-consumes-all-HS check");
+    memset(ds_in_els, 0, sizeof(ds_in_els));
+    ds_in_els[0] = gs_in_sig.elements[0];
+    ds_in_els[1].semantic_name = "TEXCOORD";
+    ds_in_els[1].semantic_index = 0;
+    ds_in_els[1].sysval_semantic = VKD3D_SV_NONE;
+    ds_in_els[1].component_type = VKD3D_TYPE_FLOAT;
+    ds_in_els[1].register_index = 1;
+    ds_in_els[1].mask = 0xf;
+    ds_in_sig.elements = ds_in_els;
+    ds_in_sig.element_count = 2;
+    CHECK(vkd3d_validate_shader_io_signatures(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, &ds_in_sig),
+            "BD-493: HS SV_Position -> DS non-sysval reg 0 (consuming all HS outputs) must validate");
+    CHECK(vkd3d_shader_stage_needs_position_location_mirror(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, &ds_in_sig),
+            "BD-493: HS SV_Position -> DS non-sysval reg 0 must request mirror");
+
+    /* 3. Fragment stage MUST stay strict (SV_Position is FragCoord, not a Location 0 varying). */
+    CHECK(!vkd3d_validate_shader_io_signatures(VK_SHADER_STAGE_VERTEX_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_FRAGMENT_BIT, &gs_in_sig),
+            "BD-493: VS SV_Position -> PS non-sysval reg 0 must remain rejected");
+    CHECK(!vkd3d_shader_stage_needs_position_location_mirror(VK_SHADER_STAGE_VERTEX_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_FRAGMENT_BIT, &gs_in_sig),
+            "BD-493: PS must never request position location mirror");
+
+    /* 4. Uncovered register (reg 2) must still fail validation. */
+    memset(&uncovered_el, 0, sizeof(uncovered_el));
+    uncovered_el.semantic_name = "RAW";
+    uncovered_el.semantic_index = 2;
+    uncovered_el.sysval_semantic = VKD3D_SV_NONE;
+    uncovered_el.component_type = VKD3D_TYPE_UINT;
+    uncovered_el.register_index = 2;
+    uncovered_el.mask = 0xf;
+    uncovered_sig.elements = &uncovered_el;
+    uncovered_sig.element_count = 1;
+    CHECK(!vkd3d_validate_shader_io_signatures(VK_SHADER_STAGE_VERTEX_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_GEOMETRY_BIT, &uncovered_sig),
+            "BD-493: uncovered reg 2 must still fail validation");
+
+    /* 5. Normal VS(SV_Position) -> GS(SV_Position) must validate and NOT request mirror. */
+    memset(&sv_pos_el, 0, sizeof(sv_pos_el));
+    sv_pos_el.semantic_name = "SV_Position";
+    sv_pos_el.semantic_index = 0;
+    sv_pos_el.sysval_semantic = VKD3D_SV_POSITION;
+    sv_pos_el.component_type = VKD3D_TYPE_FLOAT;
+    sv_pos_el.register_index = 0;
+    sv_pos_el.mask = 0xf;
+    sv_pos_sig.elements = &sv_pos_el;
+    sv_pos_sig.element_count = 1;
+    CHECK(vkd3d_validate_shader_io_signatures(VK_SHADER_STAGE_VERTEX_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_GEOMETRY_BIT, &sv_pos_sig),
+            "BD-493: VS SV_Position -> GS SV_Position must validate");
+    CHECK(!vkd3d_shader_stage_needs_position_location_mirror(VK_SHADER_STAGE_VERTEX_BIT, &vs_out_sig,
+            VK_SHADER_STAGE_GEOMETRY_BIT, &sv_pos_sig),
+            "BD-493: VS SV_Position -> GS SV_Position must not request mirror");
+
+    vkd3d_shader_free_shader_signature(&vs_out_sig);
+    vkd3d_shader_free_shader_signature(&gs_in_sig);
+
+    /* 6. Compile VS with mirror=false vs mirror=true: verify SPIR-V structure and distinct cache hashes. */
+    memset(&iface, 0, sizeof(iface));
+    iface.stage = VK_SHADER_STAGE_VERTEX_BIT;
+    memset(&args, 0, sizeof(args));
+    args.target = VKD3D_SHADER_TARGET_SPIRV_VULKAN_1_0;
+    memset(&vs_spv_nomirror, 0, sizeof(vs_spv_nomirror));
+    memset(&vs_spv_mirror, 0, sizeof(vs_spv_mirror));
+
+    args.mirror_position_output_location = false;
+    ret = vkd3d_shader_compile_dxbc(&vs_in, &vs_spv_nomirror, NULL, 0, &iface, &args);
+    CHECK(ret == VKD3D_OK, "vs_s5x_pos_nomirror: compile failed with %d", ret);
+    if (ret == VKD3D_OK)
+    {
+        inspect_vs_pos_mirror_spirv("vs_s5x_pos_nomirror", &vs_spv_nomirror, false);
+        maybe_dump_spirv("vs_s5x_pos_nomirror", &vs_spv_nomirror);
+    }
+
+    args.mirror_position_output_location = true;
+    ret = vkd3d_shader_compile_dxbc(&vs_in, &vs_spv_mirror, NULL, 0, &iface, &args);
+    CHECK(ret == VKD3D_OK, "vs_s5x_pos_mirror: compile failed with %d", ret);
+    if (ret == VKD3D_OK)
+    {
+        inspect_vs_pos_mirror_spirv("vs_s5x_pos_mirror", &vs_spv_mirror, true);
+        maybe_dump_spirv("vs_s5x_pos_mirror", &vs_spv_mirror);
+    }
+
+    if (vs_spv_nomirror.code && vs_spv_mirror.code)
+    {
+        hash_nomirror = vkd3d_shader_hash(&vs_spv_nomirror);
+        hash_mirror = vkd3d_shader_hash(&vs_spv_mirror);
+        CHECK(hash_nomirror != hash_mirror,
+                "BD-493: mirrored VS SPIR-V must produce a distinct cache hash from non-mirrored VS");
+    }
+
+    vkd3d_shader_free_shader_code(&vs_spv_nomirror);
+    vkd3d_shader_free_shader_code(&vs_spv_mirror);
+
+    /* 7. Compile GS fixture for spirv-val completeness. */
+    memset(&iface, 0, sizeof(iface));
+    iface.stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+    memset(&args, 0, sizeof(args));
+    args.target = VKD3D_SHADER_TARGET_SPIRV_VULKAN_1_0;
+    memset(&gs_spv, 0, sizeof(gs_spv));
+    ret = vkd3d_shader_compile_dxbc(&gs_in, &gs_spv, NULL, 0, &iface, &args);
+    CHECK(ret == VKD3D_OK, "gs_s5x_maskswizzle: compile failed with %d", ret);
+    if (ret == VKD3D_OK)
+    {
+        maybe_dump_spirv("gs_s5x_maskswizzle", &gs_spv);
+        vkd3d_shader_free_shader_code(&gs_spv);
+    }
+}
+
 int main(int argc, char **argv)
 {
     static const uint32_t uav_all_flags[8] = {
@@ -2030,6 +2303,7 @@ int main(int argc, char **argv)
     test_rtas_tools_visualization_abi();
     test_s5x_samplepos_spirv();
     test_center_sample_locations_view_pnext();
+    test_s5x_position_location_mirror();
 
     if (failures)
     {
@@ -2037,6 +2311,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("patch_so_test: PASS (BD-480..492: IO/resinfo/dtoi/dfma/clock/samplepos + InputPatch + RTAS vis + ClearUAV/copy/D24).\n");
+    printf("patch_so_test: PASS (BD-480..493: IO/resinfo/dtoi/dfma/clock/samplepos/pos-mirror + InputPatch + RTAS vis + ClearUAV/copy/D24).\n");
     return 0;
 }
