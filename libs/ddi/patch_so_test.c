@@ -1590,6 +1590,368 @@ static void test_rtas_tools_visualization_abi(void)
     free(device);
 }
 
+static void inspect_samplepos_spirv(const char *name, const void *bytecode, size_t size,
+        VkShaderStageFlagBits stage, bool enable_center_ext, bool spec_constant, uint32_t sample_count_val,
+        unsigned int expected_query_samples, unsigned int expected_mask_ffff, unsigned int expected_mask_10000)
+{
+    struct vkd3d_shader_resource_binding bindings[3];
+    struct vkd3d_shader_interface_info iface;
+    struct vkd3d_shader_compile_arguments args;
+    struct vkd3d_shader_parameter param;
+    enum vkd3d_shader_target_extension ext = VKD3D_SHADER_TARGET_EXTENSION_SAMPLE_COUNT_CENTER_PATTERN_BIT;
+    struct vkd3d_shader_code in = { bytecode, size };
+    struct vkd3d_shader_code out;
+    const uint32_t *words;
+    size_t word_count, off;
+    uint32_t u32_type_id = 0, const_ffff_id = 0, const_10000_id = 0, const_0_id = 0;
+    uint32_t center_and_ids[8];
+    unsigned int center_and_count = 0;
+    unsigned int query_samples_count = 0, mask_ffff_count = 0, mask_10000_count = 0;
+    unsigned int center_eq_zero_count = 0, select_count = 0;
+    bool saw_spec_id_999 = false;
+    int ret;
+
+    memset(bindings, 0, sizeof(bindings));
+    bindings[0].type = VKD3D_SHADER_DESCRIPTOR_TYPE_SRV;
+    bindings[0].register_space = 0;
+    bindings[0].register_index = 0;
+    bindings[0].register_count = 1;
+    bindings[0].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    bindings[0].flags = VKD3D_SHADER_BINDING_FLAG_IMAGE;
+    bindings[0].binding.set = 0;
+    bindings[0].binding.binding = 0;
+
+    bindings[1].type = VKD3D_SHADER_DESCRIPTOR_TYPE_CBV;
+    bindings[1].register_space = 0;
+    bindings[1].register_index = 0;
+    bindings[1].register_count = 1;
+    bindings[1].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    bindings[1].flags = VKD3D_SHADER_BINDING_FLAG_BUFFER;
+    bindings[1].binding.set = 0;
+    bindings[1].binding.binding = 1;
+
+    bindings[2].type = VKD3D_SHADER_DESCRIPTOR_TYPE_UAV;
+    bindings[2].register_space = 0;
+    bindings[2].register_index = 0;
+    bindings[2].register_count = 1;
+    bindings[2].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    bindings[2].flags = VKD3D_SHADER_BINDING_FLAG_BUFFER;
+    bindings[2].binding.set = 0;
+    bindings[2].binding.binding = 2;
+
+    memset(&iface, 0, sizeof(iface));
+    iface.stage = stage;
+    iface.bindings = bindings;
+    iface.binding_count = stage == VK_SHADER_STAGE_COMPUTE_BIT ? 3 : 2;
+
+    memset(&param, 0, sizeof(param));
+    param.name = VKD3D_SHADER_PARAMETER_NAME_RASTERIZER_SAMPLE_COUNT;
+    param.data_type = VKD3D_SHADER_PARAMETER_DATA_TYPE_UINT32;
+    if (spec_constant)
+    {
+        param.type = VKD3D_SHADER_PARAMETER_TYPE_SPECIALIZATION_CONSTANT;
+        param.specialization_constant.id = VKD3D_SHADER_RASTERIZER_SAMPLE_COUNT_SPEC_CONSTANT;
+    }
+    else
+    {
+        param.type = VKD3D_SHADER_PARAMETER_TYPE_IMMEDIATE_CONSTANT;
+        param.immediate_constant.u32 = sample_count_val;
+    }
+
+    memset(&args, 0, sizeof(args));
+    args.target = VKD3D_SHADER_TARGET_SPIRV_VULKAN_1_0;
+    args.parameters = &param;
+    args.parameter_count = 1;
+    if (enable_center_ext)
+    {
+        args.target_extensions = &ext;
+        args.target_extension_count = 1;
+    }
+
+    memset(&out, 0, sizeof(out));
+    ret = vkd3d_shader_compile_dxbc(&in, &out, NULL, 0, &iface, &args);
+    CHECK(ret == VKD3D_OK, "%s: compile failed with %d", name, ret);
+    if (ret != VKD3D_OK)
+        return;
+
+    words = out.code;
+    word_count = out.size / sizeof(uint32_t);
+    off = 5;
+    while (off < word_count)
+    {
+        uint32_t hdr = words[off];
+        uint32_t op = hdr & SpvOpCodeMask;
+        uint32_t len = hdr >> SpvWordCountShift;
+        if (!len || off + len > word_count)
+            break;
+
+        if (op == SpvOpDecorate && len == 4 &&
+                words[off + 2] == SpvDecorationSpecId &&
+                words[off + 3] == VKD3D_SHADER_RASTERIZER_SAMPLE_COUNT_SPEC_CONSTANT)
+        {
+            saw_spec_id_999 = true;
+        }
+        else if (op == SpvOpTypeInt && len == 4 && words[off + 2] == 32u && words[off + 3] == 0u)
+        {
+            u32_type_id = words[off + 1];
+        }
+        else if (op == SpvOpConstant && len == 4 && u32_type_id && words[off + 1] == u32_type_id)
+        {
+            if (words[off + 3] == 0xffffu)
+                const_ffff_id = words[off + 2];
+            else if (words[off + 3] == 0x10000u)
+                const_10000_id = words[off + 2];
+            else if (words[off + 3] == 0u)
+                const_0_id = words[off + 2];
+        }
+        else if (op == SpvOpImageQuerySamples && len == 4)
+        {
+            query_samples_count++;
+        }
+        else if (op == SpvOpBitwiseAnd && len == 5)
+        {
+            uint32_t op0 = words[off + 3];
+            uint32_t op1 = words[off + 4];
+            if (const_ffff_id && (op0 == const_ffff_id || op1 == const_ffff_id))
+                mask_ffff_count++;
+            if (const_10000_id && (op0 == const_10000_id || op1 == const_10000_id))
+            {
+                mask_10000_count++;
+                if (center_and_count < ARRAY_SIZE(center_and_ids))
+                    center_and_ids[center_and_count++] = words[off + 2];
+            }
+        }
+        else if (op == SpvOpIEqual && len == 5 && const_0_id)
+        {
+            unsigned int j;
+            uint32_t op0 = words[off + 3];
+            uint32_t op1 = words[off + 4];
+            for (j = 0; j < center_and_count; j++)
+            {
+                if ((op0 == center_and_ids[j] && op1 == const_0_id) ||
+                        (op1 == center_and_ids[j] && op0 == const_0_id))
+                {
+                    center_eq_zero_count++;
+                    break;
+                }
+            }
+        }
+        else if (op == SpvOpSelect)
+        {
+            select_count++;
+        }
+
+        off += len;
+    }
+
+    CHECK(query_samples_count >= expected_query_samples,
+            "%s: expected >= %u OpImageQuerySamples, got %u",
+            name, expected_query_samples, query_samples_count);
+    if (enable_center_ext)
+    {
+        CHECK(mask_ffff_count >= expected_mask_ffff,
+                "%s: expected >= %u (& 0xffff) masks, got %u",
+                name, expected_mask_ffff, mask_ffff_count);
+        CHECK(mask_10000_count >= expected_mask_10000,
+                "%s: expected >= %u (& 0x10000) center-bit checks, got %u",
+                name, expected_mask_10000, mask_10000_count);
+        CHECK(center_eq_zero_count >= expected_mask_10000,
+                "%s: expected >= %u OpIEqual(center_bit, 0), got %u",
+                name, expected_mask_10000, center_eq_zero_count);
+        CHECK(select_count >= expected_mask_10000,
+                "%s: expected >= %u OpSelect for LUT index 0 fallback, got %u",
+                name, expected_mask_10000, select_count);
+        if (spec_constant)
+            CHECK(saw_spec_id_999, "%s: expected SpecId %u on rasterizer sample count",
+                    name, VKD3D_SHADER_RASTERIZER_SAMPLE_COUNT_SPEC_CONSTANT);
+    }
+    else
+    {
+        CHECK(mask_ffff_count == 0 && mask_10000_count == 0,
+                "%s: legacy mode (extension OFF) must emit zero 0xffff/0x10000 masks (got %u/%u)",
+                name, mask_ffff_count, mask_10000_count);
+    }
+
+    maybe_dump_spirv(name, &out);
+    vkd3d_shader_free_shader_code(&out);
+}
+
+static void test_s5x_samplepos_spirv(void)
+{
+    /* PS: Texture2DMS.GetDimensions + Texture2DMS.GetSamplePosition +
+     *     GetRenderTargetSamplePosition + GetRenderTargetSampleCount */
+    inspect_samplepos_spirv("ps_s5x_samplepos_legacy",
+            ps_s5x_samplepos_dxil_code, sizeof(ps_s5x_samplepos_dxil_code),
+            VK_SHADER_STAGE_FRAGMENT_BIT, false, false, 4u, 2, 0, 0);
+    inspect_samplepos_spirv("ps_s5x_samplepos_center_imm",
+            ps_s5x_samplepos_dxil_code, sizeof(ps_s5x_samplepos_dxil_code),
+            VK_SHADER_STAGE_FRAGMENT_BIT, true, false, 4u | 0x10000u, 2, 4, 2);
+    inspect_samplepos_spirv("ps_s5x_samplepos_center_spec",
+            ps_s5x_samplepos_dxil_code, sizeof(ps_s5x_samplepos_dxil_code),
+            VK_SHADER_STAGE_FRAGMENT_BIT, true, true, 0u, 2, 4, 2);
+
+    /* CS: Texture2DMSArray.GetDimensions + Texture2DMSArray.GetSamplePosition */
+    inspect_samplepos_spirv("cs_s5x_samplepos_msarray_legacy",
+            cs_s5x_samplepos_msarray_dxil_code, sizeof(cs_s5x_samplepos_msarray_dxil_code),
+            VK_SHADER_STAGE_COMPUTE_BIT, false, false, 1u, 2, 0, 0);
+    inspect_samplepos_spirv("cs_s5x_samplepos_msarray_center",
+            cs_s5x_samplepos_msarray_dxil_code, sizeof(cs_s5x_samplepos_msarray_dxil_code),
+            VK_SHADER_STAGE_COMPUTE_BIT, true, false, 1u, 2, 2, 1);
+}
+
+static bool pnext_has_center_sample_locations(const VkImageViewCreateInfo *view_desc, VkBool32 *out_flag)
+{
+    const VkBaseInStructure *node;
+
+    for (node = view_desc->pNext; node; node = node->pNext)
+    {
+        if (node->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_CENTER_SAMPLE_LOCATIONS_INFO_MESA)
+        {
+            const VkImageViewCenterSampleLocationsInfoMESA *info =
+                    (const VkImageViewCenterSampleLocationsInfoMESA *)node;
+            if (out_flag)
+                *out_flag = info->centerSampleLocations;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_center_sample_locations_view_pnext(void)
+{
+    struct d3d12_device *device;
+    struct vkd3d_format *formats;
+    struct vkd3d_format *ds_formats;
+    struct d3d12_resource resource;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc;
+    struct vkd3d_texture_view_desc view_desc;
+    struct vkd3d_texture_view_create_info create_info;
+    VkBool32 flag = VK_FALSE;
+    bool ok;
+
+    device = calloc(1, sizeof(*device));
+    formats = calloc(DXGI_FORMAT_B4G4R4A4_UNORM + 1, sizeof(*formats));
+    ds_formats = calloc(DXGI_FORMAT_B4G4R4A4_UNORM + 1, sizeof(*ds_formats));
+    CHECK(device && formats && ds_formats, "alloc mock device/formats for center sample locations test");
+    if (!device || !formats || !ds_formats)
+    {
+        free(ds_formats);
+        free(formats);
+        free(device);
+        return;
+    }
+
+    formats[DXGI_FORMAT_R8G8B8A8_UNORM].dxgi_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    formats[DXGI_FORMAT_R8G8B8A8_UNORM].vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+    formats[DXGI_FORMAT_R8G8B8A8_UNORM].byte_count = 4;
+    formats[DXGI_FORMAT_R8G8B8A8_UNORM].block_width = 1;
+    formats[DXGI_FORMAT_R8G8B8A8_UNORM].block_height = 1;
+    formats[DXGI_FORMAT_R8G8B8A8_UNORM].block_byte_count = 1;
+    formats[DXGI_FORMAT_R8G8B8A8_UNORM].plane_count = 1;
+    formats[DXGI_FORMAT_R8G8B8A8_UNORM].vk_aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+
+    device->formats = formats;
+    device->depth_stencil_formats = ds_formats;
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+
+    memset(&resource, 0, sizeof(resource));
+    resource.device = device;
+    resource.format = &formats[DXGI_FORMAT_R8G8B8A8_UNORM];
+    resource.res.vk_image = (VkImage)(uintptr_t)0x9001u;
+    resource.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    resource.desc.Width = 64;
+    resource.desc.Height = 64;
+    resource.desc.DepthOrArraySize = 2;
+    resource.desc.MipLevels = 1;
+    resource.desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    /* 1. SampleCount=4 + D3D12_CENTER_MULTISAMPLE_PATTERN + TEXTURE2DMS on RADV -> attach 0x4D455303. */
+    resource.desc.SampleDesc.Count = 4;
+    resource.desc.SampleDesc.Quality = D3D12_CENTER_MULTISAMPLE_PATTERN;
+    memset(&srv_desc, 0, sizeof(srv_desc));
+    srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+    srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    ok = vkd3d_setup_texture_srv_view(device, &resource, &srv_desc, &view_desc);
+    CHECK(ok && view_desc.center_sample_locations,
+            "4x CENTER TEXTURE2DMS SRV must set center_sample_locations");
+    ok = vkd3d_setup_texture_view(device, &view_desc, &create_info);
+    flag = VK_FALSE;
+    CHECK(ok && pnext_has_center_sample_locations(&create_info.view_desc, &flag) && flag == VK_TRUE,
+            "4x CENTER TEXTURE2DMS on RADV must attach 0x4D455303 with VK_TRUE");
+
+    /* 2. SampleCount=2 + D3D12_CENTER_MULTISAMPLE_PATTERN + TEXTURE2DMSARRAY on RADV -> attach 0x4D455303. */
+    resource.desc.SampleDesc.Count = 2;
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+    srv_desc.Texture2DMSArray.FirstArraySlice = 0;
+    srv_desc.Texture2DMSArray.ArraySize = 2;
+    ok = vkd3d_setup_texture_srv_view(device, &resource, &srv_desc, &view_desc);
+    CHECK(ok && view_desc.center_sample_locations,
+            "2x CENTER TEXTURE2DMSARRAY SRV must set center_sample_locations");
+    ok = vkd3d_setup_texture_view(device, &view_desc, &create_info);
+    flag = VK_FALSE;
+    CHECK(ok && pnext_has_center_sample_locations(&create_info.view_desc, &flag) && flag == VK_TRUE,
+            "2x CENTER TEXTURE2DMSARRAY on RADV must attach 0x4D455303 with VK_TRUE");
+
+    /* 3. SampleCount=8 + D3D12_CENTER_MULTISAMPLE_PATTERN + NULL SRV desc on RADV -> attach 0x4D455303. */
+    resource.desc.SampleDesc.Count = 8;
+    ok = vkd3d_setup_texture_srv_view(device, &resource, NULL, &view_desc);
+    CHECK(ok && view_desc.center_sample_locations,
+            "8x CENTER default (NULL desc) SRV must set center_sample_locations");
+    ok = vkd3d_setup_texture_view(device, &view_desc, &create_info);
+    flag = VK_FALSE;
+    CHECK(ok && pnext_has_center_sample_locations(&create_info.view_desc, &flag) && flag == VK_TRUE,
+            "8x CENTER default SRV on RADV must attach 0x4D455303 with VK_TRUE");
+
+    /* 4. Quality=0 must NOT attach. */
+    resource.desc.SampleDesc.Count = 4;
+    resource.desc.SampleDesc.Quality = 0;
+    srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+    ok = vkd3d_setup_texture_srv_view(device, &resource, &srv_desc, &view_desc);
+    CHECK(ok && !view_desc.center_sample_locations, "Quality=0 must not set center_sample_locations");
+    ok = vkd3d_setup_texture_view(device, &view_desc, &create_info);
+    CHECK(ok && !pnext_has_center_sample_locations(&create_info.view_desc, NULL),
+            "Quality=0 must not attach 0x4D455303");
+
+    /* 5. D3D12_STANDARD_MULTISAMPLE_PATTERN must NOT attach. */
+    resource.desc.SampleDesc.Quality = D3D12_STANDARD_MULTISAMPLE_PATTERN;
+    ok = vkd3d_setup_texture_srv_view(device, &resource, &srv_desc, &view_desc);
+    CHECK(ok && !view_desc.center_sample_locations, "STANDARD pattern must not set center_sample_locations");
+    ok = vkd3d_setup_texture_view(device, &view_desc, &create_info);
+    CHECK(ok && !pnext_has_center_sample_locations(&create_info.view_desc, NULL),
+            "STANDARD pattern must not attach 0x4D455303");
+
+    /* 6. SampleCount=1 with CENTER quality must NOT attach. */
+    resource.desc.SampleDesc.Count = 1;
+    resource.desc.SampleDesc.Quality = D3D12_CENTER_MULTISAMPLE_PATTERN;
+    ok = vkd3d_setup_texture_srv_view(device, &resource, NULL, &view_desc);
+    CHECK(ok && !view_desc.center_sample_locations, "SampleCount=1 must not set center_sample_locations");
+    ok = vkd3d_setup_texture_view(device, &view_desc, &create_info);
+    CHECK(ok && !pnext_has_center_sample_locations(&create_info.view_desc, NULL),
+            "SampleCount=1 must not attach 0x4D455303");
+
+    /* 7. Non-sampled usage (RTV) on RADV must NOT attach even if center_sample_locations is set. */
+    resource.desc.SampleDesc.Count = 4;
+    resource.desc.SampleDesc.Quality = D3D12_CENTER_MULTISAMPLE_PATTERN;
+    ok = vkd3d_setup_texture_srv_view(device, &resource, &srv_desc, &view_desc);
+    CHECK(ok && view_desc.center_sample_locations, "setup for non-sampled usage check");
+    view_desc.image_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ok = vkd3d_setup_texture_view(device, &view_desc, &create_info);
+    CHECK(ok && !pnext_has_center_sample_locations(&create_info.view_desc, NULL),
+            "non-sampled view must not attach 0x4D455303");
+
+    /* 8. Non-RADV driver must NOT attach 0x4D455303. */
+    view_desc.image_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+    ok = vkd3d_setup_texture_view(device, &view_desc, &create_info);
+    CHECK(ok && !pnext_has_center_sample_locations(&create_info.view_desc, NULL),
+            "non-RADV driver must not attach 0x4D455303");
+
+    free(ds_formats);
+    free(formats);
+    free(device);
+}
+
 int main(int argc, char **argv)
 {
     static const uint32_t uav_all_flags[8] = {
@@ -1666,6 +2028,8 @@ int main(int argc, char **argv)
     test_s5x_cycle_counter_one("cs_s5x_cycle_counter_xonly", cs_s5x_cycle_counter_xonly_dxil_code,
             sizeof(cs_s5x_cycle_counter_xonly_dxil_code));
     test_rtas_tools_visualization_abi();
+    test_s5x_samplepos_spirv();
+    test_center_sample_locations_view_pnext();
 
     if (failures)
     {
@@ -1673,6 +2037,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("patch_so_test: PASS (BD-480..490: IO/resinfo/dtoi/dfma/clock + InputPatch + RTAS vis + ClearUAV/copy/D24).\n");
+    printf("patch_so_test: PASS (BD-480..492: IO/resinfo/dtoi/dfma/clock/samplepos + InputPatch + RTAS vis + ClearUAV/copy/D24).\n");
     return 0;
 }
