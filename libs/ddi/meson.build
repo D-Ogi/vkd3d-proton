@@ -69,3 +69,11 @@ amdgpu_wddm_vkd3d_blend_no_alpha_test = executable('amdgpu_wddm_vkd3d_blend_no_a
   include_directories : vkd3d_private_includes,
   install             : false)
 test('ddi-blend-no-alpha', amdgpu_wddm_vkd3d_blend_no_alpha_test, timeout : 30)
+
+# BD-480 IO signature matching and BD-482 GS InputPatch<1..32> / synthetic TCS+TES / VS+SO tests; no GPU.
+amdgpu_wddm_vkd3d_patch_so_test = executable('amdgpu_wddm_vkd3d_patch_so_test',
+  'patch_so_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-patch-so', amdgpu_wddm_vkd3d_patch_so_test, timeout : 30)
