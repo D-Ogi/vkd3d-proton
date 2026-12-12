@@ -1,0 +1,1135 @@
+/* SPDX-License-Identifier: MIT
+ * Offline host tests for BD-496: State Object Creation collections, optional configs,
+ * deferred import renaming / hit-group closure, compiled collection find_entry with
+ * num_exports > 0, uncompiled hit-group deferral, and NULL guards.
+ * No GPU or Vulkan driver required.
+ */
+#define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+
+#include "../vkd3d/vkd3d_private.h"
+#include "../../tests/shaders/rt/headers/default.h"
+#include "../../tests/shaders/rt/headers/collection_handle_invariance.h"
+#include "../../tests/shaders/rt/headers/embedded_subobject.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static unsigned int failures;
+
+bool vkd3d_debug_control_is_test_suite(void) { return false; }
+bool vkd3d_debug_control_explode_on_vvl_error(void) { return false; }
+bool vkd3d_debug_control_has_out_of_spec_test_behavior(VKD3D_DEBUG_CONTROL_OUT_OF_SPEC_BEHAVIOR behavior)
+{
+    (void)behavior;
+    return false;
+}
+VKD3D_DEBUG_CONTROL_BEHAVIOR_FLAGS vkd3d_debug_control_get_behavior_flags(void) { return 0; }
+bool vkd3d_debug_control_mute_message_id(const char *vuid)
+{
+    (void)vuid;
+    return false;
+}
+
+#define CHECK(cond, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL (%s:%d): ", __FILE__, __LINE__); \
+        fprintf(stderr, __VA_ARGS__); \
+        fprintf(stderr, "\n"); \
+        ++failures; \
+    } \
+} while (0)
+
+static struct
+{
+    uint64_t next_handle;
+    unsigned int create_rt_pipeline_calls;
+    uint32_t last_stage_count;
+    uint32_t last_group_count;
+    uint32_t last_library_count;
+    uint32_t last_max_recursion_depth;
+    uint32_t last_max_payload_size;
+    uint32_t last_max_attr_size;
+    VkRayTracingShaderGroupCreateInfoKHR last_groups[16];
+    unsigned int destruction_cb_calls;
+} g_mock;
+
+static void mock_reset(void)
+{
+    memset(&g_mock, 0, sizeof(g_mock));
+    g_mock.next_handle = 0x2000u;
+}
+
+static VkResult VKAPI_CALL mock_vkCreateShaderModule(VkDevice device,
+        const VkShaderModuleCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator,
+        VkShaderModule *pShaderModule)
+{
+    (void)device;
+    (void)pCreateInfo;
+    (void)pAllocator;
+    *pShaderModule = (VkShaderModule)(uintptr_t)(g_mock.next_handle++);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_vkDestroyShaderModule(VkDevice device, VkShaderModule module,
+        const VkAllocationCallbacks *pAllocator)
+{
+    (void)device;
+    (void)module;
+    (void)pAllocator;
+}
+
+static VkResult VKAPI_CALL mock_vkCreatePipelineLayout(VkDevice device,
+        const VkPipelineLayoutCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator,
+        VkPipelineLayout *pPipelineLayout)
+{
+    (void)device;
+    (void)pCreateInfo;
+    (void)pAllocator;
+    *pPipelineLayout = (VkPipelineLayout)(uintptr_t)(g_mock.next_handle++);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_vkDestroyPipelineLayout(VkDevice device, VkPipelineLayout layout,
+        const VkAllocationCallbacks *pAllocator)
+{
+    (void)device;
+    (void)layout;
+    (void)pAllocator;
+}
+
+static VkResult VKAPI_CALL mock_vkCreateDescriptorSetLayout(VkDevice device,
+        const VkDescriptorSetLayoutCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator,
+        VkDescriptorSetLayout *pSetLayout)
+{
+    (void)device;
+    (void)pCreateInfo;
+    (void)pAllocator;
+    *pSetLayout = (VkDescriptorSetLayout)(uintptr_t)(g_mock.next_handle++);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout layout,
+        const VkAllocationCallbacks *pAllocator)
+{
+    (void)device;
+    (void)layout;
+    (void)pAllocator;
+}
+
+static VkResult VKAPI_CALL mock_vkCreateRayTracingPipelinesKHR(VkDevice device,
+        VkDeferredOperationKHR deferredOp, VkPipelineCache cache,
+        uint32_t createInfoCount, const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
+        const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
+{
+    uint32_t i, g;
+    (void)device;
+    (void)deferredOp;
+    (void)cache;
+    (void)pAllocator;
+
+    for (i = 0; i < createInfoCount; i++)
+    {
+        g_mock.last_stage_count = pCreateInfos[i].stageCount;
+        g_mock.last_group_count = pCreateInfos[i].groupCount;
+        g_mock.last_library_count = pCreateInfos[i].pLibraryInfo ? pCreateInfos[i].pLibraryInfo->libraryCount : 0;
+        g_mock.last_max_recursion_depth = pCreateInfos[i].maxPipelineRayRecursionDepth;
+        if (pCreateInfos[i].pLibraryInterface)
+        {
+            g_mock.last_max_payload_size = pCreateInfos[i].pLibraryInterface->maxPipelineRayPayloadSize;
+            g_mock.last_max_attr_size = pCreateInfos[i].pLibraryInterface->maxPipelineRayHitAttributeSize;
+        }
+        for (g = 0; g < pCreateInfos[i].groupCount && g < ARRAY_SIZE(g_mock.last_groups); g++)
+            g_mock.last_groups[g] = pCreateInfos[i].pGroups[g];
+        pPipelines[i] = (VkPipeline)(uintptr_t)(g_mock.next_handle++);
+    }
+    g_mock.create_rt_pipeline_calls += createInfoCount;
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_vkDestroyPipeline(VkDevice device, VkPipeline pipeline,
+        const VkAllocationCallbacks *pAllocator)
+{
+    (void)device;
+    (void)pipeline;
+    (void)pAllocator;
+}
+
+static VkResult VKAPI_CALL mock_vkGetRayTracingShaderGroupHandlesKHR(VkDevice device,
+        VkPipeline pipeline, uint32_t firstGroup, uint32_t groupCount, size_t dataSize, void *pData)
+{
+    uint8_t *dst = pData;
+    uint32_t i;
+    (void)device;
+    (void)pipeline;
+    memset(dst, 0, dataSize);
+    for (i = 0; i < groupCount && (i + 1) * 32u <= dataSize; i++)
+    {
+        uint32_t tag = 0xA5000000u | (firstGroup + i);
+        memcpy(dst + i * 32u, &tag, sizeof(tag));
+    }
+    return VK_SUCCESS;
+}
+
+static VkDeviceSize VKAPI_CALL mock_vkGetRayTracingShaderGroupStackSizeKHR(VkDevice device,
+        VkPipeline pipeline, uint32_t group, VkShaderGroupShaderKHR groupShader)
+{
+    (void)device;
+    (void)pipeline;
+    (void)group;
+    (void)groupShader;
+    return 64;
+}
+
+static void STDMETHODCALLTYPE mock_destruction_cb(void *ctx)
+{
+    (void)ctx;
+    g_mock.destruction_cb_calls++;
+}
+
+static struct d3d12_device *create_mock_device(void)
+{
+    struct d3d12_device *device = calloc(1, sizeof(*device));
+    CHECK(device != NULL, "Failed to allocate mock device");
+    if (!device)
+        return NULL;
+
+    device->refcount = 1;
+    device->vk_device = (VkDevice)(uintptr_t)0xCAFEu;
+    device->device_info.properties2.properties.limits.maxPushConstantsSize = 256;
+    device->device_info.properties2.properties.limits.maxBoundDescriptorSets = 8;
+    device->vk_info.device_limits.maxPushConstantsSize = 256;
+    device->vk_info.device_limits.maxBoundDescriptorSets = 8;
+    device->device_info.push_descriptor_properties.maxPushDescriptors = 32;
+    device->device_info.ray_tracing_pipeline_properties.maxRayRecursionDepth = 31;
+    device->device_info.ray_tracing_pipeline_properties.shaderGroupHandleSize = 32;
+    device->device_info.acceleration_structure_features.accelerationStructure = VK_TRUE;
+    device->device_info.ray_tracing_pipeline_features.rayTracingPipeline = VK_TRUE;
+    device->device_info.pipeline_library_group_handles_features.pipelineLibraryGroupHandles = VK_TRUE;
+    device->d3d12_caps.options5.RaytracingTier = D3D12_RAYTRACING_TIER_1_1;
+    device->d3d12_caps.options1.WaveLaneCountMin = 32;
+    device->d3d12_caps.options1.WaveLaneCountMax = 64;
+
+    device->vk_procs.vkCreateShaderModule = mock_vkCreateShaderModule;
+    device->vk_procs.vkDestroyShaderModule = mock_vkDestroyShaderModule;
+    device->vk_procs.vkCreatePipelineLayout = mock_vkCreatePipelineLayout;
+    device->vk_procs.vkDestroyPipelineLayout = mock_vkDestroyPipelineLayout;
+    device->vk_procs.vkCreateDescriptorSetLayout = mock_vkCreateDescriptorSetLayout;
+    device->vk_procs.vkDestroyDescriptorSetLayout = mock_vkDestroyDescriptorSetLayout;
+    device->vk_procs.vkCreateRayTracingPipelinesKHR = mock_vkCreateRayTracingPipelinesKHR;
+    device->vk_procs.vkDestroyPipeline = mock_vkDestroyPipeline;
+    device->vk_procs.vkGetRayTracingShaderGroupHandlesKHR = mock_vkGetRayTracingShaderGroupHandlesKHR;
+    device->vk_procs.vkGetRayTracingShaderGroupStackSizeKHR = mock_vkGetRayTracingShaderGroupStackSizeKHR;
+    return device;
+}
+
+static void destroy_mock_device(struct d3d12_device *device)
+{
+    free(device);
+}
+
+static void init_mock_rs(struct d3d12_root_signature *rs, struct d3d12_device *device, uint64_t hash,
+        struct vkd3d_shader_resource_binding *bindings, unsigned int binding_count,
+        struct vkd3d_shader_root_parameter *params, unsigned int param_count,
+        struct vkd3d_shader_push_constant_buffer *consts, unsigned int const_count)
+{
+    extern CONST_VTBL struct ID3D12RootSignatureVtbl d3d12_root_signature_vtbl;
+
+    memset(rs, 0, sizeof(*rs));
+    rs->ID3D12RootSignature_iface.lpVtbl = &d3d12_root_signature_vtbl;
+    rs->device = device;
+    rs->refcount = 1;
+    rs->internal_refcount = 1;
+    rs->pso_compatibility_hash = hash;
+    rs->layout_compatibility_hash = hash;
+    rs->raygen.vk_pipeline_layout = (VkPipelineLayout)(uintptr_t)(0x6000u + (hash & 0xFFu));
+    rs->bindings = bindings;
+    rs->binding_count = binding_count;
+    rs->parameters = params;
+    rs->parameter_count = param_count;
+    rs->root_constants = consts;
+    rs->root_constant_count = const_count;
+}
+
+static void test_null_guards(void)
+{
+    struct d3d12_device *device = create_mock_device();
+    struct d3d12_root_signature local_rs;
+    struct d3d12_state_object_association assocs[1];
+    D3D12_HIT_GROUP_DESC hg;
+    const D3D12_HIT_GROUP_DESC *hit_groups[1] = { &hg };
+    struct vkd3d_shader_library_entry_point entry;
+    const struct d3d12_state_object_association *found;
+    D3D12_GLOBAL_ROOT_SIGNATURE null_global_rs = { NULL };
+    D3D12_LOCAL_ROOT_SIGNATURE null_local_rs = { NULL };
+    D3D12_STATE_SUBOBJECT subobjects[2];
+    D3D12_STATE_OBJECT_DESC desc;
+    struct d3d12_rt_state_object *obj = NULL;
+    HRESULT hr;
+
+    /* 1. state_object_common.c:194 NULL guard when entry has NO direct/default association
+     *    and only its owning hit group has an explicit association. */
+    init_mock_rs(&local_rs, device, 0x1111u, NULL, 0, NULL, 0, NULL, 0);
+    memset(&hg, 0, sizeof(hg));
+    hg.HitGroupExport = u"MyHitGroup";
+    hg.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
+    hg.ClosestHitShaderImport = u"MyCHS";
+
+    memset(&entry, 0, sizeof(entry));
+    entry.stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+    entry.plain_entry_point = u"MyCHS";
+
+    memset(assocs, 0, sizeof(assocs));
+    assocs[0].kind = VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE;
+    assocs[0].priority = VKD3D_ASSOCIATION_PRIORITY_EXPLICIT;
+    assocs[0].root_signature = &local_rs;
+    assocs[0].export = u"MyHitGroup";
+
+    found = d3d12_state_object_find_association(
+            VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE,
+            assocs, ARRAY_SIZE(assocs), hit_groups, 1, &entry, NULL);
+    CHECK(found == &assocs[0], "Expected hit-group explicit association when entry association is NULL");
+
+    /* 2. raytracing_pipeline.c:1173-1180 NULL root signature guard in parse_subobject. */
+    subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subobjects[0].pDesc = &null_global_rs;
+    subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE;
+    subobjects[1].pDesc = &null_local_rs;
+
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = ARRAY_SIZE(subobjects);
+    desc.pSubobjects = subobjects;
+
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &obj);
+    CHECK(hr == S_OK && obj != NULL, "Expected S_OK for NULL global/local RS subobjects, got %#x", (unsigned)hr);
+    if (obj)
+        ID3D12StateObject_Release(&obj->ID3D12StateObject_iface);
+
+    destroy_mock_device(device);
+}
+
+static void test_empty_and_partial_config_collections(void)
+{
+    struct d3d12_device *device = create_mock_device();
+    struct d3d12_rt_state_object *empty_col = NULL, *empty_rtpso = NULL;
+    struct d3d12_rt_state_object *shader_cfg_col = NULL, *pipe_cfg_col = NULL;
+    struct d3d12_rt_state_object *merged_col = NULL, *conflict_col = NULL;
+    struct d3d12_rt_state_object *assoc_only_col = NULL;
+    D3D12_RAYTRACING_SHADER_CONFIG scfg = { 32, 16 };
+    D3D12_RAYTRACING_SHADER_CONFIG scfg_bad = { 64, 16 };
+    D3D12_RAYTRACING_PIPELINE_CONFIG pcfg = { 4 };
+    D3D12_RAYTRACING_PIPELINE_CONFIG pcfg_bad = { 2 };
+    D3D12_STATE_OBJECT_CONFIG local_cfg = { D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS };
+    D3D12_STATE_OBJECT_CONFIG ext_cfg = { D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS };
+    struct d3d12_root_signature global_rs;
+    D3D12_GLOBAL_ROOT_SIGNATURE grs_desc;
+    D3D12_STATE_SUBOBJECT subs[4];
+    D3D12_EXISTING_COLLECTION_DESC ec[2];
+    D3D12_EXISTING_COLLECTION_DESC ec_empty;
+    D3D12_STATE_OBJECT_DESC desc;
+    HRESULT hr;
+
+    mock_reset();
+
+    /* 1. Completely empty COLLECTION and empty RTPSO both succeed. */
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 0;
+    desc.pSubobjects = NULL;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &empty_col);
+    CHECK(hr == S_OK && empty_col && !empty_col->has_pipeline_config && !empty_col->has_shader_config,
+            "Empty COLLECTION must succeed with has_*_config == false");
+
+    desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &empty_rtpso);
+    CHECK(hr == S_OK && empty_rtpso, "Empty RTPSO (no shaders) must succeed");
+
+    /* 2. Shader-config-only COLLECTION and pipeline-config-only COLLECTION. */
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+    subs[0].pDesc = &scfg;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 1;
+    desc.pSubobjects = subs;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &shader_cfg_col);
+    CHECK(hr == S_OK && shader_cfg_col && shader_cfg_col->has_shader_config && !shader_cfg_col->has_pipeline_config &&
+            shader_cfg_col->shader_config.MaxPayloadSizeInBytes == 32 &&
+            shader_cfg_col->pipeline_config.MaxTraceRecursionDepth == 0,
+            "Shader-config-only COLLECTION mismatch");
+
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+    subs[0].pDesc = &pcfg;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &pipe_cfg_col);
+    CHECK(hr == S_OK && pipe_cfg_col && pipe_cfg_col->has_pipeline_config && !pipe_cfg_col->has_shader_config &&
+            pipe_cfg_col->pipeline_config.MaxTraceRecursionDepth == 4 &&
+            pipe_cfg_col->shader_config.MaxPayloadSizeInBytes == 0,
+            "Pipeline-config-only COLLECTION mismatch");
+
+    /* 3. Importing both config-only collections + empty collection must inherit both without conflict! */
+    memset(ec, 0, sizeof(ec));
+    ec[0].pExistingCollection = &shader_cfg_col->ID3D12StateObject_iface;
+    ec[1].pExistingCollection = &pipe_cfg_col->ID3D12StateObject_iface;
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+    subs[0].pDesc = &ec[0];
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+    subs[1].pDesc = &ec[1];
+    memset(&ec_empty, 0, sizeof(ec_empty));
+    ec_empty.pExistingCollection = &empty_col->ID3D12StateObject_iface;
+    subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+    subs[2].pDesc = &ec_empty;
+
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 3;
+    desc.pSubobjects = subs;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &merged_col);
+    CHECK(hr == S_OK && merged_col &&
+            merged_col->has_shader_config && merged_col->shader_config.MaxPayloadSizeInBytes == 32 &&
+            merged_col->has_pipeline_config && merged_col->pipeline_config.MaxTraceRecursionDepth == 4,
+            "Merged config-only collections must inherit both configs without conflict (hr=%#x)", (unsigned)hr);
+
+    /* 4. Conflicting pipeline_config on zero-entry-point collection must fail with E_INVALIDARG! */
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+    subs[0].pDesc = &ec[1];
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+    subs[1].pDesc = &pcfg_bad;
+    desc.NumSubobjects = 2;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &conflict_col);
+    CHECK(hr == E_INVALIDARG && !conflict_col,
+            "Conflicting pipeline_config on zero-entry-point collection must return E_INVALIDARG, got %#x", (unsigned)hr);
+
+    /* 4b. Two conflicting declared PIPELINE_CONFIG subobjects on a 0-entry-point COLLECTION (even with ALLOW_LOCAL!)
+     *     must fail with E_INVALIDARG (never silently succeed or defer). */
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+    subs[0].pDesc = &local_cfg;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+    subs[1].pDesc = &pcfg;
+    subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+    subs[2].pDesc = &pcfg_bad;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 3;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &conflict_col);
+    CHECK(hr == E_INVALIDARG && !conflict_col,
+            "Two conflicting declared PIPELINE_CONFIGs on 0-entry-point COLLECTION must return E_INVALIDARG, got %#x",
+            (unsigned)hr);
+
+    /* 4c. Two conflicting declared SHADER_CONFIG subobjects on a 0-entry-point RTPSO must fail with E_INVALIDARG. */
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+    subs[0].pDesc = &scfg;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+    subs[1].pDesc = &scfg_bad;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+    desc.NumSubobjects = 2;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &conflict_col);
+    CHECK(hr == E_INVALIDARG && !conflict_col,
+            "Two conflicting declared SHADER_CONFIGs on 0-entry-point RTPSO must return E_INVALIDARG, got %#x",
+            (unsigned)hr);
+
+    /* 5. Associations-only COLLECTION with ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS preserves deferred_data. */
+    init_mock_rs(&global_rs, device, 0x2222u, NULL, 0, NULL, 0, NULL, 0);
+    grs_desc.pGlobalRootSignature = &global_rs.ID3D12RootSignature_iface;
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+    subs[0].pDesc = &ext_cfg;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subs[1].pDesc = &grs_desc;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 2;
+    desc.pSubobjects = subs;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &assoc_only_col);
+    CHECK(hr == S_OK && assoc_only_col && assoc_only_col->deferred_data != NULL,
+            "Associations-only ALLOW_EXTERNAL collection must preserve deferred_data");
+
+    if (assoc_only_col)
+        ID3D12StateObject_Release(&assoc_only_col->ID3D12StateObject_iface);
+    if (merged_col)
+        ID3D12StateObject_Release(&merged_col->ID3D12StateObject_iface);
+    if (pipe_cfg_col)
+        ID3D12StateObject_Release(&pipe_cfg_col->ID3D12StateObject_iface);
+    if (shader_cfg_col)
+        ID3D12StateObject_Release(&shader_cfg_col->ID3D12StateObject_iface);
+    if (empty_rtpso)
+        ID3D12StateObject_Release(&empty_rtpso->ID3D12StateObject_iface);
+    if (empty_col)
+        ID3D12StateObject_Release(&empty_col->ID3D12StateObject_iface);
+    destroy_mock_device(device);
+}
+
+static void test_uncompiled_hitgroup_deferral_and_destruction_notifier(void)
+{
+    struct d3d12_device *device = create_mock_device();
+    struct d3d12_rt_state_object *col_partial = NULL, *col_full = NULL;
+    D3D12_STATE_OBJECT_CONFIG cfg_local = { D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS };
+    D3D12_STATE_OBJECT_CONFIG cfg_both = {
+        D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS |
+        D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS
+    };
+    D3D12_HIT_GROUP_DESC hg = { u"UnresolvedHG", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"MissingCHS", NULL };
+    D3D12_STATE_SUBOBJECT subs[2];
+    D3D12_STATE_OBJECT_DESC desc;
+    ID3DDestructionNotifier *notifier = NULL;
+    UINT cb_id = 0;
+    HRESULT hr;
+
+    mock_reset();
+
+    /* Case A: defer_failed_entries == true -> uncompiled hit group increments deferred_entries_count. */
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+    subs[0].pDesc = &cfg_local;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP;
+    subs[1].pDesc = &hg;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 2;
+    desc.pSubobjects = subs;
+
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_partial);
+    CHECK(hr == S_OK && col_partial && col_partial->deferred_data != NULL,
+            "Uncompiled hit group in ALLOW_LOCAL collection must preserve deferred_data");
+    if (col_partial)
+        ID3D12StateObject_Release(&col_partial->ID3D12StateObject_iface);
+
+    /* Case B: defer_failed_entries == false (ALLOW_LOCAL | ALLOW_EXTERNAL) -> hits fail: full deferral.
+     * Verify d3d_destruction_notifier_init ran on fail: deferral! */
+    subs[0].pDesc = &cfg_both;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_full);
+    CHECK(hr == S_OK && col_full && col_full->deferred_data != NULL,
+            "Uncompiled hit group in ALLOW_LOCAL|ALLOW_EXTERNAL collection must defer cleanly");
+    if (col_full)
+    {
+        hr = ID3D12StateObject_QueryInterface(&col_full->ID3D12StateObject_iface,
+                &IID_ID3DDestructionNotifier, (void **)&notifier);
+        CHECK(hr == S_OK && notifier != NULL, "Expected ID3DDestructionNotifier on fail:-deferred collection");
+        if (notifier)
+        {
+            hr = ID3DDestructionNotifier_RegisterDestructionCallback(notifier, mock_destruction_cb, NULL, &cb_id);
+            CHECK(hr == S_OK, "Expected RegisterDestructionCallback to succeed");
+            ID3DDestructionNotifier_Release(notifier);
+        }
+        ID3D12StateObject_Release(&col_full->ID3D12StateObject_iface);
+        CHECK(g_mock.destruction_cb_calls == 1,
+                "Expected destruction callback to fire once on fail:-deferred collection release, got %u",
+                g_mock.destruction_cb_calls);
+    }
+
+    destroy_mock_device(device);
+}
+
+static void test_collection_shader_config_optional_pipeline_config_and_rename(void)
+{
+    struct d3d12_device *device = create_mock_device();
+    struct d3d12_root_signature global_rs, local_rs;
+    struct vkd3d_shader_resource_binding global_bindings[4];
+    struct vkd3d_shader_resource_binding local_bindings[2];
+    struct vkd3d_shader_root_parameter local_params[2];
+    struct vkd3d_shader_push_constant_buffer local_consts[2];
+    struct d3d12_rt_state_object *col_no_pcfg = NULL;
+    struct d3d12_rt_state_object *col_no_scfg_fail = NULL;
+    struct d3d12_rt_state_object *col_conflict_shaders = NULL;
+    struct d3d12_rt_state_object *col_deferred = NULL;
+    struct d3d12_rt_state_object *col_compiled_ext = NULL;
+    struct d3d12_rt_state_object *col_wrapper_ext = NULL;
+    struct d3d12_rt_state_object *rtpso_from_no_pcfg = NULL;
+    struct d3d12_rt_state_object *rtpso_no_pcfg = NULL;
+    struct d3d12_rt_state_object *rtpso_renamed = NULL;
+    struct d3d12_rt_state_object *rtpso_compiled_rename = NULL;
+    struct d3d12_rt_state_object *col_mangled = NULL;
+    struct d3d12_rt_state_object *rtpso_mangled = NULL;
+    struct d3d12_rt_state_object *col_leak_src = NULL;
+    struct d3d12_rt_state_object *rtpso_no_leak = NULL;
+    struct d3d12_rt_state_object *col_rdat_hg = NULL;
+    struct d3d12_rt_state_object *rtpso_rdat_hg = NULL;
+    struct d3d12_root_signature local_rs_empty;
+    D3D12_RAYTRACING_SHADER_CONFIG scfg = { 8, 8 };
+    D3D12_RAYTRACING_PIPELINE_CONFIG pcfg = { 2 };
+    D3D12_RAYTRACING_PIPELINE_CONFIG pcfg_other = { 4 };
+    D3D12_RAYTRACING_PIPELINE_CONFIG1 pcfg1 = { 2, D3D12_RAYTRACING_PIPELINE_FLAG_SKIP_TRIANGLES };
+    D3D12_STATE_OBJECT_CONFIG cfg_local = { D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS };
+    D3D12_STATE_OBJECT_CONFIG cfg_ext = { D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS };
+    D3D12_DXIL_LIBRARY_DESC lib_inv, lib_default, lib_embedded;
+    D3D12_EXPORT_DESC lib_exports[6];
+    D3D12_HIT_GROUP_DESC hg_src = { u"SrcHitGroup", D3D12_HIT_GROUP_TYPE_TRIANGLES, u"RayAnyTriangle", u"RayClosest", NULL };
+    D3D12_GLOBAL_ROOT_SIGNATURE grs_desc;
+    D3D12_LOCAL_ROOT_SIGNATURE lrs_desc, lrs_empty_desc;
+    LPCWSTR assoc_exports[1] = { u"SrcHitGroup" };
+    D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION lrs_assoc;
+    D3D12_STATE_SUBOBJECT subs[10];
+    D3D12_STATE_OBJECT_DESC desc;
+    HRESULT hr;
+
+    /* Global RS matching default.lib_6_3.hlsl: t0 (AS), t1 (SRV), u0 (UAV), b0 (CBV). */
+    memset(global_bindings, 0, sizeof(global_bindings));
+    global_bindings[0].type = VKD3D_SHADER_DESCRIPTOR_TYPE_SRV;
+    global_bindings[0].register_space = 0;
+    global_bindings[0].register_index = 0;
+    global_bindings[0].register_count = 1;
+    global_bindings[0].flags = VKD3D_SHADER_BINDING_FLAG_BUFFER | VKD3D_SHADER_BINDING_FLAG_RAW_VA;
+    global_bindings[0].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    global_bindings[0].binding.set = 0;
+    global_bindings[0].binding.binding = 0;
+
+    global_bindings[1].type = VKD3D_SHADER_DESCRIPTOR_TYPE_SRV;
+    global_bindings[1].register_space = 0;
+    global_bindings[1].register_index = 1;
+    global_bindings[1].register_count = 1;
+    global_bindings[1].flags = VKD3D_SHADER_BINDING_FLAG_BUFFER;
+    global_bindings[1].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    global_bindings[1].binding.set = 0;
+    global_bindings[1].binding.binding = 1;
+
+    global_bindings[2].type = VKD3D_SHADER_DESCRIPTOR_TYPE_UAV;
+    global_bindings[2].register_space = 0;
+    global_bindings[2].register_index = 0;
+    global_bindings[2].register_count = 1;
+    global_bindings[2].flags = VKD3D_SHADER_BINDING_FLAG_BUFFER;
+    global_bindings[2].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    global_bindings[2].binding.set = 0;
+    global_bindings[2].binding.binding = 2;
+
+    global_bindings[3].type = VKD3D_SHADER_DESCRIPTOR_TYPE_CBV;
+    global_bindings[3].register_space = 0;
+    global_bindings[3].register_index = 0;
+    global_bindings[3].register_count = 1;
+    global_bindings[3].flags = VKD3D_SHADER_BINDING_FLAG_BUFFER;
+    global_bindings[3].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    global_bindings[3].binding.set = 0;
+    global_bindings[3].binding.binding = 3;
+
+    init_mock_rs(&global_rs, device, 0x3333u, global_bindings, ARRAY_SIZE(global_bindings), NULL, 0, NULL, 0);
+
+    /* Local RS matching default.lib_6_3.hlsl: b0 space1, b1 space1 as shader record constants. */
+    memset(local_bindings, 0, sizeof(local_bindings));
+    memset(local_params, 0, sizeof(local_params));
+    memset(local_consts, 0, sizeof(local_consts));
+
+    local_consts[0].register_space = 1;
+    local_consts[0].register_index = 0;
+    local_consts[0].offset = 0;
+    local_consts[0].size = sizeof(uint32_t);
+    local_consts[0].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+
+    local_consts[1].register_space = 1;
+    local_consts[1].register_index = 1;
+    local_consts[1].offset = sizeof(uint32_t);
+    local_consts[1].size = sizeof(uint32_t);
+    local_consts[1].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+
+    local_params[0].parameter_type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    local_params[0].constant.constant_index = 0;
+    local_params[0].constant.constant_count = 1;
+    local_params[1].parameter_type = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    local_params[1].constant.constant_index = 1;
+    local_params[1].constant.constant_count = 1;
+
+    init_mock_rs(&local_rs, device, 0x4444u, local_bindings, 0, local_params, 2, local_consts, 2);
+    init_mock_rs(&local_rs_empty, device, 0x5555u, NULL, 0, NULL, 0, NULL, 0);
+
+    grs_desc.pGlobalRootSignature = &global_rs.ID3D12RootSignature_iface;
+    lrs_desc.pLocalRootSignature = &local_rs.ID3D12RootSignature_iface;
+    lrs_empty_desc.pLocalRootSignature = &local_rs_empty.ID3D12RootSignature_iface;
+
+    memset(&lib_inv, 0, sizeof(lib_inv));
+    lib_inv.DXILLibrary.pShaderBytecode = collection_handle_invariance_code_dxil;
+    lib_inv.DXILLibrary.BytecodeLength = sizeof(collection_handle_invariance_code_dxil);
+
+    /* 1. COLLECTION with shaders + shader_config and NO pipeline_config (and NO ALLOW_LOCAL) MUST defer
+     *    (no synthetic depth-0 pipeline_library!), then compile cleanly when linked into RTPSO with depth >= 1. */
+    mock_reset();
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subs[0].pDesc = &lib_inv;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+    subs[1].pDesc = &scfg;
+    subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subs[2].pDesc = &grs_desc;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 3;
+    desc.pSubobjects = subs;
+
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_no_pcfg);
+    CHECK(hr == S_OK && col_no_pcfg && col_no_pcfg->has_shader_config && !col_no_pcfg->has_pipeline_config &&
+            col_no_pcfg->deferred_data != NULL && col_no_pcfg->pipelines_count == 0 &&
+            g_mock.create_rt_pipeline_calls == 0,
+            "COLLECTION without pipeline_config must defer without creating depth-0 library (hr=%#x calls=%u)",
+            (unsigned)hr, g_mock.create_rt_pipeline_calls);
+
+    if (col_no_pcfg)
+    {
+        D3D12_EXISTING_COLLECTION_DESC ec_no_pcfg = { &col_no_pcfg->ID3D12StateObject_iface, 0, NULL };
+        ID3D12StateObjectProperties *props = NULL;
+        void *id_rg;
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+        subs[0].pDesc = &ec_no_pcfg;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1;
+        subs[1].pDesc = &pcfg1;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 2;
+        desc.pSubobjects = subs;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso_from_no_pcfg);
+        CHECK(hr == S_OK && rtpso_from_no_pcfg &&
+                g_mock.create_rt_pipeline_calls == 1 && g_mock.last_max_recursion_depth == 2 &&
+                g_mock.last_library_count == 0 && g_mock.last_group_count == 3,
+                "RTPSO importing deferred pipeline-config-less collection must compile with depth 2 (hr=%#x depth=%u)",
+                (unsigned)hr, g_mock.last_max_recursion_depth);
+        if (rtpso_from_no_pcfg)
+        {
+            hr = ID3D12StateObject_QueryInterface(&rtpso_from_no_pcfg->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&props);
+            if (hr == S_OK && props)
+            {
+                id_rg = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"RayGen");
+                CHECK(id_rg != NULL, "Expected RayGen shader identifier from deferred pipeline-config-less collection");
+                ID3D12StateObjectProperties_Release(props);
+            }
+            ID3D12StateObject_Release(&rtpso_from_no_pcfg->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 1b. COLLECTION with shaders and NO shader_config (and NO ALLOW_LOCAL) MUST fail with E_INVALIDARG. */
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subs[0].pDesc = &lib_inv;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subs[1].pDesc = &grs_desc;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 2;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_no_scfg_fail);
+    CHECK(hr == E_INVALIDARG && !col_no_scfg_fail,
+            "COLLECTION with shaders and no shader_config (without ALLOW_LOCAL) must return E_INVALIDARG, got %#x",
+            (unsigned)hr);
+
+    /* 1c. COLLECTION with shaders and TWO conflicting PIPELINE_CONFIGs MUST fail with E_INVALIDARG (never defer). */
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+    subs[0].pDesc = &cfg_local;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subs[1].pDesc = &lib_inv;
+    subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+    subs[2].pDesc = &scfg;
+    subs[3].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+    subs[3].pDesc = &pcfg;
+    subs[4].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+    subs[4].pDesc = &pcfg_other;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 5;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_conflict_shaders);
+    CHECK(hr == E_INVALIDARG && !col_conflict_shaders,
+            "COLLECTION with shaders and conflicting PIPELINE_CONFIGs must return E_INVALIDARG, got %#x",
+            (unsigned)hr);
+
+    /* 2. RTPSO with shaders and NO pipeline_config MUST fail with E_INVALIDARG. */
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subs[0].pDesc = &lib_inv;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+    subs[1].pDesc = &scfg;
+    subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subs[2].pDesc = &grs_desc;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+    desc.NumSubobjects = 3;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso_no_pcfg);
+    CHECK(hr == E_INVALIDARG && !rtpso_no_pcfg,
+            "RTPSO with shaders and no pipeline_config must return E_INVALIDARG, got %#x", (unsigned)hr);
+
+    /* 3. Deferred COLLECTION (missing shader_config + ALLOW_LOCAL) with a hit group + component shaders +
+     *    explicit local RS association on SrcHitGroup, imported into RTPSO with multi-rename of SrcHitGroup
+     *    (HG_One, HG_Two) WITHOUT listing RayClosest/RayAnyTriangle in pExports (tests hit-group closure,
+     *    multi-rename, and explicit association renaming!). */
+    mock_reset();
+    memset(&lib_default, 0, sizeof(lib_default));
+    lib_default.DXILLibrary.pShaderBytecode = default_code_dxil;
+    lib_default.DXILLibrary.BytecodeLength = sizeof(default_code_dxil);
+    memset(lib_exports, 0, sizeof(lib_exports));
+    lib_exports[0].Name = u"RayGen";
+    lib_exports[1].Name = u"RayClosest";
+    lib_exports[2].Name = u"RayAnyTriangle";
+    lib_default.NumExports = 3;
+    lib_default.pExports = lib_exports;
+
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+    subs[0].pDesc = &cfg_local;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subs[1].pDesc = &lib_default;
+    subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP;
+    subs[2].pDesc = &hg_src;
+    subs[3].Type = D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE;
+    subs[3].pDesc = &lrs_desc;
+    lrs_assoc.pSubobjectToAssociate = &subs[3];
+    lrs_assoc.NumExports = 1;
+    lrs_assoc.pExports = assoc_exports;
+    subs[4].Type = D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION;
+    subs[4].pDesc = &lrs_assoc;
+
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 5;
+    desc.pSubobjects = subs;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_deferred);
+    CHECK(hr == S_OK && col_deferred && col_deferred->deferred_data != NULL,
+            "Deferred collection (no shader_config + ALLOW_LOCAL) must succeed (hr=%#x)", (unsigned)hr);
+
+    if (col_deferred)
+    {
+        D3D12_EXPORT_DESC ec_exports[3];
+        D3D12_EXISTING_COLLECTION_DESC ec_desc;
+        ID3D12StateObjectProperties *props = NULL;
+        void *id_rg, *id_hg1, *id_hg2;
+
+        memset(ec_exports, 0, sizeof(ec_exports));
+        ec_exports[0].Name = u"RayGenRenamed";
+        ec_exports[0].ExportToRename = u"RayGen";
+        ec_exports[1].Name = u"HG_One";
+        ec_exports[1].ExportToRename = u"SrcHitGroup";
+        ec_exports[2].Name = u"HG_Two";
+        ec_exports[2].ExportToRename = u"SrcHitGroup";
+
+        ec_desc.pExistingCollection = &col_deferred->ID3D12StateObject_iface;
+        ec_desc.NumExports = 3;
+        ec_desc.pExports = ec_exports;
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+        subs[0].pDesc = &ec_desc;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        subs[1].pDesc = &grs_desc;
+        subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+        subs[2].pDesc = &scfg;
+        subs[3].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subs[3].pDesc = &pcfg;
+
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 4;
+        desc.pSubobjects = subs;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso_renamed);
+        CHECK(hr == S_OK && rtpso_renamed,
+                "RTPSO importing deferred collection with multi-renamed hit group + closure must succeed (hr=%#x)",
+                (unsigned)hr);
+        if (rtpso_renamed)
+        {
+            CHECK(g_mock.create_rt_pipeline_calls == 1 && g_mock.last_group_count == 3,
+                    "Expected 3 groups (RayGenRenamed, HG_One, HG_Two), got calls=%u groups=%u",
+                    g_mock.create_rt_pipeline_calls, g_mock.last_group_count);
+            hr = ID3D12StateObject_QueryInterface(&rtpso_renamed->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&props);
+            CHECK(hr == S_OK && props, "Expected StateObjectProperties QI");
+            if (props)
+            {
+                id_rg = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"RayGenRenamed");
+                id_hg1 = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"HG_One");
+                id_hg2 = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"HG_Two");
+                CHECK(id_rg != NULL && id_hg1 != NULL && id_hg2 != NULL,
+                        "Expected non-NULL shader identifiers for RayGenRenamed (%p), HG_One (%p), HG_Two (%p)",
+                        id_rg, id_hg1, id_hg2);
+                ID3D12StateObjectProperties_Release(props);
+            }
+            ID3D12StateObject_Release(&rtpso_renamed->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 4. Compiled collection with ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS (with pipeline_config so it
+     *    compiles a real Vulkan pipeline_library) imported with num_exports > 0 renaming RayClosest -> AliasedCHS,
+     *    consumed by a hit group in the RTPSO! Also tests MUST-FIX #5 (wrapper ALLOW_EXTERNAL collection importing
+     *    compiled sub-collection does not set deferred_data and drop pipeline_library). */
+    mock_reset();
+    memset(&lib_default, 0, sizeof(lib_default));
+    lib_default.DXILLibrary.pShaderBytecode = default_code_dxil;
+    lib_default.DXILLibrary.BytecodeLength = sizeof(default_code_dxil);
+    memset(lib_exports, 0, sizeof(lib_exports));
+    lib_exports[0].Name = u"RayClosest";
+    lib_default.NumExports = 1;
+    lib_default.pExports = lib_exports;
+
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+    subs[0].pDesc = &cfg_ext;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subs[1].pDesc = &lib_default;
+    subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subs[2].pDesc = &grs_desc;
+    subs[3].Type = D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE;
+    subs[3].pDesc = &lrs_desc;
+    subs[4].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+    subs[4].pDesc = &scfg;
+    subs[5].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+    subs[5].pDesc = &pcfg;
+
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 6;
+    desc.pSubobjects = subs;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_compiled_ext);
+    CHECK(hr == S_OK && col_compiled_ext && col_compiled_ext->deferred_data == NULL &&
+            col_compiled_ext->entry_points_count == 1 && g_mock.create_rt_pipeline_calls == 1,
+            "Compiled ALLOW_EXTERNAL collection with RayClosest must compile pipeline_library (hr=%#x)", (unsigned)hr);
+
+    if (col_compiled_ext)
+    {
+        D3D12_EXPORT_DESC ec_rename = { u"AliasedCHS", u"RayClosest", D3D12_EXPORT_FLAG_NONE };
+        D3D12_EXISTING_COLLECTION_DESC ec_desc = { &col_compiled_ext->ID3D12StateObject_iface, 1, &ec_rename };
+        D3D12_EXISTING_COLLECTION_DESC ec_wrap = { &col_compiled_ext->ID3D12StateObject_iface, 0, NULL };
+        D3D12_HIT_GROUP_DESC hg_ext = { u"ExtHitGroup", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"AliasedCHS", NULL };
+        ID3D12StateObjectProperties *props = NULL;
+        void *id_hg;
+
+        /* MUST-FIX #5: ALLOW_EXTERNAL collection importing compiled sub-collection (0 local entry_points,
+         * 0 exports, associations > 0, collections_count == 1) must NOT set deferred_data and drop pipeline_library. */
+        mock_reset();
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+        subs[0].pDesc = &cfg_ext;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+        subs[1].pDesc = &ec_wrap;
+        subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        subs[2].pDesc = &grs_desc;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+        desc.NumSubobjects = 3;
+        desc.pSubobjects = subs;
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_wrapper_ext);
+        CHECK(hr == S_OK && col_wrapper_ext && col_wrapper_ext->deferred_data == NULL &&
+                g_mock.create_rt_pipeline_calls == 1 && g_mock.last_library_count == 1,
+                "ALLOW_EXTERNAL collection importing compiled sub-collection must preserve pipeline_library (hr=%#x)",
+                (unsigned)hr);
+        if (col_wrapper_ext)
+            ID3D12StateObject_Release(&col_wrapper_ext->ID3D12StateObject_iface);
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+        subs[0].pDesc = &ec_desc;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP;
+        subs[1].pDesc = &hg_ext;
+        subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        subs[2].pDesc = &grs_desc;
+        subs[3].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subs[3].pDesc = &pcfg;
+
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 4;
+        desc.pSubobjects = subs;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso_compiled_rename);
+        CHECK(hr == S_OK && rtpso_compiled_rename,
+                "RTPSO resolving hit group from compiled collection with renamed export must succeed (hr=%#x)",
+                (unsigned)hr);
+        if (rtpso_compiled_rename)
+        {
+            CHECK(g_mock.create_rt_pipeline_calls == 1 && g_mock.last_library_count == 1 &&
+                    g_mock.last_group_count == 1 &&
+                    g_mock.last_groups[0].closestHitShader != VK_SHADER_UNUSED_KHR,
+                    "Expected ExtHitGroup to resolve AliasedCHS from compiled collection library");
+            hr = ID3D12StateObject_QueryInterface(&rtpso_compiled_rename->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&props);
+            if (hr == S_OK && props)
+            {
+                id_hg = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"ExtHitGroup");
+                CHECK(id_hg != NULL, "Expected non-NULL shader identifier for ExtHitGroup");
+                ID3D12StateObjectProperties_Release(props);
+            }
+            ID3D12StateObject_Release(&rtpso_compiled_rename->ID3D12StateObject_iface);
+        }
+        ID3D12StateObject_Release(&col_compiled_ext->ID3D12StateObject_iface);
+    }
+
+    /* 5. SHOULD-FIX #1: Deferred collection imported with num_exports > 0 without rename (ExportToRename == NULL)
+     *    preserves mangled_entry_point so a hit group referencing the mangled name still resolves. */
+    mock_reset();
+    memset(&lib_default, 0, sizeof(lib_default));
+    lib_default.DXILLibrary.pShaderBytecode = default_code_dxil;
+    lib_default.DXILLibrary.BytecodeLength = sizeof(default_code_dxil);
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subs[0].pDesc = &lib_default;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+    subs[1].pDesc = &scfg;
+    subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subs[2].pDesc = &grs_desc;
+    subs[3].Type = D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE;
+    subs[3].pDesc = &lrs_desc;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 4;
+    desc.pSubobjects = subs;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_mangled);
+    CHECK(hr == S_OK && col_mangled && col_mangled->deferred_data != NULL,
+            "Deferred collection for mangled-name test must succeed");
+    if (col_mangled)
+    {
+        D3D12_EXPORT_DESC ec_unrenamed = { u"RayClosest", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_EXISTING_COLLECTION_DESC ec_desc = { &col_mangled->ID3D12StateObject_iface, 1, &ec_unrenamed };
+        D3D12_HIT_GROUP_DESC hg_mangled = {
+            u"MangledHG", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL,
+            u"\x01?RayClosest@@YAXURayPayload@@UBuiltInTriangleIntersectionAttributes@@@Z", NULL
+        };
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+        subs[0].pDesc = &ec_desc;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP;
+        subs[1].pDesc = &hg_mangled;
+        subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subs[2].pDesc = &pcfg;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 3;
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso_mangled);
+        CHECK(hr == S_OK && rtpso_mangled && g_mock.last_group_count == 1 &&
+                g_mock.last_groups[0].closestHitShader != VK_SHADER_UNUSED_KHR,
+                "Un-renamed deferred export must preserve mangled_entry_point for hit group lookup (hr=%#x)",
+                (unsigned)hr);
+        if (rtpso_mangled)
+            ID3D12StateObject_Release(&rtpso_mangled->ID3D12StateObject_iface);
+        ID3D12StateObject_Release(&col_mangled->ID3D12StateObject_iface);
+    }
+
+    /* 6. SHOULD-FIX #2: Filtered/renamed explicit association in a deferred collection must NOT leak under
+     *    the old export name onto an unrelated parent export with the same name. */
+    mock_reset();
+    memset(&lib_default, 0, sizeof(lib_default));
+    lib_default.DXILLibrary.pShaderBytecode = default_code_dxil;
+    lib_default.DXILLibrary.BytecodeLength = sizeof(default_code_dxil);
+    memset(lib_exports, 0, sizeof(lib_exports));
+    lib_exports[0].Name = u"RayMiss";
+    lib_exports[1].Name = u"RayClosest";
+    lib_default.NumExports = 2;
+    lib_default.pExports = lib_exports;
+    {
+        LPCWSTR bad_chs_export[1] = { u"RayClosest" };
+        LPCWSTR good_miss_export[1] = { u"RayMiss" };
+        D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION bad_chs_assoc;
+        D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION good_miss_assoc;
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subs[0].pDesc = &lib_default;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+        subs[1].pDesc = &scfg;
+        subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE;
+        subs[2].pDesc = &lrs_empty_desc;
+        bad_chs_assoc.pSubobjectToAssociate = &subs[2];
+        bad_chs_assoc.NumExports = 1;
+        bad_chs_assoc.pExports = bad_chs_export;
+        subs[3].Type = D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION;
+        subs[3].pDesc = &bad_chs_assoc;
+        subs[4].Type = D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE;
+        subs[4].pDesc = &lrs_desc;
+        good_miss_assoc.pSubobjectToAssociate = &subs[4];
+        good_miss_assoc.NumExports = 1;
+        good_miss_assoc.pExports = good_miss_export;
+        subs[5].Type = D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION;
+        subs[5].pDesc = &good_miss_assoc;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+        desc.NumSubobjects = 6;
+        desc.pSubobjects = subs;
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_leak_src);
+        CHECK(hr == S_OK && col_leak_src && col_leak_src->deferred_data != NULL,
+                "Deferred collection for no-leak test must succeed");
+    }
+    if (col_leak_src)
+    {
+        /* Import ONLY RayMiss from col_leak_src (filtering RayClosest out), while the parent RTPSO defines
+         * its own RayClosest with lrs_desc (requires b0/b1 space1). If col_leak_src leaked lrs_empty_desc ->
+         * RayClosest, the conflict would drop RayClosest's local RS to NULL and fail DXIL compile! */
+        D3D12_EXPORT_DESC ec_only_miss = { u"RayMiss", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_EXISTING_COLLECTION_DESC ec_desc = { &col_leak_src->ID3D12StateObject_iface, 1, &ec_only_miss };
+        D3D12_EXPORT_DESC parent_chs_export = { u"RayClosest", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_DXIL_LIBRARY_DESC parent_lib = { { default_code_dxil, sizeof(default_code_dxil) }, 1, &parent_chs_export };
+        LPCWSTR parent_chs_names[1] = { u"RayClosest" };
+        D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION parent_chs_assoc;
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+        subs[0].pDesc = &ec_desc;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subs[1].pDesc = &parent_lib;
+        subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        subs[2].pDesc = &grs_desc;
+        subs[3].Type = D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE;
+        subs[3].pDesc = &lrs_desc;
+        parent_chs_assoc.pSubobjectToAssociate = &subs[3];
+        parent_chs_assoc.NumExports = 1;
+        parent_chs_assoc.pExports = parent_chs_names;
+        subs[4].Type = D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION;
+        subs[4].pDesc = &parent_chs_assoc;
+        subs[5].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subs[5].pDesc = &pcfg;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 6;
+        desc.pSubobjects = subs;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso_no_leak);
+        CHECK(hr == S_OK && rtpso_no_leak,
+                "Filtered deferred export explicit association must not leak onto parent RayClosest (hr=%#x)",
+                (unsigned)hr);
+        if (rtpso_no_leak)
+            ID3D12StateObject_Release(&rtpso_no_leak->ID3D12StateObject_iface);
+        ID3D12StateObject_Release(&col_leak_src->ID3D12StateObject_iface);
+    }
+
+    /* 7. SHOULD-FIX #3: DXIL RDAT hit-group subobject (thg in embedded_subobject.lib_6_3.hlsl) must not be
+     *    duplicated by the deferred->subobjects loop when imported with a rename. */
+    mock_reset();
+    memset(&lib_embedded, 0, sizeof(lib_embedded));
+    lib_embedded.DXILLibrary.pShaderBytecode = embedded_subobject_code_dxil;
+    lib_embedded.DXILLibrary.BytecodeLength = sizeof(embedded_subobject_code_dxil);
+    memset(lib_exports, 0, sizeof(lib_exports));
+    lib_exports[0].Name = u"thg";
+    lib_exports[1].Name = u"RayClosestHit";
+    lib_exports[2].Name = u"config";
+    lib_exports[3].Name = u"grs";
+    lib_exports[4].Name = u"lrs_other1";
+    lib_exports[5].Name = u"exports3";
+    lib_embedded.NumExports = 6;
+    lib_embedded.pExports = lib_exports;
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subs[0].pDesc = &lib_embedded;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    desc.NumSubobjects = 1;
+    desc.pSubobjects = subs;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_rdat_hg);
+    CHECK(hr == S_OK && col_rdat_hg && col_rdat_hg->deferred_data != NULL,
+            "Deferred collection with RDAT hit group (no pipeline_config) must succeed (hr=%#x)", (unsigned)hr);
+    if (col_rdat_hg)
+    {
+        D3D12_EXPORT_DESC ec_rdat_rename = { u"thg_renamed", u"thg", D3D12_EXPORT_FLAG_NONE };
+        D3D12_EXISTING_COLLECTION_DESC ec_desc = { &col_rdat_hg->ID3D12StateObject_iface, 1, &ec_rdat_rename };
+        ID3D12StateObjectProperties *props = NULL;
+        void *id_renamed, *id_old;
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION;
+        subs[0].pDesc = &ec_desc;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subs[1].pDesc = &pcfg;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 2;
+        desc.pSubobjects = subs;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso_rdat_hg);
+        CHECK(hr == S_OK && rtpso_rdat_hg && g_mock.last_group_count == 1,
+                "Renamed RDAT hit group must emit exactly 1 group without duplication (hr=%#x groups=%u)",
+                (unsigned)hr, g_mock.last_group_count);
+        if (rtpso_rdat_hg)
+        {
+            hr = ID3D12StateObject_QueryInterface(&rtpso_rdat_hg->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&props);
+            if (hr == S_OK && props)
+            {
+                id_renamed = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"thg_renamed");
+                id_old = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"thg");
+                CHECK(id_renamed != NULL && id_old == NULL,
+                        "Expected thg_renamed (%p) present and original thg (%p) absent", id_renamed, id_old);
+                ID3D12StateObjectProperties_Release(props);
+            }
+            ID3D12StateObject_Release(&rtpso_rdat_hg->ID3D12StateObject_iface);
+        }
+        ID3D12StateObject_Release(&col_rdat_hg->ID3D12StateObject_iface);
+    }
+
+    if (col_deferred)
+        ID3D12StateObject_Release(&col_deferred->ID3D12StateObject_iface);
+    if (col_no_pcfg)
+        ID3D12StateObject_Release(&col_no_pcfg->ID3D12StateObject_iface);
+    destroy_mock_device(device);
+}
+
+int main(void)
+{
+    test_null_guards();
+    test_empty_and_partial_config_collections();
+    test_uncompiled_hitgroup_deferral_and_destruction_notifier();
+    test_collection_shader_config_optional_pipeline_config_and_rename();
+
+    if (failures)
+    {
+        fprintf(stderr, "rt_so_test: %u failure(s).\n", failures);
+        return 1;
+    }
+
+    printf("rt_so_test: PASS (BD-496 NULL guards, optional configs, deferral, multi-rename, hit-group closure, compiled find_entry).\n");
+    return 0;
+}

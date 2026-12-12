@@ -92,14 +92,15 @@ static bool d3d12_state_object_find_explicit_assignment_override(
     return false;
 }
 
-const struct d3d12_state_object_association *d3d12_state_object_find_association(
+const struct d3d12_state_object_association *d3d12_state_object_find_association_ex(
         enum vkd3d_shader_subobject_kind kind,
         const struct d3d12_state_object_association *associations,
         size_t associations_count,
         const struct D3D12_HIT_GROUP_DESC **hit_groups,
         size_t hit_groups_count,
         const struct vkd3d_shader_library_entry_point *entry,
-        LPCWSTR export)
+        LPCWSTR export,
+        bool *out_conflict)
 {
     const struct d3d12_state_object_association *hit_group_association = NULL;
     const struct d3d12_state_object_association *association = NULL;
@@ -107,6 +108,9 @@ const struct d3d12_state_object_association *d3d12_state_object_find_association
     bool conflict = false;
     bool match;
     size_t i;
+
+    if (out_conflict)
+        *out_conflict = false;
 
     for (i = 0; i < associations_count; i++)
     {
@@ -179,6 +183,8 @@ const struct d3d12_state_object_association *d3d12_state_object_find_association
     {
         for (i = 0; i < hit_groups_count; i++)
         {
+            bool hit_group_conflict = false;
+
             hit_group = hit_groups[i];
 
             match = vkd3d_export_equal(hit_group->ClosestHitShaderImport, entry) ||
@@ -187,11 +193,18 @@ const struct d3d12_state_object_association *d3d12_state_object_find_association
 
             if (match)
             {
-                hit_group_association = d3d12_state_object_find_association(
-                        kind, associations, associations_count, hit_groups, hit_groups_count, NULL, hit_group->HitGroupExport);
+                hit_group_association = d3d12_state_object_find_association_ex(
+                        kind, associations, associations_count, hit_groups, hit_groups_count,
+                        NULL, hit_group->HitGroupExport, &hit_group_conflict);
+
+                if (hit_group_conflict && (!association || association->priority < VKD3D_ASSOCIATION_PRIORITY_EXPLICIT))
+                {
+                    conflict = true;
+                    break;
+                }
 
                 /* Accept hit group association if it has a higher priority, otherwise tie-break to the export itself. */
-                if (hit_group_association && hit_group_association->priority > association->priority)
+                if (hit_group_association && (!association || hit_group_association->priority > association->priority))
                 {
                     association = hit_group_association;
                     conflict = false;
@@ -203,6 +216,9 @@ const struct d3d12_state_object_association *d3d12_state_object_find_association
 
     if (conflict)
     {
+        if (out_conflict)
+            *out_conflict = true;
+
         /* Ending up with NULL might be intentional. It is only an error if a shader accesses resources that needs a
          * particular root signature. State objects however are more fatal since they are required. */
         if (kind == VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE)
@@ -215,6 +231,19 @@ const struct d3d12_state_object_association *d3d12_state_object_find_association
     }
 
     return association;
+}
+
+const struct d3d12_state_object_association *d3d12_state_object_find_association(
+        enum vkd3d_shader_subobject_kind kind,
+        const struct d3d12_state_object_association *associations,
+        size_t associations_count,
+        const struct D3D12_HIT_GROUP_DESC **hit_groups,
+        size_t hit_groups_count,
+        const struct vkd3d_shader_library_entry_point *entry,
+        LPCWSTR export)
+{
+    return d3d12_state_object_find_association_ex(kind, associations, associations_count,
+            hit_groups, hit_groups_count, entry, export, NULL);
 }
 
 struct vkd3d_fused_root_signature_mappings *d3d12_state_object_fuse_root_signature_mappings(

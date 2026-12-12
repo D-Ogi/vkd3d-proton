@@ -7441,6 +7441,8 @@ struct d3d12_rt_state_object
     /* Can be inherited by AddToStateObject(). */
     D3D12_RAYTRACING_PIPELINE_CONFIG1 pipeline_config;
     D3D12_RAYTRACING_SHADER_CONFIG shader_config;
+    bool has_pipeline_config;
+    bool has_shader_config;
 
     UINT64 pipeline_stack_size;
     struct d3d12_rt_state_object_stack_info stack;
@@ -7482,6 +7484,16 @@ struct d3d12_state_object_association
 #define VKD3D_ASSOCIATION_PRIORITY_DECLARED_STATE_OBJECT 4
 #define VKD3D_ASSOCIATION_PRIORITY_EXPLICIT_DEFAULT 5
 #define VKD3D_ASSOCIATION_PRIORITY_EXPLICIT 6
+
+const struct d3d12_state_object_association *d3d12_state_object_find_association_ex(
+        enum vkd3d_shader_subobject_kind kind,
+        const struct d3d12_state_object_association *associations,
+        size_t associations_count,
+        const struct D3D12_HIT_GROUP_DESC **hit_groups,
+        size_t hit_groups_count,
+        const struct vkd3d_shader_library_entry_point *entry,
+        LPCWSTR export,
+        bool *out_conflict);
 
 const struct d3d12_state_object_association *d3d12_state_object_find_association(
         enum vkd3d_shader_subobject_kind kind,
