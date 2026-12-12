@@ -4197,6 +4197,11 @@ void d3d12_command_list_consume_clear_uav_barrier_batch(struct d3d12_command_lis
 void d3d12_command_list_register_clear_uav_pending(
         struct d3d12_command_list_clear_uav_tracking *tracking, struct d3d12_resource *resource, bool clear_command);
 
+bool d3d12_command_list_compute_clear_uav_waw_barrier(
+        struct d3d12_command_list_clear_uav_tracking *tracking, struct d3d12_resource *resource,
+        VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access,
+        VkMemoryBarrier2 *vk_barrier, VkImageMemoryBarrier2 *vk_image_barrier, bool *is_image_barrier);
+
 static inline bool d3d12_command_list_clear_uav_pending(struct d3d12_command_list *list)
 {
     return list->cmd.clear_uav.num_pending_image_clears != 0 ||

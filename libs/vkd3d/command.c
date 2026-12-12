@@ -18484,6 +18484,121 @@ void d3d12_command_list_consume_clear_uav_barrier_batch(struct d3d12_command_lis
     }
 }
 
+bool d3d12_command_list_compute_clear_uav_waw_barrier(
+        struct d3d12_command_list_clear_uav_tracking *tracking, struct d3d12_resource *resource,
+        VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access,
+        VkMemoryBarrier2 *vk_barrier, VkImageMemoryBarrier2 *vk_image_barrier, bool *is_image_barrier)
+{
+    unsigned int i, j;
+
+    *is_image_barrier = false;
+    if (!tracking->has_global_barrier && tracking->num_pending_image_clears == 0)
+        return false;
+
+    if (tracking->has_global_barrier)
+    {
+        memset(vk_barrier, 0, sizeof(*vk_barrier));
+        vk_barrier->sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        if (tracking->has_clear_command)
+        {
+            vk_barrier->srcStageMask |= VK_PIPELINE_STAGE_2_CLEAR_BIT;
+            vk_barrier->srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        }
+        if (tracking->has_shader_command)
+        {
+            vk_barrier->srcStageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            vk_barrier->srcAccessMask |= VK_ACCESS_2_SHADER_WRITE_BIT;
+        }
+        vk_barrier->dstStageMask = dst_stages;
+        vk_barrier->dstAccessMask = dst_access;
+
+        tracking->num_pending_image_clears = 0;
+        tracking->has_clear_command = false;
+        tracking->has_shader_command = false;
+        tracking->has_global_barrier = false;
+        return vk_barrier->srcStageMask != 0;
+    }
+
+    if (!resource || !d3d12_resource_is_texture(resource))
+        return false;
+
+    for (i = 0; i < tracking->num_pending_image_clears; i++)
+    {
+        if (tracking->pending_clears[i].resource == resource)
+        {
+            bool clear_command = tracking->pending_clears[i].clear_command;
+            bool shader_command = tracking->pending_clears[i].shader_command;
+
+            memset(vk_image_barrier, 0, sizeof(*vk_image_barrier));
+            vk_image_barrier->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            vk_image_barrier->srcStageMask =
+                    (clear_command ? VK_PIPELINE_STAGE_2_CLEAR_BIT : 0) |
+                    (shader_command ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : 0);
+            vk_image_barrier->srcAccessMask =
+                    (clear_command ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0) |
+                    (shader_command ? VK_ACCESS_2_SHADER_WRITE_BIT : 0);
+            vk_image_barrier->dstStageMask = dst_stages;
+            vk_image_barrier->dstAccessMask = dst_access;
+            vk_image_barrier->oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            vk_image_barrier->newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            vk_image_barrier->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            vk_image_barrier->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            vk_image_barrier->image = resource->res.vk_image;
+            vk_image_barrier->subresourceRange.aspectMask = resource->format ?
+                    resource->format->vk_aspect_mask : VK_IMAGE_ASPECT_COLOR_BIT;
+            vk_image_barrier->subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+            vk_image_barrier->subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+
+            tracking->num_pending_image_clears--;
+            if (i < tracking->num_pending_image_clears)
+                tracking->pending_clears[i] = tracking->pending_clears[tracking->num_pending_image_clears];
+
+            tracking->has_clear_command = false;
+            tracking->has_shader_command = false;
+            for (j = 0; j < tracking->num_pending_image_clears; j++)
+            {
+                tracking->has_clear_command |= tracking->pending_clears[j].clear_command;
+                tracking->has_shader_command |= tracking->pending_clears[j].shader_command;
+            }
+
+            *is_image_barrier = true;
+            return vk_image_barrier->srcStageMask != 0;
+        }
+    }
+
+    return false;
+}
+
+static void d3d12_command_list_flush_pending_clear_uav_for_clear(struct d3d12_command_list *list,
+        struct d3d12_resource *resource, VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    VkImageMemoryBarrier2 vk_image_barrier;
+    VkMemoryBarrier2 vk_barrier;
+    VkDependencyInfo dep_info;
+    bool is_image_barrier;
+
+    if (!d3d12_command_list_compute_clear_uav_waw_barrier(&list->cmd.clear_uav, resource,
+            dst_stages, dst_access, &vk_barrier, &vk_image_barrier, &is_image_barrier))
+        return;
+
+    memset(&dep_info, 0, sizeof(dep_info));
+    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    if (is_image_barrier)
+    {
+        dep_info.imageMemoryBarrierCount = 1;
+        dep_info.pImageMemoryBarriers = &vk_image_barrier;
+    }
+    else
+    {
+        dep_info.memoryBarrierCount = 1;
+        dep_info.pMemoryBarriers = &vk_barrier;
+    }
+
+    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+    VKD3D_BARRIER_STAT(list, clear_uav_syncs);
+}
+
 static void d3d12_command_list_clear_uav(struct d3d12_command_list *list,
         struct d3d12_resource *resource, const struct vkd3d_clear_uav_info *args,
         const VkClearColorValue *clear_color, UINT rect_count, const D3D12_RECT *rects)
@@ -18504,6 +18619,8 @@ static void d3d12_command_list_clear_uav(struct d3d12_command_list *list,
     d3d12_command_list_track_resource_usage(list, resource, true);
     d3d12_command_list_end_current_render_pass(list, false);
     d3d12_command_list_debug_mark_begin_region(list, "ClearUAV");
+    d3d12_command_list_flush_pending_clear_uav_for_clear(list, resource,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
 
     d3d12_command_list_invalidate_current_pipeline(list, true);
     d3d12_command_list_update_global_descriptor_buffer_meta(list);
@@ -19335,6 +19452,8 @@ static bool d3d12_command_list_clear_uav_builtin(struct d3d12_command_list *list
         d3d12_command_list_end_current_render_pass(list, false);
         d3d12_command_list_debug_mark_begin_region(list, "ClearUAV Fast Fill");
         d3d12_command_list_clear_uav_builtin_ensure_visible_stage(list);
+        d3d12_command_list_flush_pending_clear_uav_for_clear(list, resource,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         if (rect_count)
         {
             for (i = 0; i < rect_count; i++)
@@ -19446,6 +19565,8 @@ static bool d3d12_command_list_clear_uav_builtin(struct d3d12_command_list *list
         d3d12_command_list_end_current_render_pass(list, false);
         d3d12_command_list_debug_mark_begin_region(list, "ClearUAV Fast Clear");
         d3d12_command_list_clear_uav_builtin_ensure_visible_stage(list);
+        d3d12_command_list_flush_pending_clear_uav_for_clear(list, resource,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         VK_CALL(vkCmdClearColorImage(list->cmd.vk_command_buffer,
                 resource->res.vk_image, VK_IMAGE_LAYOUT_GENERAL,
                 &color, 1, &vk_subresource_range));
