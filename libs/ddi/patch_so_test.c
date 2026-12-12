@@ -10,6 +10,8 @@
 #include "spirv/unified1/spirv.h"
 #include "patch_so_test_shaders.h"
 
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -412,8 +414,385 @@ static void test_partial_linking_attach(void)
     free(dummy_device);
 }
 
+static void test_multistream_gs_compile(const char *name, const void *bytecode, size_t size,
+        unsigned int num_streams, unsigned int regs_per_stream)
+{
+    struct vkd3d_shader_transform_feedback_element xfb_elems[128];
+    struct vkd3d_shader_transform_feedback_info xfb_info = { 0 };
+    struct vkd3d_shader_interface_info iface = { 0 };
+    struct vkd3d_shader_compile_arguments args = { 0 };
+    struct vkd3d_shader_code in = { bytecode, size };
+    struct vkd3d_shader_code out = { 0 };
+    char semantic_names[128][16];
+    unsigned int strides[4] = { 0, 0, 0, 0 };
+    unsigned int s, r, elem_idx = 0;
+    const uint32_t *words;
+    size_t word_count, off;
+    unsigned int max_loc = 0, loc_count = 0;
+    unsigned int stream_counts[4] = { 0, 0, 0, 0 };
+    bool saw_geom_streams = false, saw_xfb = false;
+    int ret;
+
+    memset(xfb_elems, 0, sizeof(xfb_elems));
+    for (s = 0; s < num_streams; s++)
+    {
+        strides[s] = regs_per_stream * 16u;
+        for (r = 0; r < regs_per_stream; r++)
+        {
+            snprintf(semantic_names[elem_idx], sizeof(semantic_names[elem_idx]), "S%uA", s);
+            xfb_elems[elem_idx].stream_index = s;
+            xfb_elems[elem_idx].semantic_name = semantic_names[elem_idx];
+            xfb_elems[elem_idx].semantic_index = r;
+            xfb_elems[elem_idx].component_index = 0;
+            xfb_elems[elem_idx].component_count = 4;
+            xfb_elems[elem_idx].output_slot = s;
+            elem_idx++;
+        }
+    }
+
+    xfb_info.elements = xfb_elems;
+    xfb_info.element_count = elem_idx;
+    xfb_info.buffer_strides = strides;
+    xfb_info.buffer_stride_count = num_streams;
+
+    iface.stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+    iface.xfb_info = &xfb_info;
+    args.target = VKD3D_SHADER_TARGET_SPIRV_VULKAN_1_0;
+
+    ret = vkd3d_shader_compile_dxbc(&in, &out, NULL, 0, &iface, &args);
+    CHECK(ret == VKD3D_OK, "%s: vkd3d_shader_compile_dxbc failed with %d", name, ret);
+    if (ret != VKD3D_OK)
+        return;
+
+    words = out.code;
+    word_count = out.size / sizeof(uint32_t);
+    off = 5;
+    while (off < word_count)
+    {
+        uint32_t hdr = words[off];
+        uint32_t op = hdr & SpvOpCodeMask;
+        uint32_t len = hdr >> SpvWordCountShift;
+        CHECK(len >= 1 && off + len <= word_count, "%s: malformed SPIR-V at word %zu", name, off);
+        if (!len || off + len > word_count)
+            break;
+
+        if (op == SpvOpCapability && len >= 2 && words[off + 1] == SpvCapabilityGeometryStreams)
+            saw_geom_streams = true;
+        else if (op == SpvOpExecutionMode && len >= 3 && words[off + 2] == SpvExecutionModeXfb)
+            saw_xfb = true;
+        else if (op == SpvOpDecorate && len >= 4 && words[off + 2] == SpvDecorationLocation)
+        {
+            uint32_t loc = words[off + 3];
+            CHECK(loc < 32u, "%s: DecorationLocation %u >= 32 (cross-stream overflow!)", name, loc);
+            if (loc > max_loc)
+                max_loc = loc;
+            loc_count++;
+        }
+        else if (op == SpvOpDecorate && len >= 4 && words[off + 2] == SpvDecorationStream)
+        {
+            uint32_t st = words[off + 3];
+            CHECK(st < num_streams, "%s: unexpected DecorationStream %u", name, st);
+            if (st < 4)
+                stream_counts[st]++;
+        }
+        off += len;
+    }
+
+    CHECK(saw_geom_streams, "%s: missing CapabilityGeometryStreams", name);
+    CHECK(saw_xfb, "%s: missing ExecutionModeXfb", name);
+    CHECK(max_loc == regs_per_stream - 1u, "%s: max DecorationLocation %u != expected %u",
+            name, max_loc, regs_per_stream - 1u);
+    CHECK(loc_count >= num_streams * regs_per_stream, "%s: expected >= %u locations, got %u",
+            name, num_streams * regs_per_stream, loc_count);
+    for (s = 1; s < num_streams; s++)
+        CHECK(stream_counts[s] == regs_per_stream, "%s: stream %u count %u != %u",
+                name, s, stream_counts[s], regs_per_stream);
+
+    maybe_dump_spirv(name, &out);
+    vkd3d_shader_free_shader_code(&out);
+}
+
+static void test_uav_resinfo_compile(const char *name, const void *bytecode, size_t size,
+        unsigned int uav_count, const uint32_t *uav_flags, bool has_cbv0, bool has_srv0,
+        bool expect_u32_one, bool expect_select)
+{
+    struct vkd3d_shader_resource_binding bindings[16];
+    struct vkd3d_shader_interface_info iface = { 0 };
+    struct vkd3d_shader_compile_arguments args = { 0 };
+    struct vkd3d_shader_code in = { bytecode, size };
+    struct vkd3d_shader_code out = { 0 };
+    const uint32_t *words;
+    size_t word_count, off;
+    uint32_t undef_ids[64];
+    unsigned int undef_count = 0, binding_count = 0, i, j;
+    bool saw_u32_one = false, saw_select = false, saw_undef_in_construct = false;
+    uint32_t u32_type_id = 0;
+    int ret;
+
+    memset(bindings, 0, sizeof(bindings));
+    if (has_cbv0)
+    {
+        bindings[binding_count].type = VKD3D_SHADER_DESCRIPTOR_TYPE_CBV;
+        bindings[binding_count].register_space = 0;
+        bindings[binding_count].register_index = 0;
+        bindings[binding_count].register_count = 1;
+        bindings[binding_count].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+        bindings[binding_count].flags = VKD3D_SHADER_BINDING_FLAG_BUFFER;
+        bindings[binding_count].binding.set = 0;
+        bindings[binding_count].binding.binding = binding_count;
+        binding_count++;
+    }
+    if (has_srv0)
+    {
+        bindings[binding_count].type = VKD3D_SHADER_DESCRIPTOR_TYPE_SRV;
+        bindings[binding_count].register_space = 0;
+        bindings[binding_count].register_index = 0;
+        bindings[binding_count].register_count = 1;
+        bindings[binding_count].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+        bindings[binding_count].flags = VKD3D_SHADER_BINDING_FLAG_IMAGE;
+        bindings[binding_count].binding.set = 0;
+        bindings[binding_count].binding.binding = binding_count;
+        binding_count++;
+    }
+    for (i = 0; i < uav_count; i++)
+    {
+        bindings[binding_count].type = VKD3D_SHADER_DESCRIPTOR_TYPE_UAV;
+        bindings[binding_count].register_space = 0;
+        bindings[binding_count].register_index = i;
+        bindings[binding_count].register_count = 1;
+        bindings[binding_count].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+        bindings[binding_count].flags = uav_flags[i];
+        bindings[binding_count].binding.set = 0;
+        bindings[binding_count].binding.binding = binding_count;
+        binding_count++;
+    }
+
+    iface.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    iface.bindings = bindings;
+    iface.binding_count = binding_count;
+    args.target = VKD3D_SHADER_TARGET_SPIRV_VULKAN_1_0;
+
+    ret = vkd3d_shader_compile_dxbc(&in, &out, NULL, 0, &iface, &args);
+    CHECK(ret == VKD3D_OK, "%s: vkd3d_shader_compile_dxbc failed with %d", name, ret);
+    if (ret != VKD3D_OK)
+        return;
+
+    words = out.code;
+    word_count = out.size / sizeof(uint32_t);
+    off = 5;
+    while (off < word_count)
+    {
+        uint32_t hdr = words[off];
+        uint32_t op = hdr & SpvOpCodeMask;
+        uint32_t len = hdr >> SpvWordCountShift;
+        CHECK(len >= 1 && off + len <= word_count, "%s: malformed SPIR-V at word %zu", name, off);
+        if (!len || off + len > word_count)
+            break;
+
+        if (op == SpvOpTypeInt && len == 4 && words[off + 2] == 32u && words[off + 3] == 0u)
+            u32_type_id = words[off + 1];
+        else if (op == SpvOpConstant && len == 4 && u32_type_id && words[off + 1] == u32_type_id &&
+                words[off + 3] == 1u)
+            saw_u32_one = true;
+        else if (op == SpvOpUndef && len == 3 && undef_count < ARRAY_SIZE(undef_ids))
+            undef_ids[undef_count++] = words[off + 2];
+        else if (op == SpvOpSelect)
+            saw_select = true;
+        else if (op == SpvOpCompositeConstruct && len >= 4)
+        {
+            for (i = 3; i < len; i++)
+                for (j = 0; j < undef_count; j++)
+                    if (words[off + i] == undef_ids[j])
+                        saw_undef_in_construct = true;
+        }
+        off += len;
+    }
+
+    CHECK(!saw_undef_in_construct, "%s: OpCompositeConstruct padded with OpUndef instead of 0", name);
+    if (expect_u32_one)
+        CHECK(saw_u32_one, "%s: missing uint32 constant 1 for texture UAV .w", name);
+    if (expect_select)
+        CHECK(saw_select, "%s: missing OpSelect for non-zero UAV mipLevel bounds check", name);
+
+    maybe_dump_spirv(name, &out);
+    vkd3d_shader_free_shader_code(&out);
+}
+
+static void test_zero_srv_min_lod_fallback(void)
+{
+    static const struct
+    {
+        VkImageViewType view_type;
+        enum vkd3d_zero_srv_image_kind expected_kind;
+        uint32_t expected_layers;
+    } dim_cases[] = {
+        { VK_IMAGE_VIEW_TYPE_1D,         VKD3D_ZERO_SRV_IMAGE_1D, 1 },
+        { VK_IMAGE_VIEW_TYPE_1D_ARRAY,   VKD3D_ZERO_SRV_IMAGE_1D, 1 },
+        { VK_IMAGE_VIEW_TYPE_2D,         VKD3D_ZERO_SRV_IMAGE_2D, 1 },
+        { VK_IMAGE_VIEW_TYPE_2D_ARRAY,   VKD3D_ZERO_SRV_IMAGE_2D, 1 },
+        { VK_IMAGE_VIEW_TYPE_CUBE,       VKD3D_ZERO_SRV_IMAGE_2D, 6 },
+        { VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VKD3D_ZERO_SRV_IMAGE_2D, 6 },
+        { VK_IMAGE_VIEW_TYPE_3D,         VKD3D_ZERO_SRV_IMAGE_3D, 1 },
+    };
+    struct vkd3d_format fmt_float = { DXGI_FORMAT_R32_FLOAT, VK_FORMAT_R32_SFLOAT, 4, 1, 1, 4,
+            VK_IMAGE_ASPECT_COLOR_BIT, 1, VKD3D_FORMAT_TYPE_OTHER };
+    struct vkd3d_format fmt_uint = { DXGI_FORMAT_R32_UINT, VK_FORMAT_R32_UINT, 4, 1, 1, 4,
+            VK_IMAGE_ASPECT_COLOR_BIT, 1, VKD3D_FORMAT_TYPE_UINT };
+    struct vkd3d_format fmt_sint = { DXGI_FORMAT_R32_SINT, VK_FORMAT_R32_SINT, 4, 1, 1, 4,
+            VK_IMAGE_ASPECT_COLOR_BIT, 1, VKD3D_FORMAT_TYPE_SINT };
+    struct vkd3d_format fmt_stencil = { DXGI_FORMAT_X24_TYPELESS_G8_UINT, VK_FORMAT_D24_UNORM_S8_UINT, 4, 1, 1, 4,
+            VK_IMAGE_ASPECT_STENCIL_BIT, 1, VKD3D_FORMAT_TYPE_OTHER };
+    struct d3d12_device *dummy_device = calloc(1, sizeof(*dummy_device));
+    const VkImage real_image = (VkImage)(uintptr_t)0xdead0000u;
+    struct vkd3d_texture_view_desc desc;
+    struct vkd3d_texture_view_create_info info;
+    const VkBaseInStructure *pnext;
+    bool has_usage, has_min_lod;
+    unsigned int i;
+
+    CHECK(dummy_device != NULL, "failed to allocate dummy_device for zero SRV fallback test");
+    if (!dummy_device)
+        return;
+
+    dummy_device->device_info.image_view_min_lod_features.minLod = VK_TRUE;
+    for (i = 0; i < VKD3D_ZERO_SRV_IMAGE_COUNT; i++)
+    {
+        dummy_device->zero_srv.images[i].vk_image = (VkImage)(uintptr_t)(0x1001u + i);
+        dummy_device->zero_srv.images[i].ready = 1;
+    }
+
+    /* 1. Bound 6-mip SRV clamped past max_level (5.1f, 5.2f, FLT_MAX, +INF) across all 7 view types. */
+    for (i = 0; i < ARRAY_SIZE(dim_cases); i++)
+    {
+        static const float clamps[] = { 5.1f, 5.2f, FLT_MAX, INFINITY };
+        unsigned int c;
+
+        for (c = 0; c < ARRAY_SIZE(clamps); c++)
+        {
+            memset(&desc, 0, sizeof(desc));
+            desc.image = real_image;
+            desc.view_type = dim_cases[i].view_type;
+            desc.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+            desc.image_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+            desc.format = &fmt_float;
+            desc.miplevel_idx = 0;
+            desc.miplevel_count = 6;
+            desc.layer_idx = 0;
+            desc.layer_count = dim_cases[i].expected_layers;
+            desc.miplevel_clamp = clamps[c];
+            desc.allowed_swizzle = true;
+
+            CHECK(vkd3d_setup_texture_view(dummy_device, &desc, &info),
+                    "zero SRV fallback failed for view_type=%u clamp=%g", dim_cases[i].view_type, clamps[c]);
+            CHECK(info.is_zero_fallback, "expected is_zero_fallback=true for view_type=%u clamp=%g",
+                    dim_cases[i].view_type, clamps[c]);
+            CHECK(info.view_desc.image == dummy_device->zero_srv.images[dim_cases[i].expected_kind].vk_image,
+                    "wrong zero_image for view_type=%u", dim_cases[i].view_type);
+            CHECK(info.view_desc.viewType == dim_cases[i].view_type, "viewType mismatch");
+            CHECK(info.view_desc.format == VK_FORMAT_R32G32B32A32_SFLOAT, "expected R32G32B32A32_SFLOAT");
+            CHECK(info.view_desc.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT, "aspectMask mismatch");
+            CHECK(info.view_desc.subresourceRange.baseMipLevel == 0 && info.view_desc.subresourceRange.levelCount == 1,
+                    "expected mip 0..1");
+            CHECK(info.view_desc.subresourceRange.baseArrayLayer == 0 &&
+                    info.view_desc.subresourceRange.layerCount == dim_cases[i].expected_layers,
+                    "layerCount mismatch for view_type=%u", dim_cases[i].view_type);
+            CHECK(info.view_desc.components.r == VK_COMPONENT_SWIZZLE_IDENTITY &&
+                    info.view_desc.components.g == VK_COMPONENT_SWIZZLE_IDENTITY &&
+                    info.view_desc.components.b == VK_COMPONENT_SWIZZLE_IDENTITY &&
+                    info.view_desc.components.a == VK_COMPONENT_SWIZZLE_IDENTITY,
+                    "expected identity swizzle for zero fallback");
+
+            has_usage = false;
+            has_min_lod = false;
+            for (pnext = info.view_desc.pNext; pnext; pnext = pnext->pNext)
+            {
+                if (pnext->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO)
+                    has_usage = true;
+                if (pnext->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT)
+                    has_min_lod = true;
+            }
+            CHECK(has_usage && !has_min_lod, "expected usage pNext and no min_lod_desc on zero fallback");
+        }
+    }
+
+    /* 2. Format classes: UINT, SINT, and STENCIL aspect. */
+    memset(&desc, 0, sizeof(desc));
+    desc.image = real_image;
+    desc.view_type = VK_IMAGE_VIEW_TYPE_2D;
+    desc.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+    desc.image_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    desc.miplevel_idx = 0;
+    desc.miplevel_count = 6;
+    desc.layer_count = 1;
+    desc.miplevel_clamp = 6.0f;
+
+    desc.format = &fmt_uint;
+    CHECK(vkd3d_setup_texture_view(dummy_device, &desc, &info) &&
+            info.view_desc.format == VK_FORMAT_R32G32B32A32_UINT,
+            "UINT SRV zero fallback must use R32G32B32A32_UINT");
+
+    desc.format = &fmt_sint;
+    CHECK(vkd3d_setup_texture_view(dummy_device, &desc, &info) &&
+            info.view_desc.format == VK_FORMAT_R32G32B32A32_SINT,
+            "SINT SRV zero fallback must use R32G32B32A32_SINT");
+
+    desc.format = &fmt_stencil;
+    desc.aspect_mask = VK_IMAGE_ASPECT_STENCIL_BIT;
+    CHECK(vkd3d_setup_texture_view(dummy_device, &desc, &info) &&
+            info.view_desc.format == VK_FORMAT_R32G32B32A32_UINT &&
+            info.view_desc.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT,
+            "Stencil SRV zero fallback must use R32G32B32A32_UINT with COLOR aspect");
+
+    /* 3. In-range minLOD (4.5 <= max_level=5) keeps real image + min_lod_desc. */
+    desc.format = &fmt_float;
+    desc.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+    desc.miplevel_clamp = 4.5f;
+    CHECK(vkd3d_setup_texture_view(dummy_device, &desc, &info) &&
+            !info.is_zero_fallback && info.view_desc.image == real_image,
+            "in-range minLOD must keep real image");
+    has_min_lod = false;
+    for (pnext = info.view_desc.pNext; pnext; pnext = pnext->pNext)
+        if (pnext->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT)
+            has_min_lod = true;
+    CHECK(has_min_lod, "in-range minLOD must attach VkImageViewMinLodCreateInfoEXT");
+
+    /* 4. Non-SRV usage (STORAGE_BIT) clamped out must NOT use zero SRV fallback. */
+    desc.image_usage = VK_IMAGE_USAGE_STORAGE_BIT;
+    desc.miplevel_clamp = 6.0f;
+    CHECK(!vkd3d_setup_texture_view(dummy_device, &desc, &info),
+            "non-SRV view clamped past max_level must return false");
+
+    free(dummy_device);
+}
+
 int main(int argc, char **argv)
 {
+    static const uint32_t uav_all_flags[8] = {
+        VKD3D_SHADER_BINDING_FLAG_IMAGE,
+        VKD3D_SHADER_BINDING_FLAG_IMAGE,
+        VKD3D_SHADER_BINDING_FLAG_IMAGE,
+        VKD3D_SHADER_BINDING_FLAG_IMAGE,
+        VKD3D_SHADER_BINDING_FLAG_IMAGE,
+        VKD3D_SHADER_BINDING_FLAG_BUFFER,
+        VKD3D_SHADER_BINDING_FLAG_BUFFER,
+        VKD3D_SHADER_BINDING_FLAG_BUFFER,
+    };
+    static const uint32_t uav_wonly_flags[3] = {
+        VKD3D_SHADER_BINDING_FLAG_IMAGE,
+        VKD3D_SHADER_BINDING_FLAG_BUFFER,
+        VKD3D_SHADER_BINDING_FLAG_BUFFER,
+    };
+    static const uint32_t uav_yz_flags[3] = {
+        VKD3D_SHADER_BINDING_FLAG_IMAGE,
+        VKD3D_SHADER_BINDING_FLAG_BUFFER,
+        VKD3D_SHADER_BINDING_FLAG_BUFFER,
+    };
+
+    static const uint32_t uav_dynmip_flags[2] = {
+        VKD3D_SHADER_BINDING_FLAG_IMAGE,
+        VKD3D_SHADER_BINDING_FLAG_BUFFER,
+    };
+
     if (argc >= 3 && !strcmp(argv[1], "--dump-dir"))
         dump_dir = argv[2];
 
@@ -427,6 +806,22 @@ int main(int argc, char **argv)
     test_synthetic_tcs_tes();
     test_vs_patch_stream_output_helper();
     test_partial_linking_attach();
+    test_multistream_gs_compile("gs_2stream_dxil", gs_2stream_dxil_code, sizeof(gs_2stream_dxil_code), 2, 20);
+    test_multistream_gs_compile("gs_3stream_dxil", gs_3stream_dxil_code, sizeof(gs_3stream_dxil_code), 3, 16);
+    test_multistream_gs_compile("gs_4stream_dxil", gs_4stream_dxil_code, sizeof(gs_4stream_dxil_code), 4, 16);
+    test_uav_resinfo_compile("cs_uav_resinfo_all_xyzw", cs_uav_resinfo_all_xyzw_dxbc_code,
+            sizeof(cs_uav_resinfo_all_xyzw_dxbc_code), 8, uav_all_flags, false, false, true, false);
+    test_uav_resinfo_compile("cs_uav_resinfo_mip1", cs_uav_resinfo_mip1_dxbc_code,
+            sizeof(cs_uav_resinfo_mip1_dxbc_code), 8, uav_all_flags, false, false, true, false);
+    test_uav_resinfo_compile("cs_uav_resinfo_dynmip", cs_uav_resinfo_dynmip_dxbc_code,
+            sizeof(cs_uav_resinfo_dynmip_dxbc_code), 2, uav_dynmip_flags, true, true, true, true);
+    test_uav_resinfo_compile("cs_uav_resinfo_wonly", cs_uav_resinfo_wonly_dxbc_code,
+            sizeof(cs_uav_resinfo_wonly_dxbc_code), 3, uav_wonly_flags, false, false, true, false);
+    test_uav_resinfo_compile("cs_uav_resinfo_yz", cs_uav_resinfo_yz_dxbc_code,
+            sizeof(cs_uav_resinfo_yz_dxbc_code), 3, uav_yz_flags, false, false, false, false);
+    test_uav_resinfo_compile("cs_uav_resinfo_dxil", cs_uav_resinfo_dxil_code,
+            sizeof(cs_uav_resinfo_dxil_code), 8, uav_all_flags, false, false, false, false);
+    test_zero_srv_min_lod_fallback();
 
     if (failures)
     {
@@ -434,6 +829,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("patch_so_test: PASS (BD-480 IO signatures + BD-482 DXBC/DXIL InputPatch<1,7,32> + synthetic TCS/TES + VS+SO).\n");
+    printf("patch_so_test: PASS (BD-480 IO/resinfo/minLOD + BD-482 InputPatch + BD-483 multi-stream GS).\n");
     return 0;
 }
