@@ -1233,6 +1233,143 @@ static void test_small_resource_alignment(void)
             "overflow-prone Width must not qualify for small resource alignment");
 }
 
+static uint32_t f32_to_bits(float v)
+{
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static float bits_to_f32(uint32_t bits)
+{
+    float v;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
+static uint32_t emulated_d24_readback(float d)
+{
+    float clamped = d < 0.0f ? 0.0f : (d > 1.0f ? 1.0f : d);
+    return (uint32_t)rintf(16777215.0f * clamped);
+}
+
+static void test_emulated_d24_upload_precision(void)
+{
+    const uint32_t *words = NULL;
+    size_t size = 0, word_count, i;
+    uint32_t no_contraction_ids[64];
+    unsigned int no_contraction_count = 0;
+    unsigned int fdiv_count = 0, fadd_count = 0, fadd_nocontract = 0;
+    unsigned int fmul_count = 0, fmul_nocontract = 0;
+    bool has_c_hi = false, has_c_lo = false;
+    float c_hi = bits_to_f32(0x33800000u);
+    float c_lo = bits_to_f32(0x27800001u);
+    uint32_t bit_mismatches = 0, roundtrip_mismatches = 0, fma_mismatches = 0, range_errors = 0;
+    uint32_t u;
+
+    /* 1. Binary SPIR-V inspection of embedded cs_copy_buffer_to_emulated_d24. */
+    vkd3d_meta_get_copy_buffer_to_emulated_d24_spirv(&words, &size);
+    CHECK(words != NULL && size >= 20 && (size % 4) == 0 && words[0] == SpvMagicNumber,
+            "cs_copy_buffer_to_emulated_d24 must be valid SPIR-V");
+    word_count = size / 4;
+
+    i = 5;
+    while (i < word_count)
+    {
+        uint32_t w = words[i];
+        uint32_t op = w & 0xffffu;
+        uint32_t len = w >> 16;
+
+        if (!len || i + len > word_count)
+        {
+            CHECK(false, "truncated SPIR-V instruction in cs_copy_buffer_to_emulated_d24");
+            break;
+        }
+
+        if (op == SpvOpDecorate && len >= 3 && words[i + 2] == SpvDecorationNoContraction)
+        {
+            if (no_contraction_count < ARRAY_SIZE(no_contraction_ids))
+                no_contraction_ids[no_contraction_count++] = words[i + 1];
+        }
+        else if (op == SpvOpConstant && len == 4)
+        {
+            if (words[i + 3] == 0x33800000u)
+                has_c_hi = true;
+            else if (words[i + 3] == 0x27800001u)
+                has_c_lo = true;
+        }
+        else if (op == SpvOpFDiv)
+        {
+            fdiv_count++;
+        }
+        else if (op == SpvOpFAdd && len >= 3)
+        {
+            unsigned int j;
+            fadd_count++;
+            for (j = 0; j < no_contraction_count; j++)
+            {
+                if (no_contraction_ids[j] == words[i + 2])
+                {
+                    fadd_nocontract++;
+                    break;
+                }
+            }
+        }
+        else if (op == SpvOpFMul && len >= 3)
+        {
+            unsigned int j;
+            fmul_count++;
+            for (j = 0; j < no_contraction_count; j++)
+            {
+                if (no_contraction_ids[j] == words[i + 2])
+                {
+                    fmul_nocontract++;
+                    break;
+                }
+            }
+        }
+
+        i += len;
+    }
+
+    CHECK(fdiv_count == 0, "cs_copy_buffer_to_emulated_d24 must contain zero OpFDiv (got %u)", fdiv_count);
+    CHECK(has_c_hi && has_c_lo, "cs_copy_buffer_to_emulated_d24 must embed 0x33800000 and 0x27800001 constants");
+    CHECK(fadd_count >= 1 && fadd_nocontract == fadd_count,
+            "cs_copy_buffer_to_emulated_d24 OpFAdd must carry NoContraction (%u/%u)",
+            fadd_nocontract, fadd_count);
+    CHECK(fmul_count >= 2 && fmul_nocontract == fmul_count,
+            "cs_copy_buffer_to_emulated_d24 OpFMul must carry NoContraction (%u/%u)",
+            fmul_nocontract, fmul_count);
+
+    /* 2. Exhaustive 24-bit upload -> readback roundtrip and IEEE-754 bit equality. */
+    for (u = 0; u <= 0xffffffu; u++)
+    {
+        float f = (float)u;
+        float hi = f * c_hi;
+        float lo = f * c_lo;
+        float d = hi + lo;
+        float d_fma = fmaf(f, c_lo, hi);
+        float d_ref = f / 16777215.0f;
+
+        if (f32_to_bits(d) != f32_to_bits(d_ref))
+            bit_mismatches++;
+        if (d < 0.0f || d > 1.0f)
+            range_errors++;
+        if (emulated_d24_readback(d) != u)
+            roundtrip_mismatches++;
+        if (emulated_d24_readback(d_fma) != u)
+            fma_mismatches++;
+    }
+
+    CHECK(bit_mismatches == 0, "compensated sum must match IEEE-754 float(u)/16777215 bit-for-bit (%u mismatches)",
+            bit_mismatches);
+    CHECK(range_errors == 0, "compensated sum depth must stay within [0, 1] (%u errors)", range_errors);
+    CHECK(roundtrip_mismatches == 0, "non-FMA D24 upload->readback roundtrip must have 0 mismatches (got %u)",
+            roundtrip_mismatches);
+    CHECK(fma_mismatches == 0, "FMA D24 upload->readback roundtrip must have 0 mismatches (got %u)",
+            fma_mismatches);
+}
+
 int main(int argc, char **argv)
 {
     static const uint32_t uav_all_flags[8] = {
@@ -1294,6 +1431,7 @@ int main(int argc, char **argv)
     test_placed_footprint_copy_plan();
     test_d24_copy_view_type();
     test_small_resource_alignment();
+    test_emulated_d24_upload_precision();
 
     if (failures)
     {
@@ -1301,6 +1439,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("patch_so_test: PASS (BD-480/482/483 + BD-484 ClearUAV WAW + BD-485 footprint copy + BD-486 D24 1D + NV12 align).\n");
+    printf("patch_so_test: PASS (BD-480/482/483 + BD-484/485/486 + NV12 align + D24 exact upload).\n");
     return 0;
 }

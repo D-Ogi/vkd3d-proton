@@ -855,6 +855,12 @@ VkImageViewType vkd3d_meta_get_copy_image_to_buffer_view_type(D3D12_RESOURCE_DIM
     }
 }
 
+void vkd3d_meta_get_copy_buffer_to_emulated_d24_spirv(const uint32_t **code, size_t *size)
+{
+    *code = cs_copy_buffer_to_emulated_d24;
+    *size = sizeof(cs_copy_buffer_to_emulated_d24);
+}
+
 HRESULT vkd3d_meta_get_copy_image_to_buffer_pipeline(struct vkd3d_meta_ops *meta_ops,
         const struct vkd3d_format *image_format, VkImageViewType view_type,
         struct vkd3d_copy_image_info *info, bool heap)

@@ -37,5 +37,13 @@ void main()
     uint src_data = args.src_buffer.data[src_offset] & 0xffffffu;
 
     uint dst_offset = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * args.extent.x;
-    args.dst_buffer.data[dst_offset] = float(src_data) / float(0xffffff);
+
+    /* Avoid FP32 division (lowered to approximate reciprocal multiply on AMD GPUs):
+     * 1 / (2^24 - 1) = 2^-24 + 2^-48 + 2^-72 + ..., split with precise/NoContraction
+     * so NIR cannot factor or fuse the sum back into a rounded single reciprocal. */
+    float src_f = float(src_data);
+    precise float depth_hi = src_f * uintBitsToFloat(0x33800000u);
+    precise float depth_lo = src_f * uintBitsToFloat(0x27800001u);
+    precise float depth = depth_hi + depth_lo;
+    args.dst_buffer.data[dst_offset] = depth;
 }

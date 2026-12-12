@@ -6222,6 +6222,7 @@ HRESULT vkd3d_meta_get_copy_buffer_to_scratch_pipeline(struct vkd3d_meta_ops *me
         const struct vkd3d_format *image_format, struct vkd3d_copy_image_info *info, bool heap);
 VkImageViewType vkd3d_meta_get_copy_image_view_type(D3D12_RESOURCE_DIMENSION dim);
 VkImageViewType vkd3d_meta_get_copy_image_to_buffer_view_type(D3D12_RESOURCE_DIMENSION dim);
+void vkd3d_meta_get_copy_buffer_to_emulated_d24_spirv(const uint32_t **code, size_t *size);
 const struct vkd3d_format *vkd3d_meta_get_copy_image_attachment_format(struct vkd3d_meta_ops *meta_ops,
         const struct vkd3d_format *dst_format, const struct vkd3d_format *src_format,
         VkImageAspectFlags dst_aspect, VkImageAspectFlags src_aspect);
