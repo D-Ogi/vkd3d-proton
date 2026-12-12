@@ -8474,7 +8474,8 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
 
     if (list->dynamic_state.vk_primitive_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST &&
         (list->state->graphics.stage_flags & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) ==
-        VK_SHADER_STAGE_VERTEX_BIT)
+        VK_SHADER_STAGE_VERTEX_BIT &&
+        !d3d12_graphics_pipeline_is_vs_patch_stream_output(&list->state->graphics))
     {
         /* Topology should be ignored for mesh shaders. */
         WARN("Attempting to draw with PATCH list on a non-tessellated PSO, skipping.\n");
@@ -10634,6 +10635,16 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced_one_view(d3d12_co
 
     d3d12_command_list_flush_dgc_batch(list);
 
+    if (list->state && list->state->pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS &&
+            d3d12_graphics_pipeline_is_vs_patch_stream_output(&list->state->graphics) &&
+            list->dynamic_state.vk_primitive_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
+    {
+        unsigned int patch_cp = list->dynamic_state.primitive_topology -
+                D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1;
+        if (patch_cp >= 1 && patch_cp <= 32)
+            vertex_count_per_instance = (vertex_count_per_instance / patch_cp) * patch_cp;
+    }
+
     if (list->predication.fallback_enabled)
     {
         union vkd3d_predicate_command_direct_args args;
@@ -10744,6 +10755,16 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced_one_view(d
 
     if (!d3d12_command_list_update_index_buffer(list))
         return;
+
+    if (list->state && list->state->pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS &&
+            d3d12_graphics_pipeline_is_vs_patch_stream_output(&list->state->graphics) &&
+            list->dynamic_state.vk_primitive_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
+    {
+        unsigned int patch_cp = list->dynamic_state.primitive_topology -
+                D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 1;
+        if (patch_cp >= 1 && patch_cp <= 32)
+            index_count_per_instance = (index_count_per_instance / patch_cp) * patch_cp;
+    }
 
     if (list->predication.fallback_enabled)
     {

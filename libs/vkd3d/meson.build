@@ -83,6 +83,7 @@ vkd3d_src = [
   'memory.c',
   'meta.c',
   'meta_commands.c',
+  'patch_so.c',
   'resource.c',
   'state.c',
   'utils.c',

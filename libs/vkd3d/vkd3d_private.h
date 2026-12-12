@@ -2470,7 +2470,19 @@ struct d3d12_graphics_pipeline_state
     bool partial_mesh_input;
     bool partial_pipeline; /* Independent GPL composition, never an ordinary noop-FS PSO. */
     bool partial_deferred_input_layout; /* Collection-only; final link validates the layout. */
+    bool gs_input_patch_synthetic_tess; /* Synthetic TCS+TES inserted for GS(InputPatch<1..32>). */
 };
+
+static inline bool d3d12_graphics_pipeline_is_vs_patch_stream_output(
+        const struct d3d12_graphics_pipeline_state *graphics)
+{
+    return graphics->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
+            (graphics->xfb_buffer_count || graphics->partial_so_capture) &&
+            (graphics->stage_flags & (VK_SHADER_STAGE_VERTEX_BIT |
+                    VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                    VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+                    VK_SHADER_STAGE_GEOMETRY_BIT)) == VK_SHADER_STAGE_VERTEX_BIT;
+}
 
 static inline uint32_t vkd3d_view_mask_to_multiview_mask(
         const struct d3d12_graphics_pipeline_state *graphics, uint32_t view_mask)
@@ -2708,6 +2720,15 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
 bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
         const struct vkd3d_shader_signature *out_sig, VkShaderStageFlagBits input_stage,
         const struct vkd3d_shader_signature *in_sig);
+
+HRESULT vkd3d_patch_so_build_tes_spirv(struct vkd3d_shader_code *out_code);
+HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_out_sig,
+        const struct vkd3d_shader_signature *gs_in_sig, unsigned int control_points,
+        unsigned int *out_stride_dwords, struct vkd3d_shader_code *out_code);
+HRESULT vkd3d_patch_so_attach_gs_input_patch(struct d3d12_pipeline_state *state,
+        struct d3d12_device *device, unsigned int gs_stage_index);
+HRESULT d3d12_device_init_gs_patch_ring(struct d3d12_device *device);
+void d3d12_device_destroy_gs_patch_ring(struct d3d12_device *device);
 VkPipeline d3d12_pipeline_state_get_pipeline(struct d3d12_pipeline_state *state,
         const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
         uint32_t *dynamic_state_flags);
@@ -4706,6 +4727,16 @@ HRESULT vkd3d_global_descriptor_buffer_init(struct vkd3d_global_descriptor_buffe
         struct d3d12_device *device);
 void vkd3d_global_descriptor_buffer_cleanup(struct vkd3d_global_descriptor_buffer *global_descriptor_buffer,
         struct d3d12_device *device);
+
+struct vkd3d_gs_patch_ring
+{
+    pthread_mutex_t mutex;
+    bool mutex_initialized;
+    VkBuffer vk_buffer;
+    struct vkd3d_device_memory_allocation memory;
+    VkDeviceAddress va;
+    uint64_t data_size;
+};
 
 HRESULT vkd3d_shader_debug_ring_init(struct vkd3d_shader_debug_ring *state,
         struct d3d12_device *device);
@@ -6812,6 +6843,7 @@ struct d3d12_device
     struct vkd3d_sampler_view_map sampler_map;
     struct vkd3d_sampler_state sampler_state;
     struct vkd3d_shader_debug_ring debug_ring;
+    struct vkd3d_gs_patch_ring gs_patch_ring;
     struct vkd3d_pipeline_library_disk_cache disk_cache;
     struct vkd3d_pipeline_compile_limiter compile_limiter;
     struct vkd3d_global_descriptor_buffer global_descriptor_buffer;

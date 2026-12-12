@@ -1535,6 +1535,15 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
         }
     }
 
+    {
+        struct dxil_spv_option_gs_patch_ring patch_ring = { { DXIL_SPV_OPTION_GS_PATCH_RING } };
+        patch_ring.va_lo_spec_id = VKD3D_SHADER_GS_PATCH_RING_VA_LO_SPEC_CONSTANT;
+        patch_ring.va_hi_spec_id = VKD3D_SHADER_GS_PATCH_RING_VA_HI_SPEC_CONSTANT;
+        patch_ring.stride_dwords_spec_id = VKD3D_SHADER_GS_PATCH_RING_STRIDE_SPEC_CONSTANT;
+        if (dxil_spv_converter_add_option(converter, &patch_ring.base) != DXIL_SPV_SUCCESS)
+            WARN("dxil-spirv does not support GS_PATCH_RING.\n");
+    }
+
     /* For legacy reasons, COMPUTE_SHADER_DERIVATIVES_NV is default true in dxil-spirv,
      * so we have to override it to false as needed. */
     if (dxil_spv_converter_add_option(converter, &compute_shader_derivatives.base) != DXIL_SPV_SUCCESS)
@@ -1906,6 +1915,17 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
     spirv->meta.cs_wave_size_preferred = wave_size_preferred;
 
     vkd3d_shader_extract_feature_meta(spirv);
+    if (stage == DXIL_SPV_STAGE_GEOMETRY)
+    {
+        unsigned int gs_patch_cp = 0;
+        if (dxil_spv_converter_get_gs_input_patch_control_points(converter, &gs_patch_cp) == DXIL_SPV_SUCCESS &&
+                gs_patch_cp >= 1 && gs_patch_cp <= 32)
+        {
+            spirv->meta.flags |= VKD3D_SHADER_META_FLAG_GS_INPUT_PATCH;
+            spirv->meta.patch_vertex_count = gs_patch_cp;
+            spirv->meta.gs_input_topology = (uint8_t)VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+        }
+    }
     vkd3d_shader_dump_spirv_shader(hash, spirv);
 
 end:

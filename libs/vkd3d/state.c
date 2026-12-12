@@ -4674,12 +4674,20 @@ void vkd3d_vertex_input_pipeline_desc_init(struct vkd3d_vertex_input_pipeline_de
     desc->vi_info.vertexAttributeDescriptionCount = graphics->attribute_count;
 
     desc->ia_info.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    desc->ia_info.topology = key && !key->dynamic_topology
-            ? vk_topology_from_d3d12_topology(key->topology)
-            : vk_topology_from_d3d12_topology_type(graphics->primitive_topology_type, !!graphics->index_buffer_strip_cut_value);
-    desc->ia_info.primitiveRestartEnable = graphics->index_buffer_strip_cut_value && (key && !key->dynamic_topology
-            ? vkd3d_topology_can_restart(desc->ia_info.topology)
-            : vkd3d_topology_type_can_restart(graphics->primitive_topology_type));
+    if (d3d12_graphics_pipeline_is_vs_patch_stream_output(graphics))
+    {
+        desc->ia_info.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        desc->ia_info.primitiveRestartEnable = VK_FALSE;
+    }
+    else
+    {
+        desc->ia_info.topology = key && !key->dynamic_topology
+                ? vk_topology_from_d3d12_topology(key->topology)
+                : vk_topology_from_d3d12_topology_type(graphics->primitive_topology_type, !!graphics->index_buffer_strip_cut_value);
+        desc->ia_info.primitiveRestartEnable = graphics->index_buffer_strip_cut_value && (key && !key->dynamic_topology
+                ? vkd3d_topology_can_restart(desc->ia_info.topology)
+                : vkd3d_topology_type_can_restart(graphics->primitive_topology_type));
+    }
 
     desc->dy_info.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
     desc->dy_info.dynamicStateCount = vkd3d_init_dynamic_state_array(desc->dy_states,
@@ -4997,7 +5005,8 @@ uint32_t d3d12_graphics_pipeline_state_get_dynamic_state_flags(struct d3d12_pipe
     if (is_tess_pipeline && state->device->device_info.extended_dynamic_state2_features.extendedDynamicState2PatchControlPoints)
         dynamic_state_flags |= VKD3D_DYNAMIC_STATE_PATCH_CONTROL_POINTS;
 
-    if ((!key || key->dynamic_topology) && !is_mesh_pipeline && !is_tess_pipeline)
+    if ((!key || key->dynamic_topology) && !is_mesh_pipeline && !is_tess_pipeline &&
+            !d3d12_graphics_pipeline_is_vs_patch_stream_output(graphics))
         dynamic_state_flags |= VKD3D_DYNAMIC_STATE_TOPOLOGY;
 
     if (graphics->ds_desc.stencilTestEnable)
@@ -5250,6 +5259,13 @@ static bool d3d12_pipeline_state_validate_gs_input_toplogy(struct d3d12_pipeline
         case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
             return graphics->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 
+        case VK_PRIMITIVE_TOPOLOGY_PATCH_LIST:
+            return (gs_meta->flags & VKD3D_SHADER_META_FLAG_GS_INPUT_PATCH) &&
+                    gs_meta->patch_vertex_count >= 1 && gs_meta->patch_vertex_count <= 32 &&
+                    graphics->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
+                    !(graphics->stage_flags & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT));
+
         default:
             ERR("Unhandled GS input topology %u.\n", gs_meta->gs_input_topology);
             return false;
@@ -5262,7 +5278,9 @@ static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_s
     struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     uint32_t geometry_meta = 0;
+    unsigned int gs_input_patch_stage_idx = ~0u;
     unsigned int i;
+    HRESULT hr;
 
     if (state->pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS)
     {
@@ -5280,7 +5298,11 @@ static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_s
         if (graphics->forced_sample_count &&
                 (graphics->code[i].meta.flags & (VKD3D_SHADER_META_FLAG_USES_SAMPLE_RATE_SHADING |
                 VKD3D_SHADER_META_FLAG_USES_DEPTH_STENCIL_WRITE)))
+        {
+            ERR("ForcedSampleCount %u is incompatible with sample-rate shading or depth/stencil export.\n",
+                    graphics->forced_sample_count);
             return E_INVALIDARG;
+        }
 
         if (graphics->code[i].meta.flags & VKD3D_SHADER_META_FLAG_USES_SAMPLE_RATE_SHADING)
         {
@@ -5341,10 +5363,12 @@ static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_s
         {
             if (!d3d12_pipeline_state_validate_gs_input_toplogy(state, &graphics->code[i].meta, geometry_meta))
             {
-                WARN("GS input topology %u incompatible with pipeline topology type %u, flags %#x.\n",
+                ERR("GS input topology %u incompatible with pipeline topology type %u, flags %#x.\n",
                         graphics->code[i].meta.gs_input_topology, graphics->primitive_topology_type, geometry_meta);
                 return E_INVALIDARG;
             }
+            if (graphics->code[i].meta.flags & VKD3D_SHADER_META_FLAG_GS_INPUT_PATCH)
+                gs_input_patch_stage_idx = i;
         }
 
         /* The last active geometry stage determines the output topology */
@@ -5380,6 +5404,10 @@ static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_s
         if ((geometry_meta & VKD3D_SHADER_META_FLAG_EMITS_LINES) && device->vk_info.EXT_line_rasterization)
             vk_prepend_struct(&graphics->rs_desc, &graphics->rs_line_info);
     }
+
+    if (gs_input_patch_stage_idx != ~0u &&
+            FAILED(hr = vkd3d_patch_so_attach_gs_input_patch(state, device, gs_input_patch_stage_idx)))
+        return hr;
 
     return S_OK;
 }
@@ -6828,6 +6856,7 @@ static HRESULT d3d12_pipeline_state_finish_graphics(struct d3d12_pipeline_state 
     /* If we cannot adjust control points dynamically,
      * we are at risk of having to recompile PSO with different number of control points. */
     if (graphics->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
+            !d3d12_graphics_pipeline_is_vs_patch_stream_output(graphics) &&
             !(graphics->pipeline_dynamic_states & VKD3D_DYNAMIC_STATE_PATCH_CONTROL_POINTS))
         state->pso_is_fully_dynamic = false;
 
@@ -8575,6 +8604,10 @@ HRESULT d3d12_partial_graphics_pipeline_create(struct d3d12_device *device,
              * output table makes the link discard rasterization, so its shader never runs. */
             if (stage == VK_SHADER_STAGE_FRAGMENT_BIT && desc->stream_output.NumEntries &&
                     desc->stream_output.RasterizedStream == D3D12_SO_NO_RASTERIZED_STREAM)
+                continue;
+            if (source->gs_input_patch_synthetic_tess &&
+                    (stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT ||
+                     stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT))
                 continue;
             if ((parts[j]->subsets & subset) && !(state->graphics.stage_flags & stage))
             {
