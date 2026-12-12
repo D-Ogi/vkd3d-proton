@@ -2469,6 +2469,7 @@ struct d3d12_graphics_pipeline_state
     bool disable_optimization;
     bool partial_mesh_input;
     bool partial_pipeline; /* Independent GPL composition, never an ordinary noop-FS PSO. */
+    bool partial_linking; /* Linked GPL pipeline reusing pre-compiled partial libraries. */
     bool partial_deferred_input_layout; /* Collection-only; final link validates the layout. */
     bool gs_input_patch_synthetic_tess; /* Synthetic TCS+TES inserted for GS(InputPatch<1..32>). */
 };

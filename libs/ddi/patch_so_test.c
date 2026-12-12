@@ -76,6 +76,16 @@ static void test_io_signatures(void)
     static struct vkd3d_shader_signature_element ps_merged_elems[] = {
         { "V", 0, 0, VKD3D_SV_NONE, VKD3D_TYPE_FLOAT, 1, 0xf, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
     };
+    static struct vkd3d_shader_signature_element vs_split_same_name_elems[] = {
+        { "TEXCOORD", 0, 0, VKD3D_SV_NONE, VKD3D_TYPE_FLOAT, 1, 0x3, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
+        { "TEXCOORD", 1, 0, VKD3D_SV_NONE, VKD3D_TYPE_UINT,  1, 0xc, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
+    };
+    static struct vkd3d_shader_signature_element ps_split_same_name_elems[] = {
+        { "TEXCOORD", 0, 0, VKD3D_SV_NONE, VKD3D_TYPE_FLOAT, 1, 0xf, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
+    };
+    static struct vkd3d_shader_signature_element ps_reassigned_reg_elems[] = {
+        { "TEXCOORD", 1, 0, VKD3D_SV_NONE, VKD3D_TYPE_FLOAT, 1, 0xf, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
+    };
     static struct vkd3d_shader_signature_element ps_wrong_reg_elems[] = {
         { "TEXCOORD", 0, 0, VKD3D_SV_NONE, VKD3D_TYPE_FLOAT, 5, 0xf, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
     };
@@ -101,6 +111,9 @@ static void test_io_signatures(void)
     struct vkd3d_shader_signature ps_in = { ps_in_d3dassemble, ARRAY_SIZE(ps_in_d3dassemble) };
     struct vkd3d_shader_signature vs_split = { vs_split_elems, ARRAY_SIZE(vs_split_elems) };
     struct vkd3d_shader_signature ps_merged = { ps_merged_elems, ARRAY_SIZE(ps_merged_elems) };
+    struct vkd3d_shader_signature vs_split_same_name = { vs_split_same_name_elems, ARRAY_SIZE(vs_split_same_name_elems) };
+    struct vkd3d_shader_signature ps_split_same_name = { ps_split_same_name_elems, ARRAY_SIZE(ps_split_same_name_elems) };
+    struct vkd3d_shader_signature ps_reassigned_reg = { ps_reassigned_reg_elems, ARRAY_SIZE(ps_reassigned_reg_elems) };
     struct vkd3d_shader_signature ps_wrong_reg = { ps_wrong_reg_elems, ARRAY_SIZE(ps_wrong_reg_elems) };
     struct vkd3d_shader_signature ps_overmask = { ps_overmask_elems, ARRAY_SIZE(ps_overmask_elems) };
     struct vkd3d_shader_signature ps_min16 = { ps_min16_elems, ARRAY_SIZE(ps_min16_elems) };
@@ -118,7 +131,17 @@ static void test_io_signatures(void)
             VK_SHADER_STAGE_FRAGMENT_BIT, &ps_merged),
             "Split output register covering full input mask must pass");
 
-    /* Case 3: Mismatched register_index must fail even if semantic name matches. */
+    /* Case 2b: Same-name semantic on split register (o1.xy TEXCOORD0 + o1.zw TEXCOORD1 -> v1.xyzw TEXCOORD0). */
+    CHECK(vkd3d_validate_shader_io_signatures(VK_SHADER_STAGE_VERTEX_BIT, &vs_split_same_name,
+            VK_SHADER_STAGE_FRAGMENT_BIT, &ps_split_same_name),
+            "Same-name split output register must fall through to register coverage and pass");
+
+    /* Case 2c: Same-name semantic reassigned to a different produced register (o1 exists -> v1 TEXCOORD1). */
+    CHECK(vkd3d_validate_shader_io_signatures(VK_SHADER_STAGE_VERTEX_BIT, &vs_out,
+            VK_SHADER_STAGE_FRAGMENT_BIT, &ps_reassigned_reg),
+            "Same-name semantic on another produced register must fall through to register matching and pass");
+
+    /* Case 3: Unproduced register_index must fail even if semantic name matches another register. */
     CHECK(!vkd3d_validate_shader_io_signatures(VK_SHADER_STAGE_VERTEX_BIT, &vs_out,
             VK_SHADER_STAGE_FRAGMENT_BIT, &ps_wrong_reg),
             "Mismatched register_index must fail");
@@ -158,8 +181,13 @@ static void inspect_spirv_structure(const char *label, const struct vkd3d_shader
     size_t word_count = code->size / sizeof(uint32_t);
     size_t off = 5;
     bool saw_input_lines = false, saw_isolines = false, saw_psb = false;
-    unsigned int saw_output_vertices = 0;
+    unsigned int saw_output_vertices = 0, control_barriers = 0;
     uint32_t seen_spec_ids_mask = 0;
+    uint32_t const_u32_val[512];
+    bool const_u32_set[512];
+
+    memset(const_u32_val, 0, sizeof(const_u32_val));
+    memset(const_u32_set, 0, sizeof(const_u32_set));
 
     CHECK(words && code->size >= 20 && (code->size % 4) == 0, "%s: invalid SPIR-V size %zu", label, code->size);
     if (!words || word_count < 5)
@@ -186,9 +214,37 @@ static void inspect_spirv_structure(const char *label, const struct vkd3d_shader
             else if (words[off + 2] == SpvExecutionModeOutputVertices && len == 4)
                 saw_output_vertices = words[off + 3];
         }
-        else if (op == SpvOpConstant && len == 4 && words[off + 3] == 0xffffffffu)
+        else if (op == SpvOpConstant && len == 4)
         {
-            CHECK(!expect_input_lines, "%s: unexpected 0xffffffff constant in GS InputPatch SPIR-V", label);
+            uint32_t id = words[off + 2];
+            uint32_t val = words[off + 3];
+            if (id < ARRAY_SIZE(const_u32_val))
+            {
+                const_u32_val[id] = val;
+                const_u32_set[id] = true;
+            }
+            if (val == 0xffffffffu)
+                CHECK(!expect_input_lines, "%s: unexpected 0xffffffff constant in GS InputPatch SPIR-V", label);
+        }
+        else if (op == SpvOpControlBarrier && len == 4 && expect_output_vertices)
+        {
+            uint32_t exec_id = words[off + 1];
+            uint32_t mem_id = words[off + 2];
+            uint32_t sem_id = words[off + 3];
+            uint32_t expected_sem = SpvMemorySemanticsAcquireReleaseMask | SpvMemorySemanticsOutputMemoryMask;
+            CHECK(exec_id < ARRAY_SIZE(const_u32_set) && const_u32_set[exec_id] &&
+                    const_u32_val[exec_id] == SpvScopeWorkgroup,
+                    "%s: TCS OpControlBarrier execution scope %u != Workgroup(2)",
+                    label, exec_id < ARRAY_SIZE(const_u32_val) ? const_u32_val[exec_id] : 0u);
+            CHECK(mem_id < ARRAY_SIZE(const_u32_set) && const_u32_set[mem_id] &&
+                    const_u32_val[mem_id] == SpvScopeWorkgroup,
+                    "%s: TCS OpControlBarrier memory scope %u != Workgroup(2)",
+                    label, mem_id < ARRAY_SIZE(const_u32_val) ? const_u32_val[mem_id] : 0u);
+            CHECK(sem_id < ARRAY_SIZE(const_u32_set) && const_u32_set[sem_id] &&
+                    const_u32_val[sem_id] == expected_sem,
+                    "%s: TCS OpControlBarrier semantics %#x != AcquireRelease|OutputMemory(%#x)",
+                    label, sem_id < ARRAY_SIZE(const_u32_val) ? const_u32_val[sem_id] : 0u, expected_sem);
+            control_barriers++;
         }
         else if (op == SpvOpDecorate && len == 4 && words[off + 2] == SpvDecorationSpecId)
         {
@@ -204,8 +260,11 @@ static void inspect_spirv_structure(const char *label, const struct vkd3d_shader
     if (expect_input_lines)
         CHECK(saw_input_lines, "%s: missing ExecutionModeInputLines", label);
     if (expect_output_vertices)
+    {
         CHECK(saw_output_vertices == expect_output_vertices,
                 "%s: OutputVertices %u != expected %u", label, saw_output_vertices, expect_output_vertices);
+        CHECK(control_barriers == 2u, "%s: expected 2 TCS OpControlBarrier ops, got %u", label, control_barriers);
+    }
     if (expect_isolines)
         CHECK(saw_isolines, "%s: missing ExecutionModeIsolines", label);
     if (expected_spec_ids_mask)
@@ -261,8 +320,8 @@ static void test_synthetic_tcs_tes(void)
         { "SV_Position",     0, 0, VKD3D_SV_POSITION,      VKD3D_TYPE_FLOAT, 0, 0xf, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
         { "DATA",            0, 0, VKD3D_SV_NONE,          VKD3D_TYPE_UINT,  1, 0x1, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
         { "PACKED",          0, 0, VKD3D_SV_NONE,          VKD3D_TYPE_INT,   1, 0x6, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
-        { "SV_ClipDistance", 0, 0, VKD3D_SV_CLIP_DISTANCE, VKD3D_TYPE_FLOAT, 2, 0x3, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
-        { "SV_CullDistance", 0, 0, VKD3D_SV_CULL_DISTANCE, VKD3D_TYPE_FLOAT, 2, 0xc, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
+        { "SV_ClipDistance", 0, 0, VKD3D_SV_CLIP_DISTANCE, VKD3D_TYPE_FLOAT, 2, 0x5, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
+        { "SV_CullDistance", 0, 0, VKD3D_SV_CULL_DISTANCE, VKD3D_TYPE_FLOAT, 3, 0xa, VKD3D_SHADER_MINIMUM_PRECISION_NONE },
     };
     struct vkd3d_shader_signature vs_sig = { vs_elems, ARRAY_SIZE(vs_elems) };
     static const unsigned int cps[] = { 1, 2, 7, 16, 32 };
@@ -314,6 +373,45 @@ static void test_vs_patch_stream_output_helper(void)
             "VS without SO must NOT use VS-only patch SO path");
 }
 
+static void test_partial_linking_attach(void)
+{
+    struct d3d12_pipeline_state *state = calloc(1, sizeof(*state));
+    struct d3d12_device *dummy_device = calloc(1, sizeof(*dummy_device));
+    HRESULT hr;
+
+    CHECK(state && dummy_device, "failed to allocate partial linking test structs");
+    if (!state || !dummy_device)
+    {
+        free(state);
+        free(dummy_device);
+        return;
+    }
+
+    state->graphics.partial_pipeline = true;
+    state->graphics.partial_linking = true;
+    state->graphics.partial_library_count = 0; /* Not yet assigned when handle_meta() runs. */
+    state->graphics.primitive_topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    state->graphics.stage_flags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_GEOMETRY_BIT;
+    state->graphics.stage_count = 2;
+    state->graphics.code[1].meta.flags = VKD3D_SHADER_META_FLAG_GS_INPUT_PATCH;
+    state->graphics.code[1].meta.patch_vertex_count = 7;
+
+    hr = vkd3d_patch_so_attach_gs_input_patch(state, dummy_device, 1);
+    CHECK(hr == S_OK, "partial_linking attach returned %#x, expected S_OK", (unsigned int)hr);
+    CHECK(state->graphics.stage_count == 2, "partial_linking must not synthesize duplicate TCS/TES stages");
+    CHECK(state->graphics.patch_vertex_count == 7, "partial_linking patch_vertex_count %u != 7",
+            state->graphics.patch_vertex_count);
+    CHECK((state->graphics.stage_flags & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) ==
+            (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT),
+            "partial_linking must record synthetic TCS+TES stage flags");
+    CHECK(state->graphics.gs_input_patch_synthetic_tess,
+            "partial_linking must mark gs_input_patch_synthetic_tess");
+
+    free(state);
+    free(dummy_device);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[1], "--dump-dir"))
@@ -328,6 +426,7 @@ int main(int argc, char **argv)
     test_gs_input_patch_compile("gs_patch32_dxil", gs_patch32_dxil_code, sizeof(gs_patch32_dxil_code), 32);
     test_synthetic_tcs_tes();
     test_vs_patch_stream_output_helper();
+    test_partial_linking_attach();
 
     if (failures)
     {

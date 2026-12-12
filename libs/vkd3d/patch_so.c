@@ -347,7 +347,8 @@ HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_o
     uint32_t ptr_in_types[3][5];
     uint32_t arr32_types[3][5];
     uint32_t ptr_in_arr32_types[3][5];
-    uint32_t id_u32_0, id_u32_1, id_u32_2, id_u32_4, id_u32_16, id_u32_32, id_u32_n, id_u32_mem_sem;
+    uint32_t id_u32_0, id_u32_1, id_u32_2, id_u32_4, id_u32_5, id_u32_16, id_u32_32, id_u32_n;
+    uint32_t id_u32_out_sem, id_u32_buf_sem;
     uint32_t id_f32_1;
     uint32_t id_spec_va_lo, id_spec_va_hi, id_spec_va_uvec2, id_spec_stride, id_spec_slot_mask;
     uint32_t id_u32_rta, id_ring_block, id_ptr_psb_ring, id_ptr_psb_u32;
@@ -470,18 +471,23 @@ HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_o
     id_u32_1 = next_id++;
     id_u32_2 = next_id++;
     id_u32_4 = next_id++;
+    id_u32_5 = next_id++;
     id_u32_16 = next_id++;
     id_u32_32 = next_id++;
-    id_u32_mem_sem = next_id++;
+    id_u32_out_sem = next_id++;
+    id_u32_buf_sem = next_id++;
     id_f32_1 = next_id++;
 
     spv_op3(&types, SpvOpConstant, id_u32, id_u32_0, 0u);
     spv_op3(&types, SpvOpConstant, id_u32, id_u32_1, 1u);
     spv_op3(&types, SpvOpConstant, id_u32, id_u32_2, 2u);
     spv_op3(&types, SpvOpConstant, id_u32, id_u32_4, 4u);
+    spv_op3(&types, SpvOpConstant, id_u32, id_u32_5, SpvScopeQueueFamily);
     spv_op3(&types, SpvOpConstant, id_u32, id_u32_16, VKD3D_GS_PATCH_RING_HEADER_DWORDS);
     spv_op3(&types, SpvOpConstant, id_u32, id_u32_32, VKD3D_GS_PATCH_MAX_CONTROL_POINTS);
-    spv_op3(&types, SpvOpConstant, id_u32, id_u32_mem_sem,
+    spv_op3(&types, SpvOpConstant, id_u32, id_u32_out_sem,
+            SpvMemorySemanticsAcquireReleaseMask | SpvMemorySemanticsOutputMemoryMask);
+    spv_op3(&types, SpvOpConstant, id_u32, id_u32_buf_sem,
             SpvMemorySemanticsAcquireReleaseMask | SpvMemorySemanticsUniformMemoryMask);
     spv_op3(&types, SpvOpConstant, id_f32, id_f32_1, 0x3f800000u);
 
@@ -489,6 +495,7 @@ HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_o
     id_u32_const[1] = id_u32_1;
     id_u32_const[2] = id_u32_2;
     id_u32_const[4] = id_u32_4;
+    id_u32_const[5] = id_u32_5;
     id_u32_const[16] = id_u32_16;
     id_u32_const[32] = id_u32_32;
 
@@ -537,7 +544,6 @@ HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_o
     spv_op3(&decs, SpvOpDecorate, id_u32_rta, SpvDecorationArrayStride, 4u);
     spv_op2(&decs, SpvOpDecorate, id_ring_block, SpvDecorationBlock);
     spv_op4(&decs, SpvOpMemberDecorate, id_ring_block, 0u, SpvDecorationOffset, 0u);
-    spv_op3(&decs, SpvOpMemberDecorate, id_ring_block, 0u, SpvDecorationCoherent);
 
     /* Builtin / patch IO variables */
     id_ptr_in_u32 = next_id++;
@@ -686,13 +692,13 @@ HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_o
     id_raw_slot = next_id++;
     id_slot0 = next_id++;
     spv_op5(&body, SpvOpAccessChain, id_ptr_psb_u32, id_cursor_ptr, id_ring_ptr, id_u32_0, id_u32_0);
-    spv_op6(&body, SpvOpAtomicIAdd, id_u32, id_raw_slot, id_cursor_ptr, id_u32_1, id_u32_0, id_u32_1);
+    spv_op6(&body, SpvOpAtomicIAdd, id_u32, id_raw_slot, id_cursor_ptr, id_u32_5, id_u32_0, id_u32_1);
     spv_op4(&body, SpvOpBitwiseAnd, id_u32, id_slot0, id_raw_slot, id_spec_slot_mask);
     spv_op2(&body, SpvOpStore, id_slot_var, id_slot0);
     spv_op1(&body, SpvOpBranch, id_after_alloc);
 
     spv_op1(&body, SpvOpLabel, id_after_alloc);
-    spv_op3(&body, SpvOpControlBarrier, id_u32_2, id_u32_4, id_u32_0);
+    spv_op3(&body, SpvOpControlBarrier, id_u32_2, id_u32_2, id_u32_out_sem);
 
     id_slot = next_id++;
     id_slot_x_n = next_id++;
@@ -705,14 +711,16 @@ HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_o
     spv_op4(&body, SpvOpIMul, id_u32, id_vert_off, id_vert_idx, id_spec_stride);
     spv_op4(&body, SpvOpIAdd, id_u32, id_base, id_vert_off, id_u32_16);
 
-    /* Store helper macro */
+    /* Store helper macro: MakePointerAvailable + NonPrivatePointer at QueueFamily scope */
 #define EMIT_STORE_DWORD(dword_off_, u32_val_id_) do { \
     uint32_t _idx_id = next_id++; \
     uint32_t _ptr_id = next_id++; \
     ENSURE_U32_CONST((dword_off_)); \
     spv_op4(&body, SpvOpIAdd, id_u32, _idx_id, id_base, id_u32_const[(dword_off_)]); \
     spv_op5(&body, SpvOpAccessChain, id_ptr_psb_u32, _ptr_id, id_ring_ptr, id_u32_0, _idx_id); \
-    spv_op4(&body, SpvOpStore, _ptr_id, (u32_val_id_), SpvMemoryAccessAlignedMask, 4u); \
+    spv_op5(&body, SpvOpStore, _ptr_id, (u32_val_id_), \
+            SpvMemoryAccessAlignedMask | SpvMemoryAccessMakePointerAvailableMask | \
+            SpvMemoryAccessNonPrivatePointerMask, 4u, id_u32_5); \
 } while (0)
 
     if (has_pos)
@@ -739,11 +747,12 @@ HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_o
         const struct tcs_clip_cull_elem *cc = &clip_cull_elems[i];
         uint32_t var_id = cc->is_cull ? id_cull_var : id_clip_var;
         unsigned int ring_base = cc->is_cull ? VKD3D_GS_PATCH_CULL_BASE_DWORDS : VKD3D_GS_PATCH_CLIP_BASE_DWORDS;
-        unsigned int flat_idx = cc->flat_offset;
         for (c = cc->start_col; c < 4; c++)
         {
+            unsigned int flat_idx;
             if (!(cc->mask & (1u << c)))
                 continue;
+            flat_idx = cc->flat_offset + (c - cc->start_col);
             if (flat_idx < 8)
             {
                 uint32_t ptr_id = next_id++;
@@ -755,7 +764,6 @@ HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_o
                 spv_op3(&body, SpvOpBitcast, id_u32, bits_id, fval_id);
                 EMIT_STORE_DWORD(ring_base + flat_idx, bits_id);
             }
-            flat_idx++;
         }
     }
 
@@ -798,9 +806,9 @@ HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_o
 #undef ENSURE_U32_CONST
 #undef ENSURE_INPUT_TYPE
 
-    /* Make coherent ring stores visible at Device scope before all patch threads finish and emit tess factors */
-    spv_op2(&body, SpvOpMemoryBarrier, id_u32_1, id_u32_mem_sem);
-    spv_op3(&body, SpvOpControlBarrier, id_u32_2, id_u32_4, id_u32_0);
+    /* Make ring stores visible at QueueFamily scope before all patch threads finish and emit tess factors */
+    spv_op2(&body, SpvOpMemoryBarrier, id_u32_5, id_u32_buf_sem);
+    spv_op3(&body, SpvOpControlBarrier, id_u32_2, id_u32_2, id_u32_out_sem);
 
     spv_op2(&body, SpvOpSelectionMerge, id_exit_blk, SpvSelectionControlMaskNone);
     spv_op3(&body, SpvOpBranchConditional, id_is_zero, id_tess_blk, id_exit_blk);
@@ -828,12 +836,13 @@ HRESULT vkd3d_patch_so_build_tcs_spirv(const struct vkd3d_shader_signature *vs_o
     spv_op1(&out, SpvOpCapability, SpvCapabilityShader);
     spv_op1(&out, SpvOpCapability, SpvCapabilityTessellation);
     spv_op1(&out, SpvOpCapability, SpvCapabilityPhysicalStorageBufferAddresses);
+    spv_op1(&out, SpvOpCapability, SpvCapabilityVulkanMemoryModel);
     if (clip_total)
         spv_op1(&out, SpvOpCapability, SpvCapabilityClipDistance);
     if (cull_total)
         spv_op1(&out, SpvOpCapability, SpvCapabilityCullDistance);
 
-    spv_op2(&out, SpvOpMemoryModel, SpvAddressingModelPhysicalStorageBuffer64, SpvMemoryModelGLSL450);
+    spv_op2(&out, SpvOpMemoryModel, SpvAddressingModelPhysicalStorageBuffer64, SpvMemoryModelVulkan);
 
     spv_entry_point(&out, SpvExecutionModelTessellationControl, id_main, iface_ids, iface_count);
     spv_op3(&out, SpvOpExecutionMode, id_main, SpvExecutionModeOutputVertices, control_points);
@@ -1041,7 +1050,7 @@ HRESULT vkd3d_patch_so_attach_gs_input_patch(struct d3d12_pipeline_state *state,
 
     /* When linking pre-compiled partial pipeline libraries, the pre-raster library
      * already contains the synthetic TCS+TES modules and specialization constants. */
-    if (graphics->partial_library_count)
+    if (graphics->partial_linking || graphics->partial_library_count)
     {
         graphics->stage_flags |= VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;

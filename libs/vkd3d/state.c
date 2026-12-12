@@ -5528,6 +5528,14 @@ bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
         out_element = vkd3d_shader_find_signature_element(out_sig, in_element->semantic_name,
                 in_element->semantic_index, in_element->stream_index);
 
+        /* Non-mesh inter-stage linkage is governed by (stream_index, register_index, mask).
+         * If a same-name semantic element is on a different register or only partially covers
+         * the input mask (e.g. split output register), fall through to register-based matching. */
+        if (out_element && in_element->sysval_semantic == VKD3D_SV_NONE &&
+                (in_element->register_index != out_element->register_index ||
+                !vkd3d_shader_signature_mask_compatible(input_stage, out_element->mask, in_element->mask)))
+            out_element = NULL;
+
         if (!out_element)
         {
             if (in_element->sysval_semantic != VKD3D_SV_NONE)
@@ -8514,6 +8522,7 @@ HRESULT d3d12_partial_graphics_pipeline_create(struct d3d12_device *device,
     if (FAILED(hr = vkd3d_create_pipeline_cache_from_d3d12_desc(device, &empty_cache, &state->vk_pso_cache)))
         goto fail;
     state->graphics.partial_pipeline = true;
+    state->graphics.partial_linking = true;
     for (i = 0; i < count; ++i)
         state->graphics.partial_exclude_pixel_shader |= parts[i]->source->graphics.partial_exclude_pixel_shader;
     if (FAILED(hr = d3d12_pipeline_state_init_graphics_create_info(state, device, desc, NULL, false)))
