@@ -765,6 +765,450 @@ static void test_zero_srv_min_lod_fallback(void)
     free(dummy_device);
 }
 
+static void test_clear_uav_waw_barrier(void)
+{
+    struct d3d12_command_list_clear_uav_tracking tracking;
+    struct vkd3d_format color_fmt;
+    struct d3d12_resource img_a, img_b, buf_a;
+    struct d3d12_resource extra_imgs[VKD3D_CLEAR_UAV_TRACKING_MAX_CLEARS + 1];
+    VkMemoryBarrier2 mem_barrier;
+    VkImageMemoryBarrier2 img_barrier;
+    bool is_image = false;
+    bool need_barrier;
+    unsigned int i;
+
+    memset(&color_fmt, 0, sizeof(color_fmt));
+    color_fmt.dxgi_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    color_fmt.vk_aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+
+    memset(&img_a, 0, sizeof(img_a));
+    img_a.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    img_a.desc.MipLevels = 2;
+    img_a.desc.DepthOrArraySize = 1;
+    img_a.format = &color_fmt;
+    img_a.res.vk_image = (VkImage)(uintptr_t)0xA001;
+
+    memset(&img_b, 0, sizeof(img_b));
+    img_b.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    img_b.desc.MipLevels = 1;
+    img_b.desc.DepthOrArraySize = 1;
+    img_b.format = &color_fmt;
+    img_b.res.vk_image = (VkImage)(uintptr_t)0xA002;
+
+    memset(&buf_a, 0, sizeof(buf_a));
+    buf_a.desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buf_a.res.vk_buffer = (VkBuffer)(uintptr_t)0xB001;
+
+    /* 1. Builtin clear -> compute clear on same image must emit image WAW barrier. */
+    memset(&tracking, 0, sizeof(tracking));
+    d3d12_command_list_register_clear_uav_pending(&tracking, &img_a, true);
+    CHECK(tracking.num_pending_image_clears == 1 && tracking.has_clear_command && !tracking.has_shader_command,
+            "pending builtin image clear must be tracked");
+
+    need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_a,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            &mem_barrier, &img_barrier, &is_image);
+    CHECK(need_barrier && is_image, "builtin->compute on same image must emit per-image barrier");
+    CHECK(img_barrier.image == img_a.res.vk_image &&
+            img_barrier.srcStageMask == VK_PIPELINE_STAGE_2_CLEAR_BIT &&
+            img_barrier.srcAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT &&
+            img_barrier.dstStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT &&
+            img_barrier.dstAccessMask == VK_ACCESS_2_SHADER_WRITE_BIT &&
+            img_barrier.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS &&
+            img_barrier.subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS,
+            "builtin->compute barrier masks/range mismatch");
+    CHECK(tracking.num_pending_image_clears == 0 && !tracking.has_clear_command && !tracking.has_shader_command,
+            "consuming only pending image must clear tracking flags");
+
+    /* 2. Compute clear -> builtin clear on same image must also synchronize. */
+    d3d12_command_list_register_clear_uav_pending(&tracking, &img_a, false);
+    need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_a,
+            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            &mem_barrier, &img_barrier, &is_image);
+    CHECK(need_barrier && is_image &&
+            img_barrier.srcStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT &&
+            img_barrier.srcAccessMask == VK_ACCESS_2_SHADER_WRITE_BIT &&
+            img_barrier.dstStageMask == VK_PIPELINE_STAGE_2_CLEAR_BIT &&
+            img_barrier.dstAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            "compute->builtin on same image must emit per-image WAW barrier");
+
+    /* 3. Disjoint image must NOT flush or stall. */
+    d3d12_command_list_register_clear_uav_pending(&tracking, &img_a, true);
+    need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_b,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            &mem_barrier, &img_barrier, &is_image);
+    CHECK(!need_barrier && tracking.num_pending_image_clears == 1,
+            "disjoint image clear must not emit barrier or drop pending img_a");
+
+    /* 4. Two tracked images (builtin img_a + compute img_b): consuming img_a preserves img_b flag. */
+    d3d12_command_list_register_clear_uav_pending(&tracking, &img_b, false);
+    CHECK(tracking.num_pending_image_clears == 2 && tracking.has_clear_command && tracking.has_shader_command,
+            "tracking both builtin and compute clears must set both flags");
+    need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_a,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            &mem_barrier, &img_barrier, &is_image);
+    CHECK(need_barrier && is_image && img_barrier.image == img_a.res.vk_image &&
+            tracking.num_pending_image_clears == 1 && !tracking.has_clear_command && tracking.has_shader_command,
+            "consuming img_a must recompute remaining flags from img_b");
+
+    /* 5. Buffer clear sets global barrier and flushes subsequent image or buffer clears. */
+    d3d12_command_list_register_clear_uav_pending(&tracking, &buf_a, false);
+    CHECK(tracking.has_global_barrier, "buffer clear must set has_global_barrier");
+    need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_a,
+            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            &mem_barrier, &img_barrier, &is_image);
+    CHECK(need_barrier && !is_image &&
+            mem_barrier.srcStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT &&
+            mem_barrier.srcAccessMask == VK_ACCESS_2_SHADER_WRITE_BIT &&
+            mem_barrier.dstStageMask == VK_PIPELINE_STAGE_2_CLEAR_BIT &&
+            mem_barrier.dstAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT &&
+            !tracking.has_global_barrier && tracking.num_pending_image_clears == 0,
+            "global barrier flush must emit VkMemoryBarrier2 and reset tracking");
+
+    /* 6. Overflowing per-image tracking array must escalate to global barrier cleanly. */
+    for (i = 0; i < ARRAY_SIZE(extra_imgs); i++)
+    {
+        memset(&extra_imgs[i], 0, sizeof(extra_imgs[i]));
+        extra_imgs[i].desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        extra_imgs[i].desc.MipLevels = 1;
+        extra_imgs[i].desc.DepthOrArraySize = 1;
+        extra_imgs[i].format = &color_fmt;
+        extra_imgs[i].res.vk_image = (VkImage)(uintptr_t)(0xC000 + i);
+        d3d12_command_list_register_clear_uav_pending(&tracking, &extra_imgs[i], (i & 1) == 0);
+    }
+    CHECK(tracking.has_global_barrier && tracking.has_clear_command && tracking.has_shader_command,
+            "exceeding tracked image limit must escalate to global barrier");
+    need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_b,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            &mem_barrier, &img_barrier, &is_image);
+    CHECK(need_barrier && !is_image &&
+            mem_barrier.srcStageMask == (VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) &&
+            mem_barrier.srcAccessMask == (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT),
+            "escalated global barrier must include both CLEAR and COMPUTE source stages");
+}
+
+static void test_placed_footprint_copy_plan(void)
+{
+    struct vkd3d_format fmt_rgba8, fmt_r8, fmt_r8g8, fmt_bc1, fmt_bc3, fmt_rgba32u;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT src_fp, dst_fp;
+    struct vkd3d_placed_footprint_copy_plan plan;
+    D3D12_BOX box;
+
+    memset(&fmt_rgba8, 0, sizeof(fmt_rgba8));
+    fmt_rgba8.dxgi_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    fmt_rgba8.byte_count = 4;
+    fmt_rgba8.block_width = 1;
+    fmt_rgba8.block_height = 1;
+    fmt_rgba8.block_byte_count = 1;
+
+    memset(&fmt_r8, 0, sizeof(fmt_r8));
+    fmt_r8.dxgi_format = DXGI_FORMAT_R8_UNORM;
+    fmt_r8.byte_count = 1;
+    fmt_r8.block_width = 1;
+    fmt_r8.block_height = 1;
+    fmt_r8.block_byte_count = 1;
+
+    memset(&fmt_r8g8, 0, sizeof(fmt_r8g8));
+    fmt_r8g8.dxgi_format = DXGI_FORMAT_R8G8_UNORM;
+    fmt_r8g8.byte_count = 2;
+    fmt_r8g8.block_width = 1;
+    fmt_r8g8.block_height = 1;
+    fmt_r8g8.block_byte_count = 1;
+
+    memset(&fmt_bc1, 0, sizeof(fmt_bc1));
+    fmt_bc1.dxgi_format = DXGI_FORMAT_BC1_UNORM;
+    fmt_bc1.byte_count = 1;
+    fmt_bc1.block_width = 4;
+    fmt_bc1.block_height = 4;
+    fmt_bc1.block_byte_count = 8;
+
+    memset(&fmt_bc3, 0, sizeof(fmt_bc3));
+    fmt_bc3.dxgi_format = DXGI_FORMAT_BC3_UNORM;
+    fmt_bc3.byte_count = 1;
+    fmt_bc3.block_width = 4;
+    fmt_bc3.block_height = 4;
+    fmt_bc3.block_byte_count = 16;
+
+    memset(&fmt_rgba32u, 0, sizeof(fmt_rgba32u));
+    fmt_rgba32u.dxgi_format = DXGI_FORMAT_R32G32B32A32_UINT;
+    fmt_rgba32u.byte_count = 16;
+    fmt_rgba32u.block_width = 1;
+    fmt_rgba32u.block_height = 1;
+    fmt_rgba32u.block_byte_count = 1;
+
+    /* 1. Tight 2D RGBA8 full-footprint copy -> TIGHT fast path. */
+    memset(&src_fp, 0, sizeof(src_fp));
+    src_fp.Offset = 512;
+    src_fp.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    src_fp.Footprint.Width = 64;
+    src_fp.Footprint.Height = 8;
+    src_fp.Footprint.Depth = 1;
+    src_fp.Footprint.RowPitch = 256;
+    dst_fp = src_fp;
+    dst_fp.Offset = 4096;
+
+    CHECK(vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_rgba8, 8192, 0, 0, 0,
+            &src_fp, &fmt_rgba8, 4096, NULL, &plan), "tight 2D copy must succeed");
+    CHECK(plan.mode == VKD3D_PLACED_FOOTPRINT_COPY_TIGHT &&
+            plan.src_base == 512 && plan.dst_base == 4096 &&
+            plan.total_bytes == 2048 && plan.dst_span == 2048,
+            "tight 2D copy plan values mismatch");
+
+    /* 2. Strided 2D sub-box copy -> ROWS mode. */
+    src_fp.Offset = 0;
+    src_fp.Footprint.Width = 17;
+    src_fp.Footprint.Height = 9;
+    src_fp.Footprint.Depth = 1;
+    src_fp.Footprint.RowPitch = 256;
+    dst_fp = src_fp;
+    dst_fp.Offset = 512;
+    box.left = 2; box.top = 3; box.front = 0;
+    box.right = 15; box.bottom = 8; box.back = 1;
+
+    CHECK(vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_rgba8, 4096, 1, 2, 0,
+            &src_fp, &fmt_rgba8, 4096, &box, &plan), "strided 2D sub-box copy must succeed");
+    CHECK(plan.mode == VKD3D_PLACED_FOOTPRINT_COPY_ROWS &&
+            plan.row_bytes == 52 && plan.copy_blocks_y == 5 && plan.copy_depth == 1 &&
+            plan.src_base == (3u * 256u + 2u * 4u) &&
+            plan.dst_base == (512u + 2u * 256u + 1u * 4u) &&
+            plan.src_span == (4u * 256u + 52u) &&
+            plan.dst_span == (4u * 256u + 52u),
+            "strided 2D sub-box plan values mismatch");
+
+    /* 3. 3D copy with tight rows but partial slice height -> SLICES mode. */
+    src_fp.Offset = 0;
+    src_fp.Footprint.Width = 64;
+    src_fp.Footprint.Height = 4;
+    src_fp.Footprint.Depth = 4;
+    src_fp.Footprint.RowPitch = 256;
+    dst_fp = src_fp;
+    dst_fp.Offset = 256;
+    box.left = 0; box.top = 1; box.front = 1;
+    box.right = 64; box.bottom = 3; box.back = 4;
+
+    CHECK(vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_rgba8, 8192, 0, 0, 1,
+            &src_fp, &fmt_rgba8, 8192, &box, &plan), "3D slice copy must succeed");
+    CHECK(plan.mode == VKD3D_PLACED_FOOTPRINT_COPY_SLICES &&
+            plan.copy_depth == 3 && plan.slice_bytes == 512 &&
+            plan.src_slice_pitch == 1024 && plan.dst_slice_pitch == 1024 &&
+            plan.src_base == (1024u + 256u) && plan.dst_base == (256u + 1024u),
+            "3D slice copy plan values mismatch");
+
+    /* 4. BC1 compressed non-multiple-of-4 mip edge (6x6 -> 2x2 blocks, 16B/row). */
+    src_fp.Offset = 0;
+    src_fp.Footprint.Format = DXGI_FORMAT_BC1_UNORM;
+    src_fp.Footprint.Width = 6;
+    src_fp.Footprint.Height = 6;
+    src_fp.Footprint.Depth = 1;
+    src_fp.Footprint.RowPitch = 256;
+    dst_fp = src_fp;
+
+    CHECK(vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_bc1, 1024, 0, 0, 0,
+            &src_fp, &fmt_bc1, 1024, NULL, &plan), "BC1 6x6 copy must succeed");
+    CHECK(plan.mode == VKD3D_PLACED_FOOTPRINT_COPY_ROWS &&
+            plan.row_bytes == 16 && plan.copy_blocks_y == 2 && plan.src_span == 272,
+            "BC1 6x6 copy plan values mismatch");
+
+    /* 5. Format-casted BC3 (16B/4x4) -> R32G32B32A32_UINT (16B/1x1). */
+    src_fp.Offset = 0;
+    src_fp.Footprint.Format = DXGI_FORMAT_BC3_UNORM;
+    src_fp.Footprint.Width = 8;
+    src_fp.Footprint.Height = 8;
+    src_fp.Footprint.Depth = 1;
+    src_fp.Footprint.RowPitch = 256;
+    dst_fp.Offset = 512;
+    dst_fp.Footprint.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+    dst_fp.Footprint.Width = 4;
+    dst_fp.Footprint.Height = 4;
+    dst_fp.Footprint.Depth = 1;
+    dst_fp.Footprint.RowPitch = 256;
+
+    CHECK(vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_rgba32u, 2048, 1, 1, 0,
+            &src_fp, &fmt_bc3, 1024, NULL, &plan), "BC3 -> RGBA32U format-cast copy must succeed");
+    CHECK(plan.row_bytes == 32 && plan.copy_blocks_y == 2 &&
+            plan.dst_base == (512u + 256u + 16u),
+            "BC3 -> RGBA32U format-cast plan values mismatch");
+
+    /* 6. NV12 staging plane 0 (R8) and plane 1 (R8G8) sub-boxes. */
+    src_fp.Offset = 0;
+    src_fp.Footprint.Format = DXGI_FORMAT_R8_UNORM;
+    src_fp.Footprint.Width = 32;
+    src_fp.Footprint.Height = 16;
+    src_fp.Footprint.Depth = 1;
+    src_fp.Footprint.RowPitch = 256;
+    dst_fp = src_fp;
+    CHECK(vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_r8, 4096, 0, 0, 0,
+            &src_fp, &fmt_r8, 4096, NULL, &plan) && plan.row_bytes == 32 && plan.copy_blocks_y == 16,
+            "NV12 plane 0 R8 footprint copy must succeed");
+
+    src_fp.Footprint.Format = DXGI_FORMAT_R8G8_UNORM;
+    src_fp.Footprint.Width = 16;
+    src_fp.Footprint.Height = 8;
+    dst_fp = src_fp;
+    CHECK(vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_r8g8, 2048, 0, 0, 0,
+            &src_fp, &fmt_r8g8, 2048, NULL, &plan) && plan.row_bytes == 32 && plan.copy_blocks_y == 8,
+            "NV12 plane 1 R8G8 footprint copy must succeed");
+
+    /* 7. Negative controls: empty box, mismatched block bytes, pitch too small, OOB, overflow. */
+    box.left = 4; box.right = 4; box.top = 0; box.bottom = 1; box.front = 0; box.back = 1;
+    CHECK(!vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_r8g8, 2048, 0, 0, 0,
+            &src_fp, &fmt_r8g8, 2048, &box, &plan), "empty box must be rejected");
+    CHECK(!vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_bc3, 2048, 0, 0, 0,
+            &src_fp, &fmt_bc1, 2048, NULL, &plan), "mismatched block byte size must be rejected");
+    src_fp.Footprint.RowPitch = 16;
+    CHECK(!vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_r8g8, 2048, 0, 0, 0,
+            &src_fp, &fmt_r8g8, 2048, NULL, &plan), "row pitch smaller than row_bytes must be rejected");
+    src_fp.Footprint.RowPitch = 256;
+    CHECK(!vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_r8g8, 512, 0, 0, 0,
+            &src_fp, &fmt_r8g8, 2048, NULL, &plan), "destination buffer OOB must be rejected");
+    dst_fp.Offset = UINT64_MAX - 16;
+    CHECK(!vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_r8g8, UINT64_MAX, 0, 1, 0,
+            &src_fp, &fmt_r8g8, 2048, NULL, &plan), "uint64 offset overflow must be rejected");
+}
+
+static void test_d24_copy_view_type(void)
+{
+    struct vkd3d_meta_ops *meta_ops;
+    struct vkd3d_format d24_fmt;
+    struct vkd3d_copy_image_info info;
+
+    CHECK(vkd3d_meta_get_copy_image_to_buffer_view_type(D3D12_RESOURCE_DIMENSION_TEXTURE1D) == VK_IMAGE_VIEW_TYPE_1D,
+            "TEXTURE1D must select VK_IMAGE_VIEW_TYPE_1D");
+    CHECK(vkd3d_meta_get_copy_image_to_buffer_view_type(D3D12_RESOURCE_DIMENSION_TEXTURE2D) == VK_IMAGE_VIEW_TYPE_2D,
+            "TEXTURE2D must select VK_IMAGE_VIEW_TYPE_2D");
+
+    meta_ops = calloc(1, sizeof(*meta_ops));
+    CHECK(meta_ops != NULL, "meta_ops alloc");
+    if (!meta_ops)
+        return;
+
+    meta_ops->copy_buffer_image_legacy.vk_pipeline_d24_1d_to_buffer = (VkPipeline)(uintptr_t)0xD241;
+    meta_ops->copy_buffer_image_legacy.vk_pipeline_d24_to_buffer = (VkPipeline)(uintptr_t)0xD242;
+    meta_ops->copy_buffer_image_legacy.vk_pipeline_layout_d24_to_buffer = (VkPipelineLayout)(uintptr_t)0xD240;
+
+    memset(&d24_fmt, 0, sizeof(d24_fmt));
+    d24_fmt.dxgi_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    d24_fmt.vk_aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    d24_fmt.is_emulated = true;
+
+    CHECK(SUCCEEDED(vkd3d_meta_get_copy_image_to_buffer_pipeline(meta_ops, &d24_fmt,
+            VK_IMAGE_VIEW_TYPE_1D, &info, false)) &&
+            info.vk_pipeline == (VkPipeline)(uintptr_t)0xD241,
+            "1D view type must select 1D emulated D24 readback pipeline");
+    CHECK(SUCCEEDED(vkd3d_meta_get_copy_image_to_buffer_pipeline(meta_ops, &d24_fmt,
+            VK_IMAGE_VIEW_TYPE_2D, &info, false)) &&
+            info.vk_pipeline == (VkPipeline)(uintptr_t)0xD242,
+            "2D view type must select 2D emulated D24 readback pipeline");
+    CHECK(vkd3d_meta_get_copy_image_to_buffer_pipeline(meta_ops, &d24_fmt,
+            VK_IMAGE_VIEW_TYPE_3D, &info, false) == E_INVALIDARG,
+            "3D view type must return E_INVALIDARG for D24 readback");
+
+    free(meta_ops);
+}
+
+static void test_small_resource_alignment(void)
+{
+    D3D12_RESOURCE_DESC1 desc;
+    struct vkd3d_format fmt_nv12, fmt_p010, fmt_rgba8, fmt_bc7;
+
+    memset(&fmt_nv12, 0, sizeof(fmt_nv12));
+    fmt_nv12.dxgi_format = DXGI_FORMAT_NV12;
+    fmt_nv12.byte_count = 0;
+    fmt_nv12.block_width = 1;
+    fmt_nv12.block_height = 1;
+    fmt_nv12.block_byte_count = 1;
+    fmt_nv12.plane_count = 2;
+
+    memset(&fmt_p010, 0, sizeof(fmt_p010));
+    fmt_p010.dxgi_format = DXGI_FORMAT_P010;
+    fmt_p010.byte_count = 0;
+    fmt_p010.block_width = 1;
+    fmt_p010.block_height = 1;
+    fmt_p010.block_byte_count = 1;
+    fmt_p010.plane_count = 2;
+
+    memset(&fmt_rgba8, 0, sizeof(fmt_rgba8));
+    fmt_rgba8.dxgi_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    fmt_rgba8.byte_count = 4;
+    fmt_rgba8.block_width = 1;
+    fmt_rgba8.block_height = 1;
+    fmt_rgba8.block_byte_count = 1;
+    fmt_rgba8.plane_count = 1;
+
+    memset(&fmt_bc7, 0, sizeof(fmt_bc7));
+    fmt_bc7.dxgi_format = DXGI_FORMAT_BC7_UNORM;
+    fmt_bc7.byte_count = 1;
+    fmt_bc7.block_width = 4;
+    fmt_bc7.block_height = 4;
+    fmt_bc7.block_byte_count = 16;
+    fmt_bc7.plane_count = 1;
+
+    memset(&desc, 0, sizeof(desc));
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 512;
+    desc.Height = 512;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+
+    /* Planar NV12/P010 must return false (both large and small). */
+    desc.Format = DXGI_FORMAT_NV12;
+    CHECK(!d3d12_resource_supports_small_resource_alignment(&desc, &fmt_nv12),
+            "512x512 NV12 must not qualify for 4K small resource alignment");
+    desc.Width = 16;
+    desc.Height = 16;
+    CHECK(!d3d12_resource_supports_small_resource_alignment(&desc, &fmt_nv12),
+            "16x16 planar NV12 must not qualify for 4K small resource alignment");
+    desc.Format = DXGI_FORMAT_P010;
+    CHECK(!d3d12_resource_supports_small_resource_alignment(&desc, &fmt_p010),
+            "planar P010 must not qualify for 4K small resource alignment");
+
+    /* Single-plane RGBA8 boundary checks (64 KiB slice cap). */
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Width = 64;
+    desc.Height = 64;
+    CHECK(d3d12_resource_supports_small_resource_alignment(&desc, &fmt_rgba8),
+            "64x64 RGBA8 (16 KiB) must qualify for small resource alignment");
+    desc.Width = 128;
+    desc.Height = 128;
+    CHECK(d3d12_resource_supports_small_resource_alignment(&desc, &fmt_rgba8),
+            "128x128 RGBA8 (64 KiB) must qualify for small resource alignment");
+    desc.Height = 129;
+    CHECK(!d3d12_resource_supports_small_resource_alignment(&desc, &fmt_rgba8),
+            "128x129 RGBA8 (>64 KiB) must not qualify for small resource alignment");
+
+    /* BC7 boundary checks. */
+    desc.Format = DXGI_FORMAT_BC7_UNORM;
+    desc.Width = 256;
+    desc.Height = 256;
+    CHECK(d3d12_resource_supports_small_resource_alignment(&desc, &fmt_bc7),
+            "256x256 BC7 (64 KiB) must qualify for small resource alignment");
+    desc.Width = 257;
+    CHECK(!d3d12_resource_supports_small_resource_alignment(&desc, &fmt_bc7),
+            "257x256 BC7 (>64 KiB) must not qualify for small resource alignment");
+
+    /* RTV, DSV, MSAA, NULL format, and overflow-prone Width must return false. */
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Width = 32;
+    desc.Height = 32;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    CHECK(!d3d12_resource_supports_small_resource_alignment(&desc, &fmt_rgba8),
+            "RTV must not qualify for small resource alignment");
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    CHECK(!d3d12_resource_supports_small_resource_alignment(&desc, &fmt_rgba8),
+            "DSV must not qualify for small resource alignment");
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    desc.SampleDesc.Count = 4;
+    CHECK(!d3d12_resource_supports_small_resource_alignment(&desc, &fmt_rgba8),
+            "MSAA must not qualify for small resource alignment");
+    desc.SampleDesc.Count = 1;
+    CHECK(!d3d12_resource_supports_small_resource_alignment(&desc, NULL),
+            "NULL format must not qualify for small resource alignment");
+    desc.Width = UINT64_MAX - 1;
+    CHECK(!d3d12_resource_supports_small_resource_alignment(&desc, &fmt_rgba8),
+            "overflow-prone Width must not qualify for small resource alignment");
+}
+
 int main(int argc, char **argv)
 {
     static const uint32_t uav_all_flags[8] = {
@@ -822,6 +1266,10 @@ int main(int argc, char **argv)
     test_uav_resinfo_compile("cs_uav_resinfo_dxil", cs_uav_resinfo_dxil_code,
             sizeof(cs_uav_resinfo_dxil_code), 8, uav_all_flags, false, false, false, false);
     test_zero_srv_min_lod_fallback();
+    test_clear_uav_waw_barrier();
+    test_placed_footprint_copy_plan();
+    test_d24_copy_view_type();
+    test_small_resource_alignment();
 
     if (failures)
     {
@@ -829,6 +1277,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("patch_so_test: PASS (BD-480 IO/resinfo/minLOD + BD-482 InputPatch + BD-483 multi-stream GS).\n");
+    printf("patch_so_test: PASS (BD-480/482/483 + BD-484 ClearUAV WAW + BD-485 footprint copy + BD-486 D24 1D + NV12 align).\n");
     return 0;
 }
