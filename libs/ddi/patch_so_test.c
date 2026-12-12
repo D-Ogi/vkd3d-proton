@@ -618,50 +618,40 @@ static void test_uav_resinfo_compile(const char *name, const void *bytecode, siz
     vkd3d_shader_free_shader_code(&out);
 }
 
-static void test_zero_srv_min_lod_fallback(void)
+static void test_min_lod_clamp_null_descriptor(void)
 {
     static const struct
     {
         VkImageViewType view_type;
-        enum vkd3d_zero_srv_image_kind expected_kind;
-        uint32_t expected_layers;
+        uint32_t layer_count;
     } dim_cases[] = {
-        { VK_IMAGE_VIEW_TYPE_1D,         VKD3D_ZERO_SRV_IMAGE_1D, 1 },
-        { VK_IMAGE_VIEW_TYPE_1D_ARRAY,   VKD3D_ZERO_SRV_IMAGE_1D, 1 },
-        { VK_IMAGE_VIEW_TYPE_2D,         VKD3D_ZERO_SRV_IMAGE_2D, 1 },
-        { VK_IMAGE_VIEW_TYPE_2D_ARRAY,   VKD3D_ZERO_SRV_IMAGE_2D, 1 },
-        { VK_IMAGE_VIEW_TYPE_CUBE,       VKD3D_ZERO_SRV_IMAGE_2D, 6 },
-        { VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, VKD3D_ZERO_SRV_IMAGE_2D, 6 },
-        { VK_IMAGE_VIEW_TYPE_3D,         VKD3D_ZERO_SRV_IMAGE_3D, 1 },
+        { VK_IMAGE_VIEW_TYPE_1D,         1 },
+        { VK_IMAGE_VIEW_TYPE_1D_ARRAY,   1 },
+        { VK_IMAGE_VIEW_TYPE_2D,         1 },
+        { VK_IMAGE_VIEW_TYPE_2D_ARRAY,   1 },
+        { VK_IMAGE_VIEW_TYPE_CUBE,       6 },
+        { VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 6 },
+        { VK_IMAGE_VIEW_TYPE_3D,         1 },
     };
     struct vkd3d_format fmt_float = { DXGI_FORMAT_R32_FLOAT, VK_FORMAT_R32_SFLOAT, 4, 1, 1, 4,
             VK_IMAGE_ASPECT_COLOR_BIT, 1, VKD3D_FORMAT_TYPE_OTHER };
     struct vkd3d_format fmt_uint = { DXGI_FORMAT_R32_UINT, VK_FORMAT_R32_UINT, 4, 1, 1, 4,
             VK_IMAGE_ASPECT_COLOR_BIT, 1, VKD3D_FORMAT_TYPE_UINT };
-    struct vkd3d_format fmt_sint = { DXGI_FORMAT_R32_SINT, VK_FORMAT_R32_SINT, 4, 1, 1, 4,
-            VK_IMAGE_ASPECT_COLOR_BIT, 1, VKD3D_FORMAT_TYPE_SINT };
-    struct vkd3d_format fmt_stencil = { DXGI_FORMAT_X24_TYPELESS_G8_UINT, VK_FORMAT_D24_UNORM_S8_UINT, 4, 1, 1, 4,
-            VK_IMAGE_ASPECT_STENCIL_BIT, 1, VKD3D_FORMAT_TYPE_OTHER };
     struct d3d12_device *dummy_device = calloc(1, sizeof(*dummy_device));
     const VkImage real_image = (VkImage)(uintptr_t)0xdead0000u;
     struct vkd3d_texture_view_desc desc;
     struct vkd3d_texture_view_create_info info;
     const VkBaseInStructure *pnext;
-    bool has_usage, has_min_lod;
+    bool has_min_lod;
     unsigned int i;
 
-    CHECK(dummy_device != NULL, "failed to allocate dummy_device for zero SRV fallback test");
+    CHECK(dummy_device != NULL, "failed to allocate dummy_device for minLOD NULL descriptor test");
     if (!dummy_device)
         return;
 
     dummy_device->device_info.image_view_min_lod_features.minLod = VK_TRUE;
-    for (i = 0; i < VKD3D_ZERO_SRV_IMAGE_COUNT; i++)
-    {
-        dummy_device->zero_srv.images[i].vk_image = (VkImage)(uintptr_t)(0x1001u + i);
-        dummy_device->zero_srv.images[i].ready = 1;
-    }
 
-    /* 1. Bound 6-mip SRV clamped past max_level (5.1f, 5.2f, FLT_MAX, +INF) across all 7 view types. */
+    /* 1. Bound 6-mip SRV clamped past max_level (5.1f, 5.2f, FLT_MAX, +INF) must bind NULL descriptor (return false). */
     for (i = 0; i < ARRAY_SIZE(dim_cases); i++)
     {
         static const float clamps[] = { 5.1f, 5.2f, FLT_MAX, INFINITY };
@@ -678,89 +668,46 @@ static void test_zero_srv_min_lod_fallback(void)
             desc.miplevel_idx = 0;
             desc.miplevel_count = 6;
             desc.layer_idx = 0;
-            desc.layer_count = dim_cases[i].expected_layers;
+            desc.layer_count = dim_cases[i].layer_count;
             desc.miplevel_clamp = clamps[c];
             desc.allowed_swizzle = true;
 
-            CHECK(vkd3d_setup_texture_view(dummy_device, &desc, &info),
-                    "zero SRV fallback failed for view_type=%u clamp=%g", dim_cases[i].view_type, clamps[c]);
-            CHECK(info.is_zero_fallback, "expected is_zero_fallback=true for view_type=%u clamp=%g",
+            CHECK(!vkd3d_setup_texture_view(dummy_device, &desc, &info),
+                    "clamped-out SRV must return false (NULL descriptor) for view_type=%u clamp=%g",
                     dim_cases[i].view_type, clamps[c]);
-            CHECK(info.view_desc.image == dummy_device->zero_srv.images[dim_cases[i].expected_kind].vk_image,
-                    "wrong zero_image for view_type=%u", dim_cases[i].view_type);
-            CHECK(info.view_desc.viewType == dim_cases[i].view_type, "viewType mismatch");
-            CHECK(info.view_desc.format == VK_FORMAT_R32G32B32A32_SFLOAT, "expected R32G32B32A32_SFLOAT");
-            CHECK(info.view_desc.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT, "aspectMask mismatch");
-            CHECK(info.view_desc.subresourceRange.baseMipLevel == 0 && info.view_desc.subresourceRange.levelCount == 1,
-                    "expected mip 0..1");
-            CHECK(info.view_desc.subresourceRange.baseArrayLayer == 0 &&
-                    info.view_desc.subresourceRange.layerCount == dim_cases[i].expected_layers,
-                    "layerCount mismatch for view_type=%u", dim_cases[i].view_type);
-            CHECK(info.view_desc.components.r == VK_COMPONENT_SWIZZLE_IDENTITY &&
-                    info.view_desc.components.g == VK_COMPONENT_SWIZZLE_IDENTITY &&
-                    info.view_desc.components.b == VK_COMPONENT_SWIZZLE_IDENTITY &&
-                    info.view_desc.components.a == VK_COMPONENT_SWIZZLE_IDENTITY,
-                    "expected identity swizzle for zero fallback");
-
-            has_usage = false;
-            has_min_lod = false;
-            for (pnext = info.view_desc.pNext; pnext; pnext = pnext->pNext)
-            {
-                if (pnext->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO)
-                    has_usage = true;
-                if (pnext->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT)
-                    has_min_lod = true;
-            }
-            CHECK(has_usage && !has_min_lod, "expected usage pNext and no min_lod_desc on zero fallback");
         }
     }
 
-    /* 2. Format classes: UINT, SINT, and STENCIL aspect. */
+    /* 2. Clamped-out UINT SRV and UAV also return false (NULL descriptor). */
     memset(&desc, 0, sizeof(desc));
     desc.image = real_image;
     desc.view_type = VK_IMAGE_VIEW_TYPE_2D;
     desc.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
     desc.image_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    desc.format = &fmt_uint;
     desc.miplevel_idx = 0;
     desc.miplevel_count = 6;
     desc.layer_count = 1;
     desc.miplevel_clamp = 6.0f;
+    CHECK(!vkd3d_setup_texture_view(dummy_device, &desc, &info),
+            "clamped-out UINT SRV must return false");
 
-    desc.format = &fmt_uint;
-    CHECK(vkd3d_setup_texture_view(dummy_device, &desc, &info) &&
-            info.view_desc.format == VK_FORMAT_R32G32B32A32_UINT,
-            "UINT SRV zero fallback must use R32G32B32A32_UINT");
-
-    desc.format = &fmt_sint;
-    CHECK(vkd3d_setup_texture_view(dummy_device, &desc, &info) &&
-            info.view_desc.format == VK_FORMAT_R32G32B32A32_SINT,
-            "SINT SRV zero fallback must use R32G32B32A32_SINT");
-
-    desc.format = &fmt_stencil;
-    desc.aspect_mask = VK_IMAGE_ASPECT_STENCIL_BIT;
-    CHECK(vkd3d_setup_texture_view(dummy_device, &desc, &info) &&
-            info.view_desc.format == VK_FORMAT_R32G32B32A32_UINT &&
-            info.view_desc.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT,
-            "Stencil SRV zero fallback must use R32G32B32A32_UINT with COLOR aspect");
+    desc.image_usage = VK_IMAGE_USAGE_STORAGE_BIT;
+    CHECK(!vkd3d_setup_texture_view(dummy_device, &desc, &info),
+            "clamped-out UAV must return false");
 
     /* 3. In-range minLOD (4.5 <= max_level=5) keeps real image + min_lod_desc. */
+    desc.image_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
     desc.format = &fmt_float;
-    desc.aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
     desc.miplevel_clamp = 4.5f;
     CHECK(vkd3d_setup_texture_view(dummy_device, &desc, &info) &&
-            !info.is_zero_fallback && info.view_desc.image == real_image,
+            info.view_desc.image == real_image,
             "in-range minLOD must keep real image");
     has_min_lod = false;
     for (pnext = info.view_desc.pNext; pnext; pnext = pnext->pNext)
         if (pnext->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT)
             has_min_lod = true;
     CHECK(has_min_lod, "in-range minLOD must attach VkImageViewMinLodCreateInfoEXT");
-
-    /* 4. Non-SRV usage (STORAGE_BIT) clamped out must NOT use zero SRV fallback. */
-    desc.image_usage = VK_IMAGE_USAGE_STORAGE_BIT;
-    desc.miplevel_clamp = 6.0f;
-    CHECK(!vkd3d_setup_texture_view(dummy_device, &desc, &info),
-            "non-SRV view clamped past max_level must return false");
 
     free(dummy_device);
 }
@@ -1426,7 +1373,7 @@ int main(int argc, char **argv)
             sizeof(cs_uav_resinfo_yz_dxbc_code), 3, uav_yz_flags, false, false, false, false);
     test_uav_resinfo_compile("cs_uav_resinfo_dxil", cs_uav_resinfo_dxil_code,
             sizeof(cs_uav_resinfo_dxil_code), 8, uav_all_flags, false, false, false, false);
-    test_zero_srv_min_lod_fallback();
+    test_min_lod_clamp_null_descriptor();
     test_clear_uav_waw_barrier();
     test_placed_footprint_copy_plan();
     test_d24_copy_view_type();

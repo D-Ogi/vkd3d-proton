@@ -4234,7 +4234,6 @@ static void d3d12_device_destroy(struct d3d12_device *device)
     vkd3d_address_binding_tracker_cleanup(&device->address_binding_tracker, device);
     vkd3d_queue_timeline_trace_cleanup(&device->queue_timeline_trace);
     d3d12_device_destroy_gs_patch_ring(device);
-    d3d12_device_destroy_zero_srv_images(device);
     vkd3d_shader_debug_ring_cleanup(&device->debug_ring, device);
 #ifdef VKD3D_ENABLE_PROFILING
     vkd3d_timestamp_profiler_deinit(device->timestamp_profiler);
@@ -11348,9 +11347,6 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     if (FAILED(hr = d3d12_device_init_gs_patch_ring(device)))
         goto out_cleanup_debug_ring;
 
-    if (FAILED(hr = d3d12_device_init_zero_srv_images(device)))
-        goto out_cleanup_debug_ring;
-
     if (FAILED(hr = vkd3d_queue_timeline_trace_init(&device->queue_timeline_trace, device)))
         goto out_cleanup_debug_ring;
 
@@ -11432,7 +11428,6 @@ out_cleanup_queue_timeline_trace:
     vkd3d_queue_timeline_trace_cleanup(&device->queue_timeline_trace);
 out_cleanup_debug_ring:
     d3d12_device_destroy_gs_patch_ring(device);
-    d3d12_device_destroy_zero_srv_images(device);
     vkd3d_shader_debug_ring_cleanup(&device->debug_ring, device);
 out_cleanup_meta_ops:
     vkd3d_meta_ops_cleanup(&device->meta_ops, device);

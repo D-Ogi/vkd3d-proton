@@ -953,7 +953,6 @@ enum vkd3d_memory_transfer_op
     VKD3D_MEMORY_TRANSFER_OP_CLEAR_ALLOCATION,
     VKD3D_MEMORY_TRANSFER_OP_WRITE_SUBRESOURCE,
     VKD3D_MEMORY_TRANSFER_OP_BUILD_NULL_RTAS,
-    VKD3D_MEMORY_TRANSFER_OP_CLEAR_ZERO_SRV_IMAGE,
     VKD3D_MEMORY_TRANSFER_OP_DEBUG_FILL_ALLOCATION
 };
 
@@ -964,9 +963,6 @@ struct vkd3d_memory_transfer_info
     VkBuffer vk_buffer;
     VkDeviceSize vk_buffer_offset;
     VkDeviceSize vk_buffer_size;
-
-    VkImage vk_image;
-    uint32_t layer_count;
 
     struct d3d12_resource *resource;
     uint32_t subresource_idx;
@@ -1017,8 +1013,6 @@ void vkd3d_memory_transfer_queue_retire(struct vkd3d_memory_transfer_queue *queu
 HRESULT vkd3d_memory_transfer_queue_write_subresource(struct vkd3d_memory_transfer_queue *queue,
         struct d3d12_resource *resource, uint32_t subresource_idx, VkOffset3D offset, VkExtent3D extent);
 HRESULT vkd3d_memory_transfer_queue_build_empty_rtas(struct vkd3d_memory_transfer_queue *queue);
-HRESULT vkd3d_memory_transfer_queue_clear_zero_srv_image(struct vkd3d_memory_transfer_queue *queue,
-        VkImage image, uint32_t layer_count);
 bool vkd3d_memory_transfer_queue_poll_allocation_idle(struct vkd3d_memory_transfer_queue *queue,
         const struct vkd3d_memory_allocation *allocation);
 bool vkd3d_memory_transfer_queue_clear_in_flight(struct vkd3d_memory_transfer_queue *queue,
@@ -1434,7 +1428,6 @@ struct vkd3d_view
             unsigned int layer_count;
             unsigned int w_offset;
             unsigned int w_size;
-            bool is_zero_fallback;
         } texture;
     } info;
 };
@@ -4785,31 +4778,6 @@ struct vkd3d_gs_patch_ring
     uint64_t data_size;
 };
 
-enum vkd3d_zero_srv_image_kind
-{
-    VKD3D_ZERO_SRV_IMAGE_1D = 0,
-    VKD3D_ZERO_SRV_IMAGE_2D = 1,
-    VKD3D_ZERO_SRV_IMAGE_3D = 2,
-    VKD3D_ZERO_SRV_IMAGE_COUNT = 3,
-};
-
-struct vkd3d_zero_srv_image
-{
-    uint32_t ready;
-    VkImage vk_image;
-    struct vkd3d_memory_allocation allocation;
-};
-
-struct vkd3d_zero_srv_state
-{
-    pthread_mutex_t mutex;
-    bool mutex_initialized;
-    struct vkd3d_zero_srv_image images[VKD3D_ZERO_SRV_IMAGE_COUNT];
-};
-
-HRESULT d3d12_device_init_zero_srv_images(struct d3d12_device *device);
-void d3d12_device_destroy_zero_srv_images(struct d3d12_device *device);
-
 HRESULT vkd3d_shader_debug_ring_init(struct vkd3d_shader_debug_ring *state,
         struct d3d12_device *device);
 void vkd3d_shader_debug_ring_cleanup(struct vkd3d_shader_debug_ring *state,
@@ -6941,7 +6909,6 @@ struct d3d12_device
     struct vkd3d_sampler_state sampler_state;
     struct vkd3d_shader_debug_ring debug_ring;
     struct vkd3d_gs_patch_ring gs_patch_ring;
-    struct vkd3d_zero_srv_state zero_srv;
     struct vkd3d_pipeline_library_disk_cache disk_cache;
     struct vkd3d_pipeline_compile_limiter compile_limiter;
     struct vkd3d_global_descriptor_buffer global_descriptor_buffer;
@@ -7997,7 +7964,6 @@ struct vkd3d_texture_view_create_info
     VkImageViewSubsampledRgbBorderInfoMESA subsampled_rgb_border_info;
     VkImageViewUnormDepthClampInfoMESA unorm_depth_clamp_info;
     VkImageViewCreateInfo view_desc;
-    bool is_zero_fallback;
 };
 
 bool vkd3d_setup_texture_view(struct d3d12_device *device,

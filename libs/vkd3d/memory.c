@@ -555,41 +555,6 @@ static HRESULT vkd3d_memory_transfer_queue_flush_locked(struct vkd3d_memory_tran
                 vk_barrier.srcStageMask |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
                 vk_barrier.srcAccessMask |= VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
                 break;
-
-            case VKD3D_MEMORY_TRANSFER_OP_CLEAR_ZERO_SRV_IMAGE:
-            {
-                static const VkClearColorValue zero_color = {{ 0.0f, 0.0f, 0.0f, 0.0f }};
-                VkImageSubresourceRange clear_range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, transfer->layer_count };
-
-                memset(&image_barrier, 0, sizeof(image_barrier));
-                image_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                image_barrier.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
-                image_barrier.srcAccessMask = VK_ACCESS_2_NONE;
-                image_barrier.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
-                image_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                image_barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                image_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                image_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                image_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                image_barrier.image = transfer->vk_image;
-                image_barrier.subresourceRange = clear_range;
-                VK_CALL(vkCmdPipelineBarrier2(vk_cmd_buffer, &dep_image));
-
-                VK_CALL(vkCmdClearColorImage(vk_cmd_buffer, transfer->vk_image,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero_color, 1, &clear_range));
-
-                image_barrier.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
-                image_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                image_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                image_barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-                image_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-                image_barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-                VK_CALL(vkCmdPipelineBarrier2(vk_cmd_buffer, &dep_image));
-
-                vk_barrier.srcStageMask |= VK_PIPELINE_STAGE_2_CLEAR_BIT;
-                vk_barrier.srcAccessMask |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
-                break;
-            }
         }
     }
 
@@ -739,22 +704,6 @@ HRESULT vkd3d_memory_transfer_queue_build_empty_rtas(struct vkd3d_memory_transfe
 
     memset(&transfer, 0, sizeof(transfer));
     transfer.op = VKD3D_MEMORY_TRANSFER_OP_BUILD_NULL_RTAS;
-
-    pthread_mutex_lock(&queue->mutex);
-    vkd3d_memory_transfer_queue_execute_transfer_locked(queue, &transfer);
-    pthread_mutex_unlock(&queue->mutex);
-    return S_OK;
-}
-
-HRESULT vkd3d_memory_transfer_queue_clear_zero_srv_image(struct vkd3d_memory_transfer_queue *queue,
-        VkImage image, uint32_t layer_count)
-{
-    struct vkd3d_memory_transfer_info transfer;
-
-    memset(&transfer, 0, sizeof(transfer));
-    transfer.op = VKD3D_MEMORY_TRANSFER_OP_CLEAR_ZERO_SRV_IMAGE;
-    transfer.vk_image = image;
-    transfer.layer_count = layer_count;
 
     pthread_mutex_lock(&queue->mutex);
     vkd3d_memory_transfer_queue_execute_transfer_locked(queue, &transfer);
