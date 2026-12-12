@@ -11837,6 +11837,308 @@ static bool validate_d3d12_box(const D3D12_BOX *box)
             && box->back > box->front;
 }
 
+static bool vkd3d_u64_add_checked(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a > UINT64_MAX - b)
+        return false;
+    *out = a + b;
+    return true;
+}
+
+static bool vkd3d_u64_mul_checked(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a && b > UINT64_MAX / a)
+        return false;
+    *out = a * b;
+    return true;
+}
+
+bool vkd3d_plan_placed_footprint_copy(
+        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *dst_fp, const struct vkd3d_format *dst_format,
+        uint64_t dst_buffer_size, UINT dst_x, UINT dst_y, UINT dst_z,
+        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *src_fp, const struct vkd3d_format *src_format,
+        uint64_t src_buffer_size, const D3D12_BOX *src_box,
+        struct vkd3d_placed_footprint_copy_plan *plan)
+{
+    uint64_t src_block_bytes, dst_block_bytes;
+    uint64_t src_left, src_top, src_front;
+    uint64_t src_w, src_h, src_d;
+    uint64_t src_x_blk, src_y_blk, dst_x_blk, dst_y_blk, dst_z_blk;
+    uint64_t copy_blocks_x, copy_blocks_y, copy_depth;
+    uint64_t src_x_bytes, dst_x_bytes, row_bytes, row_end;
+    uint64_t src_row_pitch, dst_row_pitch;
+    uint64_t src_rows_per_slice, dst_rows_per_slice;
+    uint64_t src_slice_pitch, dst_slice_pitch;
+    uint64_t src_base, dst_base, src_span, dst_span;
+    uint64_t slice_bytes, total_bytes, tmp, tmp2;
+    bool rows_tight, slices_tight;
+
+    if (!dst_fp || !src_fp || !dst_format || !src_format || !plan)
+        return false;
+
+    memset(plan, 0, sizeof(*plan));
+
+    if (!src_format->block_width || !src_format->block_height ||
+            !dst_format->block_width || !dst_format->block_height)
+        return false;
+
+    src_block_bytes = (uint64_t)src_format->byte_count * src_format->block_byte_count;
+    dst_block_bytes = (uint64_t)dst_format->byte_count * dst_format->block_byte_count;
+    if (!src_block_bytes || src_block_bytes != dst_block_bytes)
+        return false;
+
+    if (src_box)
+    {
+        if (!validate_d3d12_box(src_box))
+            return false;
+        src_left = src_box->left;
+        src_top = src_box->top;
+        src_front = src_box->front;
+        src_w = src_box->right - src_box->left;
+        src_h = src_box->bottom - src_box->top;
+        src_d = src_box->back - src_box->front;
+    }
+    else
+    {
+        src_left = 0;
+        src_top = 0;
+        src_front = 0;
+        src_w = src_fp->Footprint.Width;
+        src_h = src_fp->Footprint.Height;
+        src_d = src_fp->Footprint.Depth;
+    }
+
+    if (!src_w || !src_h || !src_d)
+        return false;
+
+    src_x_blk = src_left / src_format->block_width;
+    src_y_blk = src_top / src_format->block_height;
+    copy_blocks_x = (src_w + src_format->block_width - 1) / src_format->block_width;
+    copy_blocks_y = (src_h + src_format->block_height - 1) / src_format->block_height;
+    copy_depth = src_d;
+
+    dst_x_blk = dst_x / dst_format->block_width;
+    dst_y_blk = dst_y / dst_format->block_height;
+    dst_z_blk = dst_z;
+
+    if (copy_blocks_y > UINT32_MAX || copy_depth > UINT32_MAX)
+        return false;
+
+    if (!vkd3d_u64_mul_checked(copy_blocks_x, src_block_bytes, &row_bytes) || !row_bytes)
+        return false;
+    if (!vkd3d_u64_mul_checked(src_x_blk, src_block_bytes, &src_x_bytes))
+        return false;
+    if (!vkd3d_u64_mul_checked(dst_x_blk, dst_block_bytes, &dst_x_bytes))
+        return false;
+
+    src_row_pitch = src_fp->Footprint.RowPitch;
+    dst_row_pitch = dst_fp->Footprint.RowPitch;
+
+    if (copy_blocks_y > 1 || copy_depth > 1 || src_y_blk > 0 || src_front > 0)
+    {
+        if (!vkd3d_u64_add_checked(src_x_bytes, row_bytes, &row_end) || row_end > src_row_pitch)
+            return false;
+    }
+    if (copy_blocks_y > 1 || copy_depth > 1 || dst_y_blk > 0 || dst_z_blk > 0)
+    {
+        if (!vkd3d_u64_add_checked(dst_x_bytes, row_bytes, &row_end) || row_end > dst_row_pitch)
+            return false;
+    }
+
+    src_rows_per_slice = ((uint64_t)src_fp->Footprint.Height + src_format->block_height - 1) / src_format->block_height;
+    dst_rows_per_slice = ((uint64_t)dst_fp->Footprint.Height + dst_format->block_height - 1) / dst_format->block_height;
+
+    if (!vkd3d_u64_mul_checked(src_rows_per_slice, src_row_pitch, &src_slice_pitch))
+        return false;
+    if (!vkd3d_u64_mul_checked(dst_rows_per_slice, dst_row_pitch, &dst_slice_pitch))
+        return false;
+
+    if (!vkd3d_u64_mul_checked(src_front, src_slice_pitch, &tmp) ||
+            !vkd3d_u64_mul_checked(src_y_blk, src_row_pitch, &tmp2) ||
+            !vkd3d_u64_add_checked(src_fp->Offset, tmp, &src_base) ||
+            !vkd3d_u64_add_checked(src_base, tmp2, &src_base) ||
+            !vkd3d_u64_add_checked(src_base, src_x_bytes, &src_base))
+        return false;
+
+    if (!vkd3d_u64_mul_checked(dst_z_blk, dst_slice_pitch, &tmp) ||
+            !vkd3d_u64_mul_checked(dst_y_blk, dst_row_pitch, &tmp2) ||
+            !vkd3d_u64_add_checked(dst_fp->Offset, tmp, &dst_base) ||
+            !vkd3d_u64_add_checked(dst_base, tmp2, &dst_base) ||
+            !vkd3d_u64_add_checked(dst_base, dst_x_bytes, &dst_base))
+        return false;
+
+    if (!vkd3d_u64_mul_checked(copy_depth - 1, src_slice_pitch, &tmp) ||
+            !vkd3d_u64_mul_checked(copy_blocks_y - 1, src_row_pitch, &tmp2) ||
+            !vkd3d_u64_add_checked(tmp, tmp2, &src_span) ||
+            !vkd3d_u64_add_checked(src_span, row_bytes, &src_span))
+        return false;
+
+    if (!vkd3d_u64_mul_checked(copy_depth - 1, dst_slice_pitch, &tmp) ||
+            !vkd3d_u64_mul_checked(copy_blocks_y - 1, dst_row_pitch, &tmp2) ||
+            !vkd3d_u64_add_checked(tmp, tmp2, &dst_span) ||
+            !vkd3d_u64_add_checked(dst_span, row_bytes, &dst_span))
+        return false;
+
+    if (src_base > src_buffer_size || src_span > src_buffer_size - src_base)
+        return false;
+    if (dst_base > dst_buffer_size || dst_span > dst_buffer_size - dst_base)
+        return false;
+
+    if (!vkd3d_u64_mul_checked(copy_blocks_y, row_bytes, &slice_bytes))
+        return false;
+    if (!vkd3d_u64_mul_checked(copy_depth, slice_bytes, &total_bytes))
+        return false;
+
+    rows_tight = (copy_blocks_y == 1) || (row_bytes == src_row_pitch && row_bytes == dst_row_pitch);
+    slices_tight = rows_tight && ((copy_depth == 1) ||
+            (slice_bytes == src_slice_pitch && slice_bytes == dst_slice_pitch));
+
+    plan->mode = slices_tight ? VKD3D_PLACED_FOOTPRINT_COPY_TIGHT :
+            (rows_tight ? VKD3D_PLACED_FOOTPRINT_COPY_SLICES : VKD3D_PLACED_FOOTPRINT_COPY_ROWS);
+    plan->src_base = src_base;
+    plan->dst_base = dst_base;
+    plan->src_span = src_span;
+    plan->dst_span = dst_span;
+    plan->row_bytes = row_bytes;
+    plan->slice_bytes = slice_bytes;
+    plan->total_bytes = total_bytes;
+    plan->src_row_pitch = src_row_pitch;
+    plan->dst_row_pitch = dst_row_pitch;
+    plan->src_slice_pitch = src_slice_pitch;
+    plan->dst_slice_pitch = dst_slice_pitch;
+    plan->copy_blocks_y = (uint32_t)copy_blocks_y;
+    plan->copy_depth = (uint32_t)copy_depth;
+    return true;
+}
+
+static void d3d12_command_list_copy_placed_footprint_to_placed_footprint(
+        struct d3d12_command_list *list,
+        const D3D12_TEXTURE_COPY_LOCATION *dst, UINT dst_x, UINT dst_y, UINT dst_z,
+        const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *src_box)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    struct d3d12_resource *dst_resource, *src_resource;
+    const struct vkd3d_format *dst_format, *src_format;
+    struct vkd3d_placed_footprint_copy_plan plan;
+    VkBufferCopy2 regions[128];
+    VkCopyBufferInfo2 copy_info;
+    uint32_t region_count = 0;
+    uint32_t z, y;
+
+    dst_resource = impl_from_ID3D12Resource(dst->pResource);
+    src_resource = impl_from_ID3D12Resource(src->pResource);
+    if (!dst_resource || !src_resource ||
+            !d3d12_resource_is_buffer(dst_resource) || !d3d12_resource_is_buffer(src_resource) ||
+            !dst_resource->res.vk_buffer || !src_resource->res.vk_buffer)
+    {
+        WARN("Invalid buffer resource for PLACED_FOOTPRINT -> PLACED_FOOTPRINT copy.\n");
+        return;
+    }
+
+    if (!(src_format = vkd3d_get_format(list->device, src->PlacedFootprint.Footprint.Format, true)) ||
+            !(dst_format = vkd3d_get_format(list->device, dst->PlacedFootprint.Footprint.Format, true)))
+    {
+        WARN("Invalid format for PLACED_FOOTPRINT -> PLACED_FOOTPRINT copy (src %#x, dst %#x).\n",
+                src->PlacedFootprint.Footprint.Format, dst->PlacedFootprint.Footprint.Format);
+        return;
+    }
+
+    if (!vkd3d_plan_placed_footprint_copy(&dst->PlacedFootprint, dst_format, dst_resource->desc.Width,
+            dst_x, dst_y, dst_z, &src->PlacedFootprint, src_format, src_resource->desc.Width,
+            src_box, &plan))
+    {
+        WARN("Degenerate or out-of-bounds PLACED_FOOTPRINT -> PLACED_FOOTPRINT copy, skipping.\n");
+        return;
+    }
+
+    list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
+
+    d3d12_command_list_track_resource_usage(list, dst_resource, true);
+    d3d12_command_list_track_resource_usage(list, src_resource, true);
+    d3d12_command_list_end_current_render_pass(list, true);
+    d3d12_command_list_end_transfer_batch(list, false);
+
+    memset(&copy_info, 0, sizeof(copy_info));
+    copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
+    copy_info.srcBuffer = src_resource->res.vk_buffer;
+    copy_info.dstBuffer = dst_resource->res.vk_buffer;
+    copy_info.pRegions = regions;
+
+    d3d12_command_list_mark_copy_buffer_write(list, copy_info.dstBuffer,
+            dst_resource->mem.offset + plan.dst_base, plan.dst_span,
+            !!(dst_resource->flags & VKD3D_RESOURCE_RESERVED));
+
+    if (plan.mode == VKD3D_PLACED_FOOTPRINT_COPY_TIGHT)
+    {
+        regions[0].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+        regions[0].pNext = NULL;
+        regions[0].srcOffset = src_resource->mem.offset + plan.src_base;
+        regions[0].dstOffset = dst_resource->mem.offset + plan.dst_base;
+        regions[0].size = plan.total_bytes;
+        copy_info.regionCount = 1;
+        VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
+    }
+    else if (plan.mode == VKD3D_PLACED_FOOTPRINT_COPY_SLICES)
+    {
+        for (z = 0; z < plan.copy_depth; z++)
+        {
+            regions[region_count].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+            regions[region_count].pNext = NULL;
+            regions[region_count].srcOffset = src_resource->mem.offset + plan.src_base + (uint64_t)z * plan.src_slice_pitch;
+            regions[region_count].dstOffset = dst_resource->mem.offset + plan.dst_base + (uint64_t)z * plan.dst_slice_pitch;
+            regions[region_count].size = plan.slice_bytes;
+            region_count++;
+
+            if (region_count == ARRAY_SIZE(regions))
+            {
+                copy_info.regionCount = region_count;
+                VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
+                region_count = 0;
+            }
+        }
+        if (region_count)
+        {
+            copy_info.regionCount = region_count;
+            VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
+        }
+    }
+    else
+    {
+        for (z = 0; z < plan.copy_depth; z++)
+        {
+            uint64_t src_z_off = src_resource->mem.offset + plan.src_base + (uint64_t)z * plan.src_slice_pitch;
+            uint64_t dst_z_off = dst_resource->mem.offset + plan.dst_base + (uint64_t)z * plan.dst_slice_pitch;
+
+            for (y = 0; y < plan.copy_blocks_y; y++)
+            {
+                regions[region_count].sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+                regions[region_count].pNext = NULL;
+                regions[region_count].srcOffset = src_z_off + (uint64_t)y * plan.src_row_pitch;
+                regions[region_count].dstOffset = dst_z_off + (uint64_t)y * plan.dst_row_pitch;
+                regions[region_count].size = plan.row_bytes;
+                region_count++;
+
+                if (region_count == ARRAY_SIZE(regions))
+                {
+                    copy_info.regionCount = region_count;
+                    VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
+                    region_count = 0;
+                }
+            }
+        }
+        if (region_count)
+        {
+            copy_info.regionCount = region_count;
+            VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
+        }
+    }
+
+    VKD3D_BREADCRUMB_TAG("PlacedFootprint -> PlacedFootprint");
+    VKD3D_BREADCRUMB_RESOURCE(src_resource);
+    VKD3D_BREADCRUMB_RESOURCE(dst_resource);
+    VKD3D_BREADCRUMB_COMMAND(COPY);
+}
+
 static bool d3d12_command_list_init_copy_texture_region(struct d3d12_command_list *list,
         const D3D12_TEXTURE_COPY_LOCATION *dst,
         UINT dst_x, UINT dst_y, UINT dst_z,
@@ -12732,6 +13034,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
     if (src_box && !validate_d3d12_box(src_box))
     {
         WARN("Empty box %s.\n", debug_d3d12_box(src_box));
+        return;
+    }
+
+    if (src->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
+            dst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+    {
+        d3d12_command_list_copy_placed_footprint_to_placed_footprint(list, dst, dst_x, dst_y, dst_z, src, src_box);
         return;
     }
 

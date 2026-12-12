@@ -4202,6 +4202,38 @@ bool d3d12_command_list_compute_clear_uav_waw_barrier(
         VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access,
         VkMemoryBarrier2 *vk_barrier, VkImageMemoryBarrier2 *vk_image_barrier, bool *is_image_barrier);
 
+enum vkd3d_placed_footprint_copy_mode
+{
+    VKD3D_PLACED_FOOTPRINT_COPY_TIGHT = 0,
+    VKD3D_PLACED_FOOTPRINT_COPY_SLICES = 1,
+    VKD3D_PLACED_FOOTPRINT_COPY_ROWS = 2,
+};
+
+struct vkd3d_placed_footprint_copy_plan
+{
+    enum vkd3d_placed_footprint_copy_mode mode;
+    uint64_t src_base;
+    uint64_t dst_base;
+    uint64_t src_span;
+    uint64_t dst_span;
+    uint64_t row_bytes;
+    uint64_t slice_bytes;
+    uint64_t total_bytes;
+    uint64_t src_row_pitch;
+    uint64_t dst_row_pitch;
+    uint64_t src_slice_pitch;
+    uint64_t dst_slice_pitch;
+    uint32_t copy_blocks_y;
+    uint32_t copy_depth;
+};
+
+bool vkd3d_plan_placed_footprint_copy(
+        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *dst_fp, const struct vkd3d_format *dst_format,
+        uint64_t dst_buffer_size, UINT dst_x, UINT dst_y, UINT dst_z,
+        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *src_fp, const struct vkd3d_format *src_format,
+        uint64_t src_buffer_size, const D3D12_BOX *src_box,
+        struct vkd3d_placed_footprint_copy_plan *plan);
+
 static inline bool d3d12_command_list_clear_uav_pending(struct d3d12_command_list *list)
 {
     return list->cmd.clear_uav.num_pending_image_clears != 0 ||
