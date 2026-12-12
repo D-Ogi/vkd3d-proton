@@ -871,7 +871,8 @@ HRESULT vkd3d_meta_get_copy_image_to_buffer_pipeline(struct vkd3d_meta_ops *meta
 
     memset(info, 0, sizeof(*info));
 
-    if ((image_format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) && image_format->is_emulated)
+    if ((vkd3d_format_get_vk_image_aspect_mask(image_format) & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+            image_format->is_emulated)
     {
         if (view_type == VK_IMAGE_VIEW_TYPE_1D)
             info->vk_pipeline = ops->vk_pipeline_d24_1d_to_buffer;
@@ -897,7 +898,8 @@ HRESULT vkd3d_meta_get_copy_buffer_to_scratch_pipeline(struct vkd3d_meta_ops *me
 
     memset(info, 0, sizeof(*info));
 
-    if ((image_format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) && image_format->is_emulated)
+    if ((vkd3d_format_get_vk_image_aspect_mask(image_format) & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+            image_format->is_emulated)
     {
         info->vk_pipeline = ops->vk_pipeline_buffer_to_d24;
         info->vk_pipeline_layout = ops->vk_pipeline_layout_buffer_to_d24;
@@ -1030,7 +1032,7 @@ static HRESULT vkd3d_meta_create_copy_image_pipeline(struct vkd3d_meta_ops *meta
             meta_copy_image_ops->vk_pipeline_layout,
             has_depth_target ? VK_FORMAT_UNDEFINED : key->format->vk_format,
             has_depth_target ? key->format->vk_format : VK_FORMAT_UNDEFINED,
-            key->format->vk_aspect_mask,
+            vkd3d_format_get_vk_image_aspect_mask(key->format),
             VK_NULL_HANDLE, vk_module, key->sample_count,
             has_depth_target ? &ds_state : NULL,
             dynamic_state_count, dynamic_states,
@@ -1387,7 +1389,7 @@ static HRESULT vkd3d_meta_create_resolve_image_graphics_pipeline(struct vkd3d_me
             meta_resolve_image_ops->vk_graphics_pipeline_layout,
             has_depth_target ? VK_FORMAT_UNDEFINED : key->format->vk_format,
             has_depth_target ? key->format->vk_format : VK_FORMAT_UNDEFINED,
-            key->format->vk_aspect_mask,
+            vkd3d_format_get_vk_image_aspect_mask(key->format),
             VK_NULL_HANDLE, vk_module, VK_SAMPLE_COUNT_1_BIT,
             has_depth_target ? &ds_state : NULL,
             dynamic_state_count, dynamic_states,

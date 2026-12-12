@@ -14555,7 +14555,7 @@ cleanup_compute:
 
             if (path == VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_ATTACHMENT)
             {
-                src_view_desc.aspect_mask = vk_format->vk_aspect_mask;
+                src_view_desc.aspect_mask = vkd3d_format_get_vk_image_aspect_mask(vk_format);
                 src_view_desc.image_usage = is_color ?
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
                 src_index = UINT32_MAX;
@@ -14578,7 +14578,8 @@ cleanup_compute:
 
                 if (!vkd3d_create_owned_image_view(list->device, VKD3D_VIEW_TYPE_OWNED_IMAGE, vk_format,
                         region->extent.width, region->extent.height, region->dstSubresource.layerCount,
-                        VK_IMAGE_VIEW_TYPE_2D_ARRAY, vk_format->vk_aspect_mask, scratch_usage, 0, 0, &dst_view) ||
+                        VK_IMAGE_VIEW_TYPE_2D_ARRAY, vkd3d_format_get_vk_image_aspect_mask(vk_format),
+                        scratch_usage, 0, 0, &dst_view) ||
                         !d3d12_command_allocator_add_view(list->allocator, dst_view))
                 {
                     ERR("Failed to create scratch image view for resolve.\n");
@@ -14595,7 +14596,7 @@ cleanup_compute:
                 dst_view_desc.miplevel_count = 1;
                 dst_view_desc.layer_idx = region->dstSubresource.baseArrayLayer;
                 dst_view_desc.layer_count = region->dstSubresource.layerCount;
-                dst_view_desc.aspect_mask = vk_format->vk_aspect_mask;
+                dst_view_desc.aspect_mask = vkd3d_format_get_vk_image_aspect_mask(vk_format);
                 dst_view_desc.image_usage = is_color ?
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
 
@@ -14680,7 +14681,7 @@ cleanup_compute:
                     barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                     barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                     barriers[0].image = dst_view->owned_image->vk_image;
-                    barriers[0].subresourceRange.aspectMask = vk_format->vk_aspect_mask;
+                    barriers[0].subresourceRange.aspectMask = vkd3d_format_get_vk_image_aspect_mask(vk_format);
                     barriers[0].subresourceRange.levelCount = 1;
                     barriers[0].subresourceRange.layerCount = region->dstSubresource.layerCount;
                     dep_info.imageMemoryBarrierCount = 1;
@@ -14733,7 +14734,7 @@ cleanup_compute:
                     barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                     barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                     barriers[0].image = dst_view->owned_image->vk_image;
-                    barriers[0].subresourceRange.aspectMask = vk_format->vk_aspect_mask;
+                    barriers[0].subresourceRange.aspectMask = vkd3d_format_get_vk_image_aspect_mask(vk_format);
                     barriers[0].subresourceRange.levelCount = 1;
                     barriers[0].subresourceRange.layerCount = region->dstSubresource.layerCount;
                     dep_info.imageMemoryBarrierCount = 1;
@@ -14767,7 +14768,7 @@ cleanup_compute:
                     barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                     barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                     barriers[0].image = dst_view->owned_image->vk_image;
-                    barriers[0].subresourceRange.aspectMask = vk_format->vk_aspect_mask;
+                    barriers[0].subresourceRange.aspectMask = vkd3d_format_get_vk_image_aspect_mask(vk_format);
                     barriers[0].subresourceRange.levelCount = 1;
                     barriers[0].subresourceRange.layerCount = region->dstSubresource.layerCount;
                     dep_info.imageMemoryBarrierCount = 1;
@@ -14870,7 +14871,7 @@ cleanup_compute:
                 barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 barrier.image = dst_view->owned_image->vk_image;
-                barrier.subresourceRange.aspectMask = vk_format->vk_aspect_mask;
+                barrier.subresourceRange.aspectMask = vkd3d_format_get_vk_image_aspect_mask(vk_format);
                 barrier.subresourceRange.levelCount = 1;
                 barrier.subresourceRange.layerCount = region->dstSubresource.layerCount;
 

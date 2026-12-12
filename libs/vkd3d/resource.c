@@ -638,7 +638,7 @@ static bool vkd3d_format_needs_extended_usage(const struct vkd3d_format *format,
 static bool vkd3d_format_needs_compute_copies(const struct vkd3d_format *format)
 {
     /* Enable compute shader path for D24 copies that require data conversion */
-    return (format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) && format->is_emulated;
+    return (vkd3d_format_get_vk_image_aspect_mask(format) & VK_IMAGE_ASPECT_DEPTH_BIT) && format->is_emulated;
 }
 
 struct vkd3d_image_create_info
@@ -1018,7 +1018,7 @@ static HRESULT vkd3d_get_image_create_info_tiling(struct d3d12_device *device,
         (!d3d12_device_supports_universal_color_ds_copy(device) &&
             vkd3d_format_allows_shader_copies(format->dxgi_format)))
     {
-        image_info->usage |= (format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)
+        image_info->usage |= (vkd3d_format_get_vk_image_aspect_mask(format) & VK_IMAGE_ASPECT_DEPTH_BIT)
                 ? VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                 : VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }

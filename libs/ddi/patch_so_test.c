@@ -2434,6 +2434,38 @@ static void test_combined_ds_aspect_and_planes(void)
             vk_image_aspect_flags_from_d3d12(&fmt_rgba8, 0) == VK_IMAGE_ASPECT_COLOR_BIT,
             "BD-477 control: RGBA8 must stay COLOR_BIT");
 
+    /* 4. Emulated D24 meta copy pipeline lookup must accept X24_TYPELESS_G8_UINT (Plane 0 depth). */
+    {
+        struct vkd3d_meta_ops meta_ops;
+        struct vkd3d_copy_image_info copy_info;
+        struct vkd3d_format fmt_x24_emulated;
+
+        memset(&meta_ops, 0, sizeof(meta_ops));
+        meta_ops.copy_buffer_image_legacy.vk_pipeline_d24_to_buffer = (VkPipeline)(uintptr_t)0xD241u;
+        meta_ops.copy_buffer_image_legacy.vk_pipeline_d24_1d_to_buffer = (VkPipeline)(uintptr_t)0xD242u;
+        meta_ops.copy_buffer_image_legacy.vk_pipeline_buffer_to_d24 = (VkPipeline)(uintptr_t)0xD243u;
+
+        memset(&fmt_x24_emulated, 0, sizeof(fmt_x24_emulated));
+        fmt_x24_emulated.dxgi_format = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+        fmt_x24_emulated.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        fmt_x24_emulated.vk_aspect_mask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        fmt_x24_emulated.plane_count = 2;
+        fmt_x24_emulated.is_emulated = true;
+
+        CHECK(vkd3d_meta_get_copy_image_to_buffer_pipeline(&meta_ops, &fmt_x24_emulated,
+                VK_IMAGE_VIEW_TYPE_2D, &copy_info, false) == S_OK &&
+                copy_info.vk_pipeline == (VkPipeline)(uintptr_t)0xD241u,
+                "BD-477: emulated X24_TYPELESS_G8_UINT 2D image->buffer copy pipeline must succeed");
+        CHECK(vkd3d_meta_get_copy_image_to_buffer_pipeline(&meta_ops, &fmt_x24_emulated,
+                VK_IMAGE_VIEW_TYPE_1D, &copy_info, false) == S_OK &&
+                copy_info.vk_pipeline == (VkPipeline)(uintptr_t)0xD242u,
+                "BD-477: emulated X24_TYPELESS_G8_UINT 1D image->buffer copy pipeline must succeed");
+        CHECK(vkd3d_meta_get_copy_buffer_to_scratch_pipeline(&meta_ops, &fmt_x24_emulated,
+                &copy_info, false) == S_OK &&
+                copy_info.vk_pipeline == (VkPipeline)(uintptr_t)0xD243u,
+                "BD-477: emulated X24_TYPELESS_G8_UINT buffer->scratch copy pipeline must succeed");
+    }
+
     free(ds_formats);
     free(formats);
     free(device);
