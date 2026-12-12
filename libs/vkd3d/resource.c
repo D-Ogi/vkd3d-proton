@@ -5444,6 +5444,7 @@ static struct vkd3d_view *vkd3d_view_create(enum vkd3d_view_type type)
         view->refcount = 1;
         view->type = type;
         view->cookie = vkd3d_allocate_cookie();
+        view->owned_image = NULL;
     }
     return view;
 }
@@ -5467,6 +5468,8 @@ static void vkd3d_view_destroy(struct vkd3d_view *view, struct d3d12_device *dev
             VK_CALL(vkDestroyBufferView(device->vk_device, view->vk_buffer_view, NULL));
             break;
         case VKD3D_VIEW_TYPE_IMAGE:
+            VK_CALL(vkDestroyImageView(device->vk_device, view->vk_image_view, NULL));
+            break;
         case VKD3D_VIEW_TYPE_BUFFER_RTV:
         case VKD3D_VIEW_TYPE_OWNED_IMAGE:
             VK_CALL(vkDestroyImageView(device->vk_device, view->vk_image_view, NULL));
@@ -6532,6 +6535,8 @@ bool vkd3d_create_owned_image_view(struct d3d12_device *device, enum vkd3d_view_
     object->info.texture.miplevel_idx = 0;
     object->info.texture.layer_idx = 0;
     object->info.texture.layer_count = array_layers;
+    object->info.texture.w_offset = 0;
+    object->info.texture.w_size = 0;
     *view = object;
     return true;
 
