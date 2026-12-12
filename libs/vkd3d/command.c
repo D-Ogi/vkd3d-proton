@@ -4026,7 +4026,7 @@ static uint32_t d3d12_command_list_allocate_meta_image_view(
 
     memset(&image_info, 0, sizeof(image_info));
     image_info.sType = VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT;
-    image_info.layout = vk_image_layout;
+    image_info.layout = vk_view_info.is_zero_fallback ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : vk_image_layout;
     image_info.pView = &vk_view_info.view_desc;
 
     memset(&desc_info, 0, sizeof(desc_info));

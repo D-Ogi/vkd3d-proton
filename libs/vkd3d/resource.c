@@ -6265,6 +6265,272 @@ static bool init_default_texture_view_desc(struct vkd3d_texture_view_desc *desc,
     return true;
 }
 
+HRESULT d3d12_device_init_zero_srv_images(struct d3d12_device *device)
+{
+    int rc;
+
+    memset(&device->zero_srv, 0, sizeof(device->zero_srv));
+    if ((rc = pthread_mutex_init(&device->zero_srv.mutex, NULL)))
+        return hresult_from_errno(rc);
+    device->zero_srv.mutex_initialized = true;
+    return S_OK;
+}
+
+void d3d12_device_destroy_zero_srv_images(struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    unsigned int i;
+
+    for (i = 0; i < VKD3D_ZERO_SRV_IMAGE_COUNT; i++)
+    {
+        struct vkd3d_zero_srv_image *entry = &device->zero_srv.images[i];
+        if (entry->vk_image)
+        {
+            VK_CALL(vkDestroyImage(device->vk_device, entry->vk_image, NULL));
+            entry->vk_image = VK_NULL_HANDLE;
+        }
+        if (entry->allocation.device_allocation.vk_memory)
+            vkd3d_free_memory(device, &device->memory_allocator, &entry->allocation);
+        entry->ready = 0;
+    }
+
+    if (device->zero_srv.mutex_initialized)
+    {
+        pthread_mutex_destroy(&device->zero_srv.mutex);
+        device->zero_srv.mutex_initialized = false;
+    }
+}
+
+static VkImage d3d12_device_get_zero_srv_image(struct d3d12_device *device,
+        enum vkd3d_zero_srv_image_kind kind)
+{
+    static const VkFormat format_list[] =
+    {
+        VK_FORMAT_R32G32B32A32_SFLOAT,
+        VK_FORMAT_R32G32B32A32_UINT,
+        VK_FORMAT_R32G32B32A32_SINT,
+    };
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_zero_srv_image *entry = &device->zero_srv.images[kind];
+    VkMemoryDedicatedRequirements dedicated_requirements;
+    VkMemoryDedicatedAllocateInfo dedicated_info;
+    VkImageMemoryRequirementsInfo2 req_info;
+    struct vkd3d_allocate_memory_info allocate_info;
+    VkImageFormatListCreateInfo format_list_info;
+    VkMemoryRequirements2 memory_requirements;
+    struct vkd3d_memory_allocation allocation;
+    VkBindImageMemoryInfo bind_info;
+    VkImageCreateInfo image_info;
+    VkImage vk_image = VK_NULL_HANDLE;
+    uint32_t layer_count;
+    VkResult vr;
+
+    if (vkd3d_atomic_uint32_load_explicit(&entry->ready, vkd3d_memory_order_acquire))
+        return entry->vk_image;
+
+    if (!device->zero_srv.mutex_initialized)
+        return VK_NULL_HANDLE;
+
+    pthread_mutex_lock(&device->zero_srv.mutex);
+    if (entry->ready)
+    {
+        vk_image = entry->vk_image;
+        pthread_mutex_unlock(&device->zero_srv.mutex);
+        return vk_image;
+    }
+
+    memset(&format_list_info, 0, sizeof(format_list_info));
+    format_list_info.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+    format_list_info.viewFormatCount = ARRAY_SIZE(format_list);
+    format_list_info.pViewFormats = format_list;
+
+    layer_count = (kind == VKD3D_ZERO_SRV_IMAGE_2D) ? 6u : 1u;
+
+    memset(&image_info, 0, sizeof(image_info));
+    image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    image_info.pNext = &format_list_info;
+    image_info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (kind == VKD3D_ZERO_SRV_IMAGE_1D)
+        image_info.imageType = VK_IMAGE_TYPE_1D;
+    else if (kind == VKD3D_ZERO_SRV_IMAGE_2D)
+    {
+        image_info.imageType = VK_IMAGE_TYPE_2D;
+        image_info.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    }
+    else
+        image_info.imageType = VK_IMAGE_TYPE_3D;
+    image_info.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+    image_info.extent.width = 1;
+    image_info.extent.height = 1;
+    image_info.extent.depth = 1;
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = layer_count;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (device->concurrent_queue_family_buffer_count > 1)
+    {
+        image_info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        image_info.queueFamilyIndexCount = device->concurrent_queue_family_buffer_count;
+        image_info.pQueueFamilyIndices = device->concurrent_queue_family_indices_buffer;
+    }
+    else
+    {
+        image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    if ((vr = VK_CALL(vkCreateImage(device->vk_device, &image_info, NULL, &vk_image))) < 0)
+    {
+        WARN("Failed to create zero SRV fallback image (kind %u), vr %d.\n", kind, vr);
+        pthread_mutex_unlock(&device->zero_srv.mutex);
+        return VK_NULL_HANDLE;
+    }
+
+    memset(&req_info, 0, sizeof(req_info));
+    req_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+    req_info.image = vk_image;
+
+    memset(&dedicated_requirements, 0, sizeof(dedicated_requirements));
+    dedicated_requirements.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+
+    memset(&memory_requirements, 0, sizeof(memory_requirements));
+    memory_requirements.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    memory_requirements.pNext = &dedicated_requirements;
+
+    VK_CALL(vkGetImageMemoryRequirements2(device->vk_device, &req_info, &memory_requirements));
+
+    memset(&allocate_info, 0, sizeof(allocate_info));
+    allocate_info.memory_requirements = memory_requirements.memoryRequirements;
+    allocate_info.heap_properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    allocate_info.heap_flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+    allocate_info.vk_memory_priority = vkd3d_convert_to_vk_prio(D3D12_RESIDENCY_PRIORITY_NORMAL);
+
+    if (dedicated_requirements.prefersDedicatedAllocation ||
+            dedicated_requirements.requiresDedicatedAllocation ||
+            vkd3d_allocate_image_memory_prefers_dedicated(device, allocate_info.heap_flags,
+                    &allocate_info.memory_requirements))
+    {
+        memset(&dedicated_info, 0, sizeof(dedicated_info));
+        dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated_info.image = vk_image;
+        allocate_info.pNext = &dedicated_info;
+        allocate_info.flags = VKD3D_ALLOCATION_FLAG_DEDICATED;
+    }
+    else
+    {
+        if (d3d12_device_allow_committed_texture_suballocation(device))
+            allocate_info.flags = VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION;
+        allocate_info.memory_requirements.alignment = max(allocate_info.memory_requirements.alignment,
+                device->device_info.properties2.properties.limits.bufferImageGranularity);
+        allocate_info.memory_requirements.size = align(allocate_info.memory_requirements.size,
+                device->device_info.properties2.properties.limits.bufferImageGranularity);
+    }
+
+    memset(&allocation, 0, sizeof(allocation));
+    if (FAILED(vkd3d_allocate_memory(device, &device->memory_allocator, &allocate_info, &allocation)))
+    {
+        WARN("Failed to allocate memory for zero SRV fallback image (kind %u).\n", kind);
+        VK_CALL(vkDestroyImage(device->vk_device, vk_image, NULL));
+        pthread_mutex_unlock(&device->zero_srv.mutex);
+        return VK_NULL_HANDLE;
+    }
+
+    memset(&bind_info, 0, sizeof(bind_info));
+    bind_info.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+    bind_info.image = vk_image;
+    bind_info.memory = allocation.device_allocation.vk_memory;
+    bind_info.memoryOffset = allocation.offset;
+
+    if ((vr = VK_CALL(vkBindImageMemory2(device->vk_device, 1, &bind_info))) < 0)
+    {
+        WARN("Failed to bind memory for zero SRV fallback image (kind %u), vr %d.\n", kind, vr);
+        vkd3d_free_memory(device, &device->memory_allocator, &allocation);
+        VK_CALL(vkDestroyImage(device->vk_device, vk_image, NULL));
+        pthread_mutex_unlock(&device->zero_srv.mutex);
+        return VK_NULL_HANDLE;
+    }
+
+    vkd3d_memory_transfer_queue_clear_zero_srv_image(&device->memory_transfers, vk_image, layer_count);
+
+    entry->vk_image = vk_image;
+    entry->allocation = allocation;
+    vkd3d_atomic_uint32_store_explicit(&entry->ready, 1, vkd3d_memory_order_release);
+    pthread_mutex_unlock(&device->zero_srv.mutex);
+    return vk_image;
+}
+
+static bool vkd3d_setup_zero_srv_fallback_view(struct d3d12_device *device,
+        const struct vkd3d_texture_view_desc *desc,
+        struct vkd3d_texture_view_create_info *info)
+{
+    enum vkd3d_zero_srv_image_kind kind;
+    uint32_t layer_count;
+    VkImage zero_image;
+    VkFormat vk_format;
+
+    switch (desc->view_type)
+    {
+        case VK_IMAGE_VIEW_TYPE_1D:
+        case VK_IMAGE_VIEW_TYPE_1D_ARRAY:
+            kind = VKD3D_ZERO_SRV_IMAGE_1D;
+            layer_count = 1;
+            break;
+
+        case VK_IMAGE_VIEW_TYPE_2D:
+        case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+            kind = VKD3D_ZERO_SRV_IMAGE_2D;
+            layer_count = 1;
+            break;
+
+        case VK_IMAGE_VIEW_TYPE_CUBE:
+        case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
+            kind = VKD3D_ZERO_SRV_IMAGE_2D;
+            layer_count = 6;
+            break;
+
+        case VK_IMAGE_VIEW_TYPE_3D:
+            kind = VKD3D_ZERO_SRV_IMAGE_3D;
+            layer_count = 1;
+            break;
+
+        default:
+            return false;
+    }
+
+    if (!(zero_image = d3d12_device_get_zero_srv_image(device, kind)))
+        return false;
+
+    if (desc->aspect_mask == VK_IMAGE_ASPECT_STENCIL_BIT || desc->format->type == VKD3D_FORMAT_TYPE_UINT)
+        vk_format = VK_FORMAT_R32G32B32A32_UINT;
+    else if (desc->format->type == VKD3D_FORMAT_TYPE_SINT)
+        vk_format = VK_FORMAT_R32G32B32A32_SINT;
+    else
+        vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
+
+    memset(info, 0, sizeof(*info));
+    info->view_desc.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    info->view_desc.image = zero_image;
+    info->view_desc.viewType = desc->view_type;
+    info->view_desc.format = vk_format;
+    info->view_desc.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+    info->view_desc.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+    info->view_desc.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+    info->view_desc.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+    info->view_desc.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    info->view_desc.subresourceRange.baseMipLevel = 0;
+    info->view_desc.subresourceRange.levelCount = 1;
+    info->view_desc.subresourceRange.baseArrayLayer = 0;
+    info->view_desc.subresourceRange.layerCount = layer_count;
+
+    info->image_usage_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+    info->image_usage_create_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    vk_prepend_struct(&info->view_desc, &info->image_usage_create_info);
+
+    info->is_zero_fallback = true;
+    return true;
+}
+
 bool vkd3d_setup_texture_view(struct d3d12_device *device,
         const struct vkd3d_texture_view_desc *desc,
         struct vkd3d_texture_view_create_info *info)
@@ -6290,20 +6556,32 @@ bool vkd3d_setup_texture_view(struct d3d12_device *device,
     info->view_desc.subresourceRange.layerCount = desc->layer_count;
 
     /* If the clamp is defined such that it would only access mip levels
-     * outside the view range, don't make a view and use a NULL descriptor.
-     * The clamp is absolute, and not affected by the baseMipLevel.
+     * outside the view range, redirect bound texture SRVs to a zero-filled
+     * 1x1 fallback image so SampleCmp* still evaluates ComparisonFunc(ref, 0.0)
+     * instead of hardware short-circuiting a NULL descriptor to 0.0.
      * Guard before vkd3d_float_to_fixed_24_8() so large/non-finite clamps
      * (such as FLT_MAX) do not overflow lroundf() to LONG_MIN on LLP64. */
     if (!isnan(desc->miplevel_clamp) && desc->miplevel_clamp > (float)desc->miplevel_idx)
     {
         const uint32_t max_level = desc->miplevel_idx + desc->miplevel_count - 1;
+        bool clamped_out = false;
 
         if (!isfinite(desc->miplevel_clamp) || desc->miplevel_clamp > (float)(max_level + 1u))
-            return false;
+            clamped_out = true;
+        else
+        {
+            miplevel_clamp_fixed = vkd3d_float_to_fixed_24_8(desc->miplevel_clamp);
+            if (miplevel_clamp_fixed > vkd3d_float_to_fixed_24_8((float)max_level))
+                clamped_out = true;
+        }
 
-        miplevel_clamp_fixed = vkd3d_float_to_fixed_24_8(desc->miplevel_clamp);
-        if (miplevel_clamp_fixed > vkd3d_float_to_fixed_24_8((float)max_level))
+        if (clamped_out)
+        {
+            if (desc->image_usage == VK_IMAGE_USAGE_SAMPLED_BIT &&
+                    vkd3d_setup_zero_srv_fallback_view(device, desc, info))
+                return true;
             return false;
+        }
 
         if (device->device_info.image_view_min_lod_features.minLod)
         {
@@ -6397,6 +6675,7 @@ bool vkd3d_create_texture_view(struct d3d12_device *device, const struct vkd3d_t
     object->info.texture.layer_count = desc->layer_count;
     object->info.texture.w_offset = desc->w_offset;
     object->info.texture.w_size = desc->w_size;
+    object->info.texture.is_zero_fallback = info.is_zero_fallback;
     *view = object;
     return true;
 }
@@ -7897,7 +8176,9 @@ static void vkd3d_create_texture_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
 
     image.sampler = VK_NULL_HANDLE;
     image.imageView = view ? view->vk_image_view : VK_NULL_HANDLE;
-    image.imageLayout = view ? resource->common_layout : VK_IMAGE_LAYOUT_UNDEFINED;
+    image.imageLayout = view ?
+            (view->info.texture.is_zero_fallback ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : resource->common_layout) :
+            VK_IMAGE_LAYOUT_UNDEFINED;
 
     get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
     get_info.pNext = NULL;
@@ -7936,7 +8217,9 @@ static void vkd3d_create_texture_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
         desc_info.data.pImage = &image_info;
         memset(&image_info, 0, sizeof(image_info));
         image_info.sType = VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT;
-        image_info.layout = d3d12_resource_pick_layout(resource, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        image_info.layout = create_info.is_zero_fallback ?
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL :
+                d3d12_resource_pick_layout(resource, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         image_info.pView = &create_info.view_desc;
     }
 
@@ -7974,7 +8257,9 @@ static void vkd3d_create_texture_srv(vkd3d_cpu_descriptor_va_t desc_va,
 
     descriptor_info.image.sampler = VK_NULL_HANDLE;
     descriptor_info.image.imageView = view ? view->vk_image_view : VK_NULL_HANDLE;
-    descriptor_info.image.imageLayout = view ? resource->common_layout : VK_IMAGE_LAYOUT_UNDEFINED;
+    descriptor_info.image.imageLayout = view ?
+            (view->info.texture.is_zero_fallback ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : resource->common_layout) :
+            VK_IMAGE_LAYOUT_UNDEFINED;
 
     info_index = vkd3d_bindless_state_find_set_info_index_fast(device,
             VKD3D_BINDLESS_STATE_INFO_INDEX_MUTABLE_SPLIT_TYPED,
