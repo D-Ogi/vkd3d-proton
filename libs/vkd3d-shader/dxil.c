@@ -1494,6 +1494,19 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
         dxil_spv_converter_set_can_feed_rasterizer(converter,
             compiler_args->last_pre_rasterization ? DXIL_SPV_TRUE : DXIL_SPV_FALSE);
 
+        if (compiler_args->mirror_position_output_location)
+        {
+            static const dxil_spv_option_mirror_position_output_location mirror = {
+                { DXIL_SPV_OPTION_MIRROR_POSITION_OUTPUT_LOCATION }, DXIL_SPV_TRUE,
+            };
+
+            if (dxil_spv_converter_add_option(converter, &mirror.base) != DXIL_SPV_SUCCESS)
+            {
+                ERR("dxil-spirv does not support MIRROR_POSITION_OUTPUT_LOCATION.\n");
+                return VKD3D_ERROR_NOT_IMPLEMENTED;
+            }
+        }
+
         if (compiler_args->multiview.enable)
         {
             struct dxil_spv_option_view_instancing helper = {{ DXIL_SPV_OPTION_VIEW_INSTANCING }};

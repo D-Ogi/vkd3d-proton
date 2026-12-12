@@ -3283,6 +3283,8 @@ static void d3d12_pipeline_state_init_compile_arguments(struct d3d12_pipeline_st
         const VkShaderStageFlags active_pre_raster = state->graphics.stage_flags & ~VK_SHADER_STAGE_FRAGMENT_BIT;
         compile_arguments->last_pre_rasterization =
                 (active_pre_raster & ~(stage | (stage - 1))) == 0;
+        compile_arguments->mirror_position_output_location =
+                !!(state->graphics.cached_desc.position_mirror_stages & stage);
     }
 
     if (stage != VK_SHADER_STAGE_COMPUTE_BIT &&
@@ -5569,7 +5571,8 @@ bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
 
                         if (candidate->stream_index != in_element->stream_index ||
                                 candidate->register_index != in_element->register_index ||
-                                candidate->sysval_semantic != VKD3D_SV_NONE)
+                                (candidate->sysval_semantic != VKD3D_SV_NONE &&
+                                candidate->sysval_semantic != VKD3D_SV_POSITION))
                             continue;
                         if ((candidate->mask & 0xf) == in_mask)
                         {
@@ -5590,6 +5593,8 @@ bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
                 }
                 else
                 {
+                    bool allow_position_sysval = input_stage != VK_SHADER_STAGE_FRAGMENT_BIT;
+
                     for (j = 0; j < out_sig->element_count; j++)
                     {
                         const struct vkd3d_shader_signature_element *candidate = &out_sig->elements[j];
@@ -5597,7 +5602,8 @@ bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
 
                         if (candidate->stream_index != in_element->stream_index ||
                                 candidate->register_index != in_element->register_index ||
-                                candidate->sysval_semantic != VKD3D_SV_NONE)
+                                (candidate->sysval_semantic != VKD3D_SV_NONE &&
+                                !(allow_position_sysval && candidate->sysval_semantic == VKD3D_SV_POSITION)))
                             continue;
                         if (in_mask && !(cand_mask & in_mask))
                             continue;
@@ -5676,7 +5682,9 @@ bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
 
                     if (candidate->stream_index == out_element->stream_index &&
                             candidate->register_index == out_element->register_index &&
-                            candidate->sysval_semantic == out_element->sysval_semantic &&
+                            (candidate->sysval_semantic == out_element->sysval_semantic ||
+                            (out_element->sysval_semantic == VKD3D_SV_POSITION &&
+                            candidate->sysval_semantic == VKD3D_SV_NONE)) &&
                             (candidate->mask & 0xf) == (out_element->mask & 0xf))
                     {
                         found = true;
@@ -5696,6 +5704,43 @@ bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
     }
 
     return true;
+}
+
+bool vkd3d_shader_stage_needs_position_location_mirror(VkShaderStageFlagBits output_stage,
+        const struct vkd3d_shader_signature *out_sig,
+        VkShaderStageFlagBits input_stage,
+        const struct vkd3d_shader_signature *in_sig)
+{
+    unsigned int i, j;
+
+    if (!out_sig || !in_sig ||
+            input_stage == VK_SHADER_STAGE_FRAGMENT_BIT ||
+            output_stage == VK_SHADER_STAGE_FRAGMENT_BIT ||
+            output_stage == VK_SHADER_STAGE_MESH_BIT_EXT)
+        return false;
+
+    for (i = 0; i < in_sig->element_count; i++)
+    {
+        const struct vkd3d_shader_signature_element *in_element = &in_sig->elements[i];
+        unsigned int in_mask = in_element->mask & 0xf;
+
+        if (in_element->sysval_semantic != VKD3D_SV_NONE)
+            continue;
+
+        for (j = 0; j < out_sig->element_count; j++)
+        {
+            const struct vkd3d_shader_signature_element *out_element = &out_sig->elements[j];
+
+            if (out_element->sysval_semantic != VKD3D_SV_POSITION ||
+                    out_element->stream_index != in_element->stream_index ||
+                    out_element->register_index != in_element->register_index)
+                continue;
+            if (!in_mask || (in_mask & out_element->mask & 0xf))
+                return true;
+        }
+    }
+
+    return false;
 }
 
 static bool vkd3d_validate_mesh_shader_io_signatures(const struct vkd3d_shader_signature *vert_sig,
@@ -6434,12 +6479,18 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
             {
                 /* Independent fragment libraries have no producer yet. The
                  * final linked pipeline validates their real stage interface. */
-                if (!(standalone_pixel && curr_stage == VK_SHADER_STAGE_FRAGMENT_BIT) &&
-                        !vkd3d_validate_shader_io_signatures(prev_stage,
-                        &io_output_signature, curr_stage, &io_input_signature))
+                if (!(standalone_pixel && curr_stage == VK_SHADER_STAGE_FRAGMENT_BIT))
                 {
-                    hr = E_INVALIDARG;
-                    goto fail;
+                    if (!vkd3d_validate_shader_io_signatures(prev_stage,
+                            &io_output_signature, curr_stage, &io_input_signature))
+                    {
+                        hr = E_INVALIDARG;
+                        goto fail;
+                    }
+
+                    if (vkd3d_shader_stage_needs_position_location_mirror(prev_stage,
+                            &io_output_signature, curr_stage, &io_input_signature))
+                        graphics->cached_desc.position_mirror_stages |= prev_stage;
                 }
             }
         }

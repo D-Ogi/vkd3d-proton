@@ -661,6 +661,7 @@ struct vkd3d_shader_compile_arguments
     uint32_t nv_shader_extn_uav_space;
 
     bool last_pre_rasterization;
+    bool mirror_position_output_location;
 
     struct
     {

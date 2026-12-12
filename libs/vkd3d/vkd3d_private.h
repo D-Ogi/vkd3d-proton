@@ -2383,6 +2383,7 @@ struct d3d12_graphics_pipeline_state_cached_desc
     VkShaderStageFlagBits bytecode_stages[VKD3D_MAX_SHADER_STAGES];
     uint32_t bytecode_duped_mask;
     uint32_t patch_location_offset;
+    VkShaderStageFlags position_mirror_stages;
 };
 
 struct d3d12_graphics_pipeline_state
@@ -2723,6 +2724,9 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
         const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
         uint32_t *dynamic_state_flags);
 bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
+        const struct vkd3d_shader_signature *out_sig, VkShaderStageFlagBits input_stage,
+        const struct vkd3d_shader_signature *in_sig);
+bool vkd3d_shader_stage_needs_position_location_mirror(VkShaderStageFlagBits output_stage,
         const struct vkd3d_shader_signature *out_sig, VkShaderStageFlagBits input_stage,
         const struct vkd3d_shader_signature *in_sig);
 
