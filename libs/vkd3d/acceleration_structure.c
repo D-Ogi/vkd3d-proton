@@ -545,6 +545,49 @@ void vkd3d_acceleration_structure_write_postbuild_info(
         vk_query_type = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR;
         type_index = VKD3D_QUERY_TYPE_INDEX_RT_SERIALIZE_SIZE;
     }
+    else if (desc->InfoType == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_TOOLS_VISUALIZATION)
+    {
+        if (list->device->rtas_tools_vis_procs.cmd_write_size)
+        {
+            VkMemoryBarrier2 vis_barrier;
+            VkDependencyInfo dep_info;
+
+            memset(&vis_barrier, 0, sizeof(vis_barrier));
+            vis_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            vis_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+            vis_barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                    VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            vis_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+            vis_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                    VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+            memset(&dep_info, 0, sizeof(dep_info));
+            dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_info.memoryBarrierCount = 1;
+            dep_info.pMemoryBarriers = &vis_barrier;
+            VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+
+            d3d12_command_list_invalidate_current_pipeline(list, true);
+            list->device->rtas_tools_vis_procs.cmd_write_size(
+                    list->cmd.vk_command_buffer, vk_acceleration_structure, desc->DestBuffer);
+
+            memset(&vis_barrier, 0, sizeof(vis_barrier));
+            vis_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            vis_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+            vis_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            vis_barrier.dstStageMask = vk_queue_shader_stages(list->device, list->vk_queue_flags) |
+                    VK_PIPELINE_STAGE_2_COPY_BIT;
+            vis_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                    VK_ACCESS_2_TRANSFER_READ_BIT;
+            VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+            return;
+        }
+        FIXME("TOOLS_VISUALIZATION postbuild requires %s.\n", BC250_RTAS_TOOLS_VISUALIZATION_QUERY_NAME);
+        VK_CALL(vkCmdFillBuffer(list->cmd.vk_command_buffer, vk_buffer, offset,
+                sizeof(uint64_t), 0));
+        return;
+    }
     else
     {
         FIXME("Unsupported InfoType %u.\n", desc->InfoType);
@@ -730,6 +773,49 @@ void vkd3d_acceleration_structure_copy(
         serialize_info.dst.deviceAddress = dst;
         serialize_info.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_SERIALIZE_KHR;
         VK_CALL(vkCmdCopyAccelerationStructureToMemoryKHR(list->cmd.vk_command_buffer, &serialize_info));
+        return;
+    }
+
+    if (mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_VISUALIZATION_DECODE_FOR_TOOLS)
+    {
+        /* Destination is a UAV buffer holding D3D12 visualization decode output, not an AS. */
+        if (list->device->rtas_tools_vis_procs.cmd_copy)
+        {
+            VkMemoryBarrier2 vis_barrier;
+            VkDependencyInfo dep_info;
+
+            memset(&vis_barrier, 0, sizeof(vis_barrier));
+            vis_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            vis_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+            vis_barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                    VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            vis_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+            vis_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                    VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+            memset(&dep_info, 0, sizeof(dep_info));
+            dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_info.memoryBarrierCount = 1;
+            dep_info.pMemoryBarriers = &vis_barrier;
+            VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+
+            d3d12_command_list_invalidate_current_pipeline(list, true);
+            list->device->rtas_tools_vis_procs.cmd_copy(list->cmd.vk_command_buffer, src_as, dst);
+
+            memset(&vis_barrier, 0, sizeof(vis_barrier));
+            vis_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            vis_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+            vis_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            vis_barrier.dstStageMask = vk_queue_shader_stages(list->device, list->vk_queue_flags) |
+                    VK_PIPELINE_STAGE_2_COPY_BIT;
+            vis_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                    VK_ACCESS_2_TRANSFER_READ_BIT;
+            VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+            return;
+        }
+        FIXME("VISUALIZATION_DECODE_FOR_TOOLS copy requires %s.\n", BC250_RTAS_TOOLS_VISUALIZATION_QUERY_NAME);
         return;
     }
 

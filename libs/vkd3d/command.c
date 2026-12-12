@@ -25018,9 +25018,11 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyRaytracingAccelerationStruc
     d3d12_command_list_end_current_render_pass(list, true);
     d3d12_command_list_end_transfer_batch(list, false);
 
-    if (VKD3D_CONFIG_FLAG_IS_SET(EXTRA_RTAS_SYNC) && list->rtas_batch.pending_rtas_work)
+    if ((VKD3D_CONFIG_FLAG_IS_SET(EXTRA_RTAS_SYNC) ||
+            mode == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_VISUALIZATION_DECODE_FOR_TOOLS) &&
+            list->rtas_batch.pending_rtas_work)
     {
-        /* Speculate that application forgot a barrier before compaction. */
+        /* Ensure pending AS builds are flushed before visualization decode or speculated compaction. */
         d3d12_command_list_flush_rtas_batch(list);
         d3d12_command_list_flush_rtas_barrier(list);
     }

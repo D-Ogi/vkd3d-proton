@@ -6829,6 +6829,26 @@ int vkd3d_nv_shader_init(struct d3d12_device *device);
 void vkd3d_nv_shader_cleanup(struct d3d12_device *device);
 struct vkd3d_nv_shader_extn d3d12_device_get_nv_shader_extn(struct d3d12_device *device);
 
+/* RTAS tools visualization query ABI shared with hosted RADV ICD. */
+#define BC250_RTAS_TOOLS_VISUALIZATION_ABI_VERSION 1u
+#define BC250_RTAS_TOOLS_VISUALIZATION_QUERY_NAME "bc250GetRtasToolsVisualizationProcs"
+
+typedef void (VKAPI_PTR *PFN_bc250CmdWriteRtasToolsVisualizationSize)(
+        VkCommandBuffer commandBuffer, VkAccelerationStructureKHR accelerationStructure, VkDeviceAddress dstAddress);
+typedef void (VKAPI_PTR *PFN_bc250CmdCopyRtasToolsVisualization)(
+        VkCommandBuffer commandBuffer, VkAccelerationStructureKHR accelerationStructure, VkDeviceAddress dstAddress);
+
+typedef struct Bc250RtasToolsVisualizationProcs
+{
+    uint32_t abi_version;
+    uint32_t reserved;
+    PFN_bc250CmdWriteRtasToolsVisualizationSize cmd_write_size;
+    PFN_bc250CmdCopyRtasToolsVisualization cmd_copy;
+} Bc250RtasToolsVisualizationProcs;
+
+typedef VkBool32 (VKAPI_PTR *PFN_bc250GetRtasToolsVisualizationProcs)(
+        VkDevice device, Bc250RtasToolsVisualizationProcs *out_procs);
+
 struct d3d12_device
 {
     d3d12_device_iface ID3D12Device_iface;
@@ -6843,6 +6863,7 @@ struct d3d12_device
     bool bc250_predicated_transfers_supported;
     /* V16 1.12: the hosted ICD's bc250GetImageSurface, or NULL (vkd3d_bc250_surface.h). */
     PFN_bc250_get_image_surface bc250_get_image_surface;
+    Bc250RtasToolsVisualizationProcs rtas_tools_vis_procs;
     LONG refcount;
 
     VkDevice vk_device;

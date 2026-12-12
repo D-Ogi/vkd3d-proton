@@ -11271,6 +11271,22 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device->bc250_get_image_surface = (PFN_bc250_get_image_surface)
             instance->vk_global_procs.vkGetInstanceProcAddr(VK_NULL_HANDLE, BC250_IMAGE_SURFACE_QUERY_NAME);
 
+    {
+        PFN_bc250GetRtasToolsVisualizationProcs query = (PFN_bc250GetRtasToolsVisualizationProcs)
+                instance->vk_global_procs.vkGetInstanceProcAddr(VK_NULL_HANDLE,
+                BC250_RTAS_TOOLS_VISUALIZATION_QUERY_NAME);
+        Bc250RtasToolsVisualizationProcs procs;
+
+        memset(&procs, 0, sizeof(procs));
+        procs.abi_version = BC250_RTAS_TOOLS_VISUALIZATION_ABI_VERSION;
+        if (query && query(device->vk_device, &procs) == VK_TRUE &&
+                procs.abi_version == BC250_RTAS_TOOLS_VISUALIZATION_ABI_VERSION &&
+                procs.cmd_write_size && procs.cmd_copy)
+        {
+            device->rtas_tools_vis_procs = procs;
+        }
+    }
+
     if (FAILED(hr = vkd3d_private_store_init(&device->private_store)))
         goto out_free_vk_resources;
 
