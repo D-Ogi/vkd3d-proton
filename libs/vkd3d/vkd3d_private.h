@@ -4201,7 +4201,7 @@ void d3d12_command_list_register_clear_uav_pending(
 
 bool d3d12_command_list_compute_clear_uav_waw_barrier(
         struct d3d12_command_list_clear_uav_tracking *tracking, struct d3d12_resource *resource,
-        VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access,
+        VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access, VkPipelineStageFlags2 shader_stages,
         VkMemoryBarrier2 *vk_barrier, VkImageMemoryBarrier2 *vk_image_barrier, bool *is_image_barrier);
 
 enum vkd3d_placed_footprint_copy_mode

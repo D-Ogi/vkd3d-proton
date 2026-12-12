@@ -11948,6 +11948,14 @@ bool vkd3d_plan_placed_footprint_copy(
     src_rows_per_slice = ((uint64_t)src_fp->Footprint.Height + src_format->block_height - 1) / src_format->block_height;
     dst_rows_per_slice = ((uint64_t)dst_fp->Footprint.Height + dst_format->block_height - 1) / dst_format->block_height;
 
+    if (copy_depth > 1)
+    {
+        if (!vkd3d_u64_add_checked(src_y_blk, copy_blocks_y, &tmp) || tmp > src_rows_per_slice)
+            return false;
+        if (!vkd3d_u64_add_checked(dst_y_blk, copy_blocks_y, &tmp) || tmp > dst_rows_per_slice)
+            return false;
+    }
+
     if (!vkd3d_u64_mul_checked(src_rows_per_slice, src_row_pitch, &src_slice_pitch))
         return false;
     if (!vkd3d_u64_mul_checked(dst_rows_per_slice, dst_row_pitch, &dst_slice_pitch))
@@ -18804,7 +18812,7 @@ void d3d12_command_list_consume_clear_uav_barrier_batch(struct d3d12_command_lis
 
 bool d3d12_command_list_compute_clear_uav_waw_barrier(
         struct d3d12_command_list_clear_uav_tracking *tracking, struct d3d12_resource *resource,
-        VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access,
+        VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access, VkPipelineStageFlags2 shader_stages,
         VkMemoryBarrier2 *vk_barrier, VkImageMemoryBarrier2 *vk_image_barrier, bool *is_image_barrier)
 {
     unsigned int i, j;
@@ -18827,8 +18835,10 @@ bool d3d12_command_list_compute_clear_uav_waw_barrier(
             vk_barrier->srcStageMask |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             vk_barrier->srcAccessMask |= VK_ACCESS_2_SHADER_WRITE_BIT;
         }
-        vk_barrier->dstStageMask = dst_stages;
-        vk_barrier->dstAccessMask = dst_access;
+        /* Flushing has_global_barrier resets pending clears for all other resources too,
+         * so preserve full shader visibility matching consume_clear_uav_global_barrier(). */
+        vk_barrier->dstStageMask = dst_stages | shader_stages;
+        vk_barrier->dstAccessMask = dst_access | VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
 
         tracking->num_pending_image_clears = 0;
         tracking->has_clear_command = false;
@@ -18862,8 +18872,7 @@ bool d3d12_command_list_compute_clear_uav_waw_barrier(
             vk_image_barrier->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             vk_image_barrier->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             vk_image_barrier->image = resource->res.vk_image;
-            vk_image_barrier->subresourceRange.aspectMask = resource->format ?
-                    resource->format->vk_aspect_mask : VK_IMAGE_ASPECT_COLOR_BIT;
+            vk_image_barrier->subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             vk_image_barrier->subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
             vk_image_barrier->subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
 
@@ -18891,13 +18900,16 @@ static void d3d12_command_list_flush_pending_clear_uav_for_clear(struct d3d12_co
         struct d3d12_resource *resource, VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    VkPipelineStageFlags2 shader_stages;
     VkImageMemoryBarrier2 vk_image_barrier;
     VkMemoryBarrier2 vk_barrier;
     VkDependencyInfo dep_info;
     bool is_image_barrier;
 
+    shader_stages = vk_queue_shader_stages(list->device, list->vk_queue_flags);
+
     if (!d3d12_command_list_compute_clear_uav_waw_barrier(&list->cmd.clear_uav, resource,
-            dst_stages, dst_access, &vk_barrier, &vk_image_barrier, &is_image_barrier))
+            dst_stages, dst_access, shader_stages, &vk_barrier, &vk_image_barrier, &is_image_barrier))
         return;
 
     memset(&dep_info, 0, sizeof(dep_info));

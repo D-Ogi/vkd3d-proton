@@ -771,6 +771,8 @@ static void test_clear_uav_waw_barrier(void)
     struct vkd3d_format color_fmt;
     struct d3d12_resource img_a, img_b, buf_a;
     struct d3d12_resource extra_imgs[VKD3D_CLEAR_UAV_TRACKING_MAX_CLEARS + 1];
+    VkPipelineStageFlags2 shader_stages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     VkMemoryBarrier2 mem_barrier;
     VkImageMemoryBarrier2 img_barrier;
     bool is_image = false;
@@ -778,8 +780,8 @@ static void test_clear_uav_waw_barrier(void)
     unsigned int i;
 
     memset(&color_fmt, 0, sizeof(color_fmt));
-    color_fmt.dxgi_format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    color_fmt.vk_aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+    color_fmt.dxgi_format = DXGI_FORMAT_NV12;
+    color_fmt.vk_aspect_mask = VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT;
 
     memset(&img_a, 0, sizeof(img_a));
     img_a.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -799,14 +801,14 @@ static void test_clear_uav_waw_barrier(void)
     buf_a.desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     buf_a.res.vk_buffer = (VkBuffer)(uintptr_t)0xB001;
 
-    /* 1. Builtin clear -> compute clear on same image must emit image WAW barrier. */
+    /* 1. Builtin clear -> compute clear on same image must emit image WAW barrier with COLOR aspect. */
     memset(&tracking, 0, sizeof(tracking));
     d3d12_command_list_register_clear_uav_pending(&tracking, &img_a, true);
     CHECK(tracking.num_pending_image_clears == 1 && tracking.has_clear_command && !tracking.has_shader_command,
             "pending builtin image clear must be tracked");
 
     need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_a,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, shader_stages,
             &mem_barrier, &img_barrier, &is_image);
     CHECK(need_barrier && is_image, "builtin->compute on same image must emit per-image barrier");
     CHECK(img_barrier.image == img_a.res.vk_image &&
@@ -814,6 +816,7 @@ static void test_clear_uav_waw_barrier(void)
             img_barrier.srcAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT &&
             img_barrier.dstStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT &&
             img_barrier.dstAccessMask == VK_ACCESS_2_SHADER_WRITE_BIT &&
+            img_barrier.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
             img_barrier.subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS &&
             img_barrier.subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS,
             "builtin->compute barrier masks/range mismatch");
@@ -823,19 +826,20 @@ static void test_clear_uav_waw_barrier(void)
     /* 2. Compute clear -> builtin clear on same image must also synchronize. */
     d3d12_command_list_register_clear_uav_pending(&tracking, &img_a, false);
     need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_a,
-            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, shader_stages,
             &mem_barrier, &img_barrier, &is_image);
     CHECK(need_barrier && is_image &&
             img_barrier.srcStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT &&
             img_barrier.srcAccessMask == VK_ACCESS_2_SHADER_WRITE_BIT &&
             img_barrier.dstStageMask == VK_PIPELINE_STAGE_2_CLEAR_BIT &&
-            img_barrier.dstAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            img_barrier.dstAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT &&
+            img_barrier.subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT,
             "compute->builtin on same image must emit per-image WAW barrier");
 
     /* 3. Disjoint image must NOT flush or stall. */
     d3d12_command_list_register_clear_uav_pending(&tracking, &img_a, true);
     need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_b,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, shader_stages,
             &mem_barrier, &img_barrier, &is_image);
     CHECK(!need_barrier && tracking.num_pending_image_clears == 1,
             "disjoint image clear must not emit barrier or drop pending img_a");
@@ -845,25 +849,26 @@ static void test_clear_uav_waw_barrier(void)
     CHECK(tracking.num_pending_image_clears == 2 && tracking.has_clear_command && tracking.has_shader_command,
             "tracking both builtin and compute clears must set both flags");
     need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_a,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, shader_stages,
             &mem_barrier, &img_barrier, &is_image);
     CHECK(need_barrier && is_image && img_barrier.image == img_a.res.vk_image &&
             tracking.num_pending_image_clears == 1 && !tracking.has_clear_command && tracking.has_shader_command,
             "consuming img_a must recompute remaining flags from img_b");
 
-    /* 5. Buffer clear sets global barrier and flushes subsequent image or buffer clears. */
+    /* 5. Buffer clear sets global barrier and flushes while preserving full shader visibility. */
     d3d12_command_list_register_clear_uav_pending(&tracking, &buf_a, false);
     CHECK(tracking.has_global_barrier, "buffer clear must set has_global_barrier");
     need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_a,
-            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, shader_stages,
             &mem_barrier, &img_barrier, &is_image);
     CHECK(need_barrier && !is_image &&
             mem_barrier.srcStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT &&
             mem_barrier.srcAccessMask == VK_ACCESS_2_SHADER_WRITE_BIT &&
-            mem_barrier.dstStageMask == VK_PIPELINE_STAGE_2_CLEAR_BIT &&
-            mem_barrier.dstAccessMask == VK_ACCESS_2_TRANSFER_WRITE_BIT &&
+            mem_barrier.dstStageMask == (VK_PIPELINE_STAGE_2_CLEAR_BIT | shader_stages) &&
+            mem_barrier.dstAccessMask == (VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT) &&
             !tracking.has_global_barrier && tracking.num_pending_image_clears == 0,
-            "global barrier flush must emit VkMemoryBarrier2 and reset tracking");
+            "global barrier flush must preserve shader stages and SHADER_READ|WRITE visibility");
 
     /* 6. Overflowing per-image tracking array must escalate to global barrier cleanly. */
     for (i = 0; i < ARRAY_SIZE(extra_imgs); i++)
@@ -879,12 +884,14 @@ static void test_clear_uav_waw_barrier(void)
     CHECK(tracking.has_global_barrier && tracking.has_clear_command && tracking.has_shader_command,
             "exceeding tracked image limit must escalate to global barrier");
     need_barrier = d3d12_command_list_compute_clear_uav_waw_barrier(&tracking, &img_b,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, shader_stages,
             &mem_barrier, &img_barrier, &is_image);
     CHECK(need_barrier && !is_image &&
             mem_barrier.srcStageMask == (VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) &&
-            mem_barrier.srcAccessMask == (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT),
-            "escalated global barrier must include both CLEAR and COMPUTE source stages");
+            mem_barrier.srcAccessMask == (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT) &&
+            mem_barrier.dstStageMask == (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | shader_stages) &&
+            mem_barrier.dstAccessMask == (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT),
+            "escalated global barrier must include both CLEAR/COMPUTE sources and full shader dst visibility");
 }
 
 static void test_placed_footprint_copy_plan(void)
@@ -1064,6 +1071,23 @@ static void test_placed_footprint_copy_plan(void)
     dst_fp.Offset = UINT64_MAX - 16;
     CHECK(!vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_r8g8, UINT64_MAX, 0, 1, 0,
             &src_fp, &fmt_r8g8, 2048, NULL, &plan), "uint64 offset overflow must be rejected");
+
+    /* 8. Negative 3D slice overlap controls: y_blk + copy_blocks_y > rows_per_slice when copy_depth > 1. */
+    src_fp.Offset = 0;
+    src_fp.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    src_fp.Footprint.Width = 64;
+    src_fp.Footprint.Height = 4;
+    src_fp.Footprint.Depth = 4;
+    src_fp.Footprint.RowPitch = 256;
+    dst_fp = src_fp;
+    box.left = 0; box.right = 64; box.top = 2; box.bottom = 5; box.front = 0; box.back = 2;
+    CHECK(!vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_rgba8, 16384, 0, 0, 0,
+            &src_fp, &fmt_rgba8, 16384, &box, &plan),
+            "3D copy with src_y + copy_h > src_rows_per_slice must be rejected");
+    box.top = 0; box.bottom = 3;
+    CHECK(!vkd3d_plan_placed_footprint_copy(&dst_fp, &fmt_rgba8, 16384, 0, 2, 0,
+            &src_fp, &fmt_rgba8, 16384, &box, &plan),
+            "3D copy with dst_y + copy_h > dst_rows_per_slice must be rejected");
 }
 
 static void test_d24_copy_view_type(void)
