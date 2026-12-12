@@ -514,7 +514,7 @@ static void test_multistream_gs_compile(const char *name, const void *bytecode, 
 
 static void test_uav_resinfo_compile(const char *name, const void *bytecode, size_t size,
         unsigned int uav_count, const uint32_t *uav_flags, bool has_cbv0, bool has_srv0,
-        bool expect_u32_one, bool expect_select)
+        bool expect_u32_one, bool expect_select, bool expect_bound_check)
 {
     struct vkd3d_shader_resource_binding bindings[16];
     struct vkd3d_shader_interface_info iface = { 0 };
@@ -525,7 +525,7 @@ static void test_uav_resinfo_compile(const char *name, const void *bytecode, siz
     size_t word_count, off;
     uint32_t undef_ids[64];
     unsigned int undef_count = 0, binding_count = 0, i, j;
-    bool saw_u32_one = false, saw_select = false, saw_undef_in_construct = false;
+    bool saw_u32_one = false, saw_select = false, saw_inot_equal = false, saw_undef_in_construct = false;
     uint32_t u32_type_id = 0;
     int ret;
 
@@ -598,6 +598,8 @@ static void test_uav_resinfo_compile(const char *name, const void *bytecode, siz
             undef_ids[undef_count++] = words[off + 2];
         else if (op == SpvOpSelect)
             saw_select = true;
+        else if (op == SpvOpINotEqual)
+            saw_inot_equal = true;
         else if (op == SpvOpCompositeConstruct && len >= 4)
         {
             for (i = 3; i < len; i++)
@@ -611,6 +613,9 @@ static void test_uav_resinfo_compile(const char *name, const void *bytecode, siz
     CHECK(!saw_undef_in_construct, "%s: OpCompositeConstruct padded with OpUndef instead of 0", name);
     if (expect_u32_one)
         CHECK(saw_u32_one, "%s: missing uint32 constant 1 for texture UAV .w", name);
+    if (expect_bound_check)
+        CHECK(saw_inot_equal && saw_select,
+                "%s: missing OpINotEqual + OpSelect for unbound texture UAV .w check", name);
     if (expect_select)
         CHECK(saw_select, "%s: missing OpSelect for non-zero UAV mipLevel bounds check", name);
 
@@ -1317,6 +1322,274 @@ static void test_emulated_d24_upload_precision(void)
             fma_mismatches);
 }
 
+static void test_s5x_double_dtoi_dfma(void)
+{
+    struct vkd3d_shader_resource_binding binding;
+    struct vkd3d_shader_interface_info iface;
+    struct vkd3d_shader_compile_arguments args;
+    struct vkd3d_shader_code in = { cs_s5x_double_dxil_code, sizeof(cs_s5x_double_dxil_code) };
+    struct vkd3d_shader_code out;
+    const uint32_t *words;
+    size_t word_count, off;
+    uint32_t nocontract_ids[64];
+    unsigned int nocontract_count = 0, i;
+    unsigned int fma_count = 0, fma_nocontract = 0;
+    unsigned int ford_eq_count = 0, select_count = 0, nclamp_count = 0;
+    unsigned int ftos_count = 0, ftou_count = 0;
+    int ret;
+
+    memset(&binding, 0, sizeof(binding));
+    binding.type = VKD3D_SHADER_DESCRIPTOR_TYPE_UAV;
+    binding.register_space = 0;
+    binding.register_index = 0;
+    binding.register_count = 1;
+    binding.shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    binding.flags = VKD3D_SHADER_BINDING_FLAG_BUFFER;
+    binding.binding.set = 0;
+    binding.binding.binding = 0;
+
+    memset(&iface, 0, sizeof(iface));
+    iface.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    iface.bindings = &binding;
+    iface.binding_count = 1;
+
+    memset(&args, 0, sizeof(args));
+    args.target = VKD3D_SHADER_TARGET_SPIRV_VULKAN_1_0;
+    memset(&out, 0, sizeof(out));
+
+    ret = vkd3d_shader_compile_dxbc(&in, &out, NULL, 0, &iface, &args);
+    CHECK(ret == VKD3D_OK, "cs_s5x_double: compile failed with %d", ret);
+    if (ret != VKD3D_OK)
+        return;
+
+    words = out.code;
+    word_count = out.size / sizeof(uint32_t);
+    off = 5;
+    while (off < word_count)
+    {
+        uint32_t hdr = words[off];
+        uint32_t op = hdr & SpvOpCodeMask;
+        uint32_t len = hdr >> SpvWordCountShift;
+        if (!len || off + len > word_count)
+            break;
+
+        if (op == SpvOpDecorate && len >= 3 && words[off + 2] == SpvDecorationNoContraction)
+        {
+            if (nocontract_count < ARRAY_SIZE(nocontract_ids))
+                nocontract_ids[nocontract_count++] = words[off + 1];
+        }
+        else if (op == SpvOpExtInst && len >= 5)
+        {
+            uint32_t ext_op = words[off + 4];
+            /* GLSLstd450Fma = 50, GLSLstd450NClamp = 81 */
+            if (ext_op == 50u)
+            {
+                fma_count++;
+                for (i = 0; i < nocontract_count; i++)
+                {
+                    if (nocontract_ids[i] == words[off + 2])
+                    {
+                        fma_nocontract++;
+                        break;
+                    }
+                }
+            }
+            else if (ext_op == 81u)
+            {
+                nclamp_count++;
+            }
+        }
+        else if (op == SpvOpFOrdEqual)
+            ford_eq_count++;
+        else if (op == SpvOpSelect)
+            select_count++;
+        else if (op == SpvOpConvertFToS)
+            ftos_count++;
+        else if (op == SpvOpConvertFToU)
+            ftou_count++;
+
+        off += len;
+    }
+
+    CHECK(fma_count >= 1 && fma_nocontract == fma_count,
+            "cs_s5x_double: dfma GLSLstd450Fma must always carry NoContraction (%u/%u)",
+            fma_nocontract, fma_count);
+    CHECK(ftos_count >= 1 && ftou_count >= 1,
+            "cs_s5x_double: expected both ConvertFToS (dtoi) and ConvertFToU (dtou)");
+    CHECK(ford_eq_count >= 2 && select_count >= 2 && nclamp_count >= 2,
+            "cs_s5x_double: expected OpFOrdEqual + OpSelect NaN->0 before NClamp for dtoi/dtou (eq=%u sel=%u nclamp=%u)",
+            ford_eq_count, select_count, nclamp_count);
+
+    maybe_dump_spirv("cs_s5x_double", &out);
+    vkd3d_shader_free_shader_code(&out);
+}
+
+static void test_s5x_cycle_counter_one(const char *name, const void *bytecode, size_t size)
+{
+    struct vkd3d_shader_resource_binding binding;
+    struct vkd3d_shader_interface_info iface;
+    struct vkd3d_shader_compile_arguments args;
+    struct vkd3d_shader_code in = { bytecode, size };
+    struct vkd3d_shader_code out;
+    const uint32_t *words;
+    size_t word_count, off;
+    uint32_t u32_type_id = 0, uvec2_type_id = 0, subgroup_scope_id = 0;
+    bool saw_ext = false, saw_cap = false, saw_read_clock = false;
+    bool clock_type_ok = false, clock_scope_ok = false;
+    int ret;
+
+    memset(&binding, 0, sizeof(binding));
+    binding.type = VKD3D_SHADER_DESCRIPTOR_TYPE_UAV;
+    binding.register_space = 0;
+    binding.register_index = 0;
+    binding.register_count = 1;
+    binding.shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    binding.flags = VKD3D_SHADER_BINDING_FLAG_BUFFER;
+    binding.binding.set = 0;
+    binding.binding.binding = 0;
+
+    memset(&iface, 0, sizeof(iface));
+    iface.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    iface.bindings = &binding;
+    iface.binding_count = 1;
+
+    memset(&args, 0, sizeof(args));
+    args.target = VKD3D_SHADER_TARGET_SPIRV_VULKAN_1_0;
+    memset(&out, 0, sizeof(out));
+
+    ret = vkd3d_shader_compile_dxbc(&in, &out, NULL, 0, &iface, &args);
+    CHECK(ret == VKD3D_OK, "%s: compile failed with %d", name, ret);
+    if (ret != VKD3D_OK)
+        return;
+
+    words = out.code;
+    word_count = out.size / sizeof(uint32_t);
+    off = 5;
+    while (off < word_count)
+    {
+        uint32_t hdr = words[off];
+        uint32_t op = hdr & SpvOpCodeMask;
+        uint32_t len = hdr >> SpvWordCountShift;
+        if (!len || off + len > word_count)
+            break;
+
+        if (op == SpvOpExtension && len >= 2)
+        {
+            const char *ext_name = (const char *)&words[off + 1];
+            if (!strcmp(ext_name, "SPV_KHR_shader_clock"))
+                saw_ext = true;
+        }
+        else if (op == SpvOpCapability && len == 2 && words[off + 1] == SpvCapabilityShaderClockKHR)
+            saw_cap = true;
+        else if (op == SpvOpTypeInt && len == 4 && words[off + 2] == 32u && words[off + 3] == 0u)
+            u32_type_id = words[off + 1];
+        else if (op == SpvOpTypeVector && len == 4 && u32_type_id &&
+                words[off + 2] == u32_type_id && words[off + 3] == 2u)
+            uvec2_type_id = words[off + 1];
+        else if (op == SpvOpConstant && len == 4 && u32_type_id &&
+                words[off + 1] == u32_type_id && words[off + 3] == SpvScopeSubgroup)
+            subgroup_scope_id = words[off + 2];
+        else if (op == SpvOpReadClockKHR && len == 4)
+        {
+            saw_read_clock = true;
+            if (uvec2_type_id && words[off + 1] == uvec2_type_id)
+                clock_type_ok = true;
+            if (subgroup_scope_id && words[off + 3] == subgroup_scope_id)
+                clock_scope_ok = true;
+        }
+
+        off += len;
+    }
+
+    CHECK(saw_ext, "%s: missing OpExtension SPV_KHR_shader_clock", name);
+    CHECK(saw_cap, "%s: missing OpCapability ShaderClockKHR", name);
+    CHECK(saw_read_clock && clock_type_ok && clock_scope_ok,
+            "%s: expected OpReadClockKHR(ScopeSubgroup) returning uvec2 (saw=%d type_ok=%d scope_ok=%d)",
+            name, saw_read_clock, clock_type_ok, clock_scope_ok);
+
+    maybe_dump_spirv(name, &out);
+    vkd3d_shader_free_shader_code(&out);
+}
+
+static unsigned int g_mock_barrier_calls;
+static unsigned int g_mock_copy_vis_calls;
+static VkCommandBuffer g_mock_last_cmd;
+static VkAccelerationStructureKHR g_mock_last_as;
+static VkDeviceAddress g_mock_last_dst;
+
+static void VKAPI_PTR mock_cmd_pipeline_barrier2(VkCommandBuffer cmd, const VkDependencyInfo *dep_info)
+{
+    (void)cmd;
+    (void)dep_info;
+    g_mock_barrier_calls++;
+}
+
+static void VKAPI_PTR mock_cmd_write_rtas_vis_size(VkCommandBuffer cmd,
+        VkAccelerationStructureKHR as, VkDeviceAddress dst)
+{
+    g_mock_last_cmd = cmd;
+    g_mock_last_as = as;
+    g_mock_last_dst = dst;
+}
+
+static void VKAPI_PTR mock_cmd_copy_rtas_vis(VkCommandBuffer cmd,
+        VkAccelerationStructureKHR as, VkDeviceAddress dst)
+{
+    g_mock_copy_vis_calls++;
+    g_mock_last_cmd = cmd;
+    g_mock_last_as = as;
+    g_mock_last_dst = dst;
+}
+
+static void test_rtas_tools_visualization_abi(void)
+{
+    struct d3d12_device *device;
+    struct d3d12_command_list *list;
+    const VkCommandBuffer fake_cmd = (VkCommandBuffer)(uintptr_t)0x5151u;
+    const VkAccelerationStructureKHR fake_as = (VkAccelerationStructureKHR)(uintptr_t)0x7777u;
+    const VkDeviceAddress fake_dst = 0x10002000ull;
+
+    /* 1. Shared C ABI layout check matching hosted RADV ICD. */
+    CHECK(BC250_RTAS_TOOLS_VISUALIZATION_ABI_VERSION == 1u, "ABI version must be 1");
+    CHECK(sizeof(Bc250RtasToolsVisualizationProcs) == 24, "Bc250RtasToolsVisualizationProcs must be 24 bytes");
+    CHECK(offsetof(Bc250RtasToolsVisualizationProcs, abi_version) == 0, "abi_version offset");
+    CHECK(offsetof(Bc250RtasToolsVisualizationProcs, reserved) == 4, "reserved offset");
+    CHECK(offsetof(Bc250RtasToolsVisualizationProcs, cmd_write_size) == 8, "cmd_write_size offset");
+    CHECK(offsetof(Bc250RtasToolsVisualizationProcs, cmd_copy) == 16, "cmd_copy offset");
+
+    /* 2. VISUALIZATION_DECODE_FOR_TOOLS copy routing check (UAV buffer dst, pre+post barriers). */
+    device = calloc(1, sizeof(*device));
+    list = calloc(1, sizeof(*list));
+    CHECK(device != NULL && list != NULL, "alloc mock device/list for RTAS tools vis test");
+    if (device && list)
+    {
+        device->vk_procs.vkCmdPipelineBarrier2 = mock_cmd_pipeline_barrier2;
+        device->rtas_tools_vis_procs.abi_version = BC250_RTAS_TOOLS_VISUALIZATION_ABI_VERSION;
+        device->rtas_tools_vis_procs.cmd_write_size = mock_cmd_write_rtas_vis_size;
+        device->rtas_tools_vis_procs.cmd_copy = mock_cmd_copy_rtas_vis;
+        list->device = device;
+        list->vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        list->cmd.vk_command_buffer = fake_cmd;
+
+        g_mock_barrier_calls = 0;
+        g_mock_copy_vis_calls = 0;
+        g_mock_last_cmd = VK_NULL_HANDLE;
+        g_mock_last_as = VK_NULL_HANDLE;
+        g_mock_last_dst = 0;
+
+        vkd3d_acceleration_structure_copy(list, fake_dst, fake_as,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_VISUALIZATION_DECODE_FOR_TOOLS,
+                VKD3D_RTAS_KIND_TLAS);
+
+        CHECK(g_mock_copy_vis_calls == 1, "VISUALIZATION_DECODE_FOR_TOOLS must invoke cmd_copy once");
+        CHECK(g_mock_barrier_calls == 2, "VISUALIZATION_DECODE_FOR_TOOLS must emit pre and post barriers");
+        CHECK(g_mock_last_cmd == fake_cmd && g_mock_last_as == fake_as && g_mock_last_dst == fake_dst,
+                "VISUALIZATION_DECODE_FOR_TOOLS must forward exact cmd/as/dst args");
+    }
+    free(list);
+    free(device);
+}
+
 int main(int argc, char **argv)
 {
     static const uint32_t uav_all_flags[8] = {
@@ -1345,6 +1618,12 @@ int main(int argc, char **argv)
         VKD3D_SHADER_BINDING_FLAG_BUFFER,
     };
 
+    static const uint32_t uav_dxilconv_flags[3] = {
+        VKD3D_SHADER_BINDING_FLAG_IMAGE,
+        VKD3D_SHADER_BINDING_FLAG_IMAGE,
+        VKD3D_SHADER_BINDING_FLAG_BUFFER,
+    };
+
     if (argc >= 3 && !strcmp(argv[1], "--dump-dir"))
         dump_dir = argv[2];
 
@@ -1362,23 +1641,31 @@ int main(int argc, char **argv)
     test_multistream_gs_compile("gs_3stream_dxil", gs_3stream_dxil_code, sizeof(gs_3stream_dxil_code), 3, 16);
     test_multistream_gs_compile("gs_4stream_dxil", gs_4stream_dxil_code, sizeof(gs_4stream_dxil_code), 4, 16);
     test_uav_resinfo_compile("cs_uav_resinfo_all_xyzw", cs_uav_resinfo_all_xyzw_dxbc_code,
-            sizeof(cs_uav_resinfo_all_xyzw_dxbc_code), 8, uav_all_flags, false, false, true, false);
+            sizeof(cs_uav_resinfo_all_xyzw_dxbc_code), 8, uav_all_flags, false, false, true, false, false);
     test_uav_resinfo_compile("cs_uav_resinfo_mip1", cs_uav_resinfo_mip1_dxbc_code,
-            sizeof(cs_uav_resinfo_mip1_dxbc_code), 8, uav_all_flags, false, false, true, false);
+            sizeof(cs_uav_resinfo_mip1_dxbc_code), 8, uav_all_flags, false, false, true, false, false);
     test_uav_resinfo_compile("cs_uav_resinfo_dynmip", cs_uav_resinfo_dynmip_dxbc_code,
-            sizeof(cs_uav_resinfo_dynmip_dxbc_code), 2, uav_dynmip_flags, true, true, true, true);
+            sizeof(cs_uav_resinfo_dynmip_dxbc_code), 2, uav_dynmip_flags, true, true, true, true, false);
     test_uav_resinfo_compile("cs_uav_resinfo_wonly", cs_uav_resinfo_wonly_dxbc_code,
-            sizeof(cs_uav_resinfo_wonly_dxbc_code), 3, uav_wonly_flags, false, false, true, false);
+            sizeof(cs_uav_resinfo_wonly_dxbc_code), 3, uav_wonly_flags, false, false, true, false, false);
     test_uav_resinfo_compile("cs_uav_resinfo_yz", cs_uav_resinfo_yz_dxbc_code,
-            sizeof(cs_uav_resinfo_yz_dxbc_code), 3, uav_yz_flags, false, false, false, false);
+            sizeof(cs_uav_resinfo_yz_dxbc_code), 3, uav_yz_flags, false, false, false, false, false);
     test_uav_resinfo_compile("cs_uav_resinfo_dxil", cs_uav_resinfo_dxil_code,
-            sizeof(cs_uav_resinfo_dxil_code), 8, uav_all_flags, false, false, false, false);
+            sizeof(cs_uav_resinfo_dxil_code), 8, uav_all_flags, false, false, false, false, false);
+    test_uav_resinfo_compile("cs_uav_resinfo_dxilconv", cs_uav_resinfo_dxilconv_dxil_code,
+            sizeof(cs_uav_resinfo_dxilconv_dxil_code), 3, uav_dxilconv_flags, false, true, true, true, true);
     test_min_lod_clamp_null_descriptor();
     test_clear_uav_waw_barrier();
     test_placed_footprint_copy_plan();
     test_d24_copy_view_type();
     test_small_resource_alignment();
     test_emulated_d24_upload_precision();
+    test_s5x_double_dtoi_dfma();
+    test_s5x_cycle_counter_one("cs_s5x_cycle_counter", cs_s5x_cycle_counter_dxil_code,
+            sizeof(cs_s5x_cycle_counter_dxil_code));
+    test_s5x_cycle_counter_one("cs_s5x_cycle_counter_xonly", cs_s5x_cycle_counter_xonly_dxil_code,
+            sizeof(cs_s5x_cycle_counter_xonly_dxil_code));
+    test_rtas_tools_visualization_abi();
 
     if (failures)
     {
@@ -1386,6 +1673,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("patch_so_test: PASS (BD-480/482/483 + BD-484/485/486 + NV12 align + D24 exact upload).\n");
+    printf("patch_so_test: PASS (BD-480..490: IO/resinfo/dtoi/dfma/clock + InputPatch + RTAS vis + ClearUAV/copy/D24).\n");
     return 0;
 }
