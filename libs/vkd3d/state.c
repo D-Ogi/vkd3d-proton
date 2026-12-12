@@ -5429,12 +5429,66 @@ static bool vkd3d_shader_semantic_is_generated_for_stage(enum vkd3d_sysval_seman
     }
 }
 
-static bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
+static bool vkd3d_shader_component_type_is_32bit(enum vkd3d_component_type type)
+{
+    return type == VKD3D_TYPE_UINT || type == VKD3D_TYPE_INT || type == VKD3D_TYPE_FLOAT;
+}
+
+static bool vkd3d_shader_signature_types_compatible(
+        const struct vkd3d_shader_signature_element *out_element,
+        const struct vkd3d_shader_signature_element *in_element)
+{
+    if (in_element->min_precision != out_element->min_precision)
+        return false;
+
+    if (in_element->component_type == out_element->component_type)
+        return true;
+
+    /* D3D11 and non-mesh D3D12 inter-stage registers are untyped 32-bit storage
+     * when neither stage uses minimum precision, so FLOAT/UINT/INT bit-casting
+     * across VS/HS/DS/GS/PS is legal (e.g. HLSL VS paired with D3DAssemble PS). */
+    if (in_element->min_precision == VKD3D_SHADER_MINIMUM_PRECISION_NONE &&
+            vkd3d_shader_component_type_is_32bit(in_element->component_type) &&
+            vkd3d_shader_component_type_is_32bit(out_element->component_type))
+        return true;
+
+    return false;
+}
+
+static bool vkd3d_shader_signature_mask_compatible(VkShaderStageFlagBits input_stage,
+        unsigned int out_mask, unsigned int in_mask)
+{
+    if (input_stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+        return (in_mask & 0xf) == (out_mask & 0xf);
+    return !(in_mask & ~out_mask & 0xf);
+}
+
+static const struct vkd3d_shader_signature_element *vkd3d_shader_find_signature_element_by_sysval(
+        const struct vkd3d_shader_signature *sig, enum vkd3d_sysval_semantic sysval,
+        unsigned int stream_index, unsigned int register_index)
+{
+    unsigned int i;
+
+    for (i = 0; i < sig->element_count; i++)
+    {
+        const struct vkd3d_shader_signature_element *e = &sig->elements[i];
+
+        if (e->stream_index != stream_index || e->sysval_semantic != sysval)
+            continue;
+        if (register_index != ~0u && e->register_index != register_index)
+            continue;
+        return e;
+    }
+
+    return NULL;
+}
+
+bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
         const struct vkd3d_shader_signature *out_sig, VkShaderStageFlagBits input_stage,
         const struct vkd3d_shader_signature *in_sig)
 {
     const struct vkd3d_shader_signature_element *in_element, *out_element;
-    unsigned int i;
+    unsigned int i, j;
     bool mismatch;
 
     /* D3D12 does not appear to take the rasterized stream index from the pipeline
@@ -5448,38 +5502,127 @@ static bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_sta
 
         if (!out_element)
         {
-            /* Some system values may or may not be provided by the previous stage, such as
-             * SV_PrimitiveID in pixel shaders. Accept the input being provided, but if provided
-             * by the previous stage, the register and component indices must match. */
-            if (vkd3d_shader_semantic_is_generated_for_stage(in_element->sysval_semantic, output_stage, input_stage))
-                continue;
+            if (in_element->sysval_semantic != VKD3D_SV_NONE)
+            {
+                out_element = vkd3d_shader_find_signature_element_by_sysval(out_sig,
+                        in_element->sysval_semantic, in_element->stream_index, in_element->register_index);
+                if (!out_element)
+                {
+                    /* Some system values may or may not be provided by the previous stage, such as
+                     * SV_PrimitiveID in pixel shaders. Accept the input being provided, but if provided
+                     * by the previous stage, the register and component indices must match. */
+                    if (vkd3d_shader_semantic_is_generated_for_stage(in_element->sysval_semantic, output_stage, input_stage))
+                        continue;
 
-            WARN("No corresponding output signature element found for %s%u.\n",
-                    in_element->semantic_name, in_element->semantic_index);
-            return false;
+                    ERR("No corresponding output signature element found for %s%u "
+                            "(sysval %u, stream %u, reg %u, mask %#x, stages %#x->%#x).\n",
+                            in_element->semantic_name ? in_element->semantic_name : "",
+                            in_element->semantic_index, in_element->sysval_semantic,
+                            in_element->stream_index, in_element->register_index,
+                            in_element->mask & 0xf, output_stage, input_stage);
+                    return false;
+                }
+            }
+            else
+            {
+                /* Non-mesh inter-stage linkage is governed by (stream_index, register_index,
+                 * component mask), not semantic names. Fall back to matching by register so
+                 * HLSL stages paired with D3DAssemble stages validate cleanly. */
+                unsigned int in_mask = in_element->mask & 0xf;
+                unsigned int covered_mask = 0;
+                bool matched_any = false;
+
+                if (input_stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+                {
+                    for (j = 0; j < out_sig->element_count; j++)
+                    {
+                        const struct vkd3d_shader_signature_element *candidate = &out_sig->elements[j];
+
+                        if (candidate->stream_index != in_element->stream_index ||
+                                candidate->register_index != in_element->register_index ||
+                                candidate->sysval_semantic != VKD3D_SV_NONE)
+                            continue;
+                        if ((candidate->mask & 0xf) == in_mask)
+                        {
+                            out_element = candidate;
+                            break;
+                        }
+                    }
+
+                    if (!out_element)
+                    {
+                        ERR("No corresponding TES output signature element found for %s%u "
+                                "(stream %u, reg %u, mask %#x, stages %#x->%#x).\n",
+                                in_element->semantic_name ? in_element->semantic_name : "",
+                                in_element->semantic_index, in_element->stream_index,
+                                in_element->register_index, in_mask, output_stage, input_stage);
+                        return false;
+                    }
+                }
+                else
+                {
+                    for (j = 0; j < out_sig->element_count; j++)
+                    {
+                        const struct vkd3d_shader_signature_element *candidate = &out_sig->elements[j];
+                        unsigned int cand_mask = candidate->mask & 0xf;
+
+                        if (candidate->stream_index != in_element->stream_index ||
+                                candidate->register_index != in_element->register_index ||
+                                candidate->sysval_semantic != VKD3D_SV_NONE)
+                            continue;
+                        if (in_mask && !(cand_mask & in_mask))
+                            continue;
+
+                        if (!vkd3d_shader_signature_types_compatible(candidate, in_element))
+                        {
+                            ERR("Input signature element %s%u (reg %u, mask %#x, type %u, prec %u) "
+                                    "not type-compatible with %s%u (reg %u, mask %#x, type %u, prec %u) "
+                                    "for stages %#x->%#x.\n",
+                                    in_element->semantic_name ? in_element->semantic_name : "",
+                                    in_element->semantic_index, in_element->register_index, in_mask,
+                                    in_element->component_type, in_element->min_precision,
+                                    candidate->semantic_name ? candidate->semantic_name : "",
+                                    candidate->semantic_index, candidate->register_index, cand_mask,
+                                    candidate->component_type, candidate->min_precision,
+                                    output_stage, input_stage);
+                            return false;
+                        }
+
+                        matched_any = true;
+                        covered_mask |= cand_mask;
+                    }
+
+                    if ((in_mask & ~covered_mask) || (!in_mask && !matched_any))
+                    {
+                        ERR("No corresponding output signature element covers %s%u "
+                                "(stream %u, reg %u, mask %#x, covered %#x, stages %#x->%#x).\n",
+                                in_element->semantic_name ? in_element->semantic_name : "",
+                                in_element->semantic_index, in_element->stream_index,
+                                in_element->register_index, in_mask, covered_mask,
+                                output_stage, input_stage);
+                        return false;
+                    }
+
+                    continue;
+                }
+            }
         }
 
         mismatch = in_element->register_index != out_element->register_index ||
-                in_element->component_type != out_element->component_type ||
-                in_element->min_precision != out_element->min_precision;
-
-        if (input_stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
-        {
-            /* For tessellation shaders, the component count must match exactly. */
-            mismatch = mismatch || ((in_element->mask & 0xf) != (out_element->mask & 0xf));
-        }
-        else
-        {
-            /* Otherwise, it is legal to consume only a subset of components provided by the
-             * previous stage, but consuming components not provided by the previous stage is not. */
-            mismatch = mismatch || !!(in_element->mask & ~out_element->mask & 0xf);
-        }
+                !vkd3d_shader_signature_types_compatible(out_element, in_element) ||
+                !vkd3d_shader_signature_mask_compatible(input_stage, out_element->mask, in_element->mask);
 
         if (mismatch)
         {
-            WARN("Input signature element %s%u (reg %u, mask %#x) not compatible with %s%u (reg %u, mask %#x).\n",
-                    in_element->semantic_name, in_element->semantic_index, in_element->register_index, in_element->mask & 0xf,
-                    out_element->semantic_name, out_element->semantic_index, out_element->register_index, out_element->mask & 0xf);
+            ERR("Input signature element %s%u (reg %u, mask %#x, type %u, prec %u) not compatible "
+                    "with %s%u (reg %u, mask %#x, type %u, prec %u) for stages %#x->%#x.\n",
+                    in_element->semantic_name ? in_element->semantic_name : "",
+                    in_element->semantic_index, in_element->register_index, in_element->mask & 0xf,
+                    in_element->component_type, in_element->min_precision,
+                    out_element->semantic_name ? out_element->semantic_name : "",
+                    out_element->semantic_index, out_element->register_index, out_element->mask & 0xf,
+                    out_element->component_type, out_element->min_precision,
+                    output_stage, input_stage);
             return false;
         }
     }
@@ -5490,13 +5633,34 @@ static bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_sta
     {
         for (i = 0; i < out_sig->element_count; i++)
         {
-            out_element = &out_sig->elements[i];
+            bool found;
 
-            if (!vkd3d_shader_find_signature_element(in_sig, out_element->semantic_name,
-                    out_element->semantic_index, out_element->stream_index))
+            out_element = &out_sig->elements[i];
+            found = !!vkd3d_shader_find_signature_element(in_sig, out_element->semantic_name,
+                    out_element->semantic_index, out_element->stream_index);
+
+            if (!found)
             {
-                WARN("Hull shader output %s%u not consumed by domain shader.\n",
-                        out_element->semantic_name, out_element->semantic_index);
+                for (j = 0; j < in_sig->element_count; j++)
+                {
+                    const struct vkd3d_shader_signature_element *candidate = &in_sig->elements[j];
+
+                    if (candidate->stream_index == out_element->stream_index &&
+                            candidate->register_index == out_element->register_index &&
+                            candidate->sysval_semantic == out_element->sysval_semantic &&
+                            (candidate->mask & 0xf) == (out_element->mask & 0xf))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!found)
+            {
+                ERR("Hull shader output %s%u (reg %u, mask %#x) not consumed by domain shader.\n",
+                        out_element->semantic_name ? out_element->semantic_name : "",
+                        out_element->semantic_index, out_element->register_index, out_element->mask & 0xf);
                 return false;
             }
         }
@@ -5793,7 +5957,8 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     {
         if (desc->rtv_formats.RTFormats[i] != DXGI_FORMAT_UNKNOWN)
         {
-            WARN("Format must be set to DXGI_FORMAT_UNKNOWN for inactive render targets.\n");
+            ERR("Format %#x must be set to DXGI_FORMAT_UNKNOWN for inactive render target %u.\n",
+                    desc->rtv_formats.RTFormats[i], i);
             return E_INVALIDARG;
         }
     }
@@ -5833,7 +5998,7 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
         if (desc->sample_desc.Count > 1 && (!vk_samples_from_sample_count(desc->sample_desc.Count) ||
                 !(no_output_counts & desc->sample_desc.Count)))
         {
-            WARN("Unsupported attachment-free sample count %u.\n", desc->sample_desc.Count);
+            ERR("Unsupported attachment-free sample count %u.\n", desc->sample_desc.Count);
             return E_INVALIDARG;
         }
 
@@ -5841,17 +6006,17 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
         {
             if (desc->sample_desc.Count > 1 && forced > 1)
             {
-                WARN("ForcedSampleCount %u with SampleDesc.Count %u.\n", forced, desc->sample_desc.Count);
+                ERR("ForcedSampleCount %u with SampleDesc.Count %u.\n", forced, desc->sample_desc.Count);
                 return E_INVALIDARG;
             }
             if (forced != 1 && forced != 4 && forced != 8 && forced != 16)
             {
-                WARN("Invalid ForcedSampleCount %u.\n", forced);
+                ERR("Invalid ForcedSampleCount %u.\n", forced);
                 return E_INVALIDARG;
             }
             if (!(no_output_counts & forced))
             {
-                WARN("Unsupported ForcedSampleCount %u.\n", forced);
+                ERR("Unsupported ForcedSampleCount %u.\n", forced);
                 return E_INVALIDARG;
             }
             sample_count = vk_samples_from_sample_count(forced);
@@ -5863,7 +6028,12 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
                 desc->rasterizer_state.ForcedSampleCount, desc->sample_desc.Count, desc->sample_mask};
         if (!bc250_tir_valid(&tir) || desc->dsv_format != DXGI_FORMAT_UNKNOWN ||
                 desc->depth_stencil_state.DepthEnable || desc->depth_stencil_state.StencilEnable)
+        {
+            ERR("Invalid ForcedSampleCount %u with SampleDesc.Count %u, dsv_format %#x, depth %u, stencil %u.\n",
+                    desc->rasterizer_state.ForcedSampleCount, desc->sample_desc.Count, desc->dsv_format,
+                    desc->depth_stencil_state.DepthEnable, desc->depth_stencil_state.StencilEnable);
             return E_INVALIDARG;
+        }
         /* Never silently run this as ordinary MSAA on an ICD without the private contract. */
         if (!(device->bc250_tir_revisions & (1u << BC250_TIR_REVISION)))
             return E_NOTIMPL;
@@ -6525,6 +6695,10 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     return S_OK;
 
 fail:
+    if (hr == E_INVALIDARG)
+        ERR("Rejecting graphics PSO create info (stages %#x, topology %u, rtvs %u, dsv %#x, so %u) with E_INVALIDARG.\n",
+                graphics->stage_flags, desc->primitive_topology_type, desc->rtv_formats.NumRenderTargets,
+                desc->dsv_format, so_desc->NumEntries);
     vkd3d_shader_free_shader_signature(&pc_input_signature);
     vkd3d_shader_free_shader_signature(&pc_output_signature);
     vkd3d_shader_free_shader_signature(&io_input_signature);

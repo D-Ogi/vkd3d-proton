@@ -2705,6 +2705,9 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
 VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_state *state,
         const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
         uint32_t *dynamic_state_flags);
+bool vkd3d_validate_shader_io_signatures(VkShaderStageFlagBits output_stage,
+        const struct vkd3d_shader_signature *out_sig, VkShaderStageFlagBits input_stage,
+        const struct vkd3d_shader_signature *in_sig);
 VkPipeline d3d12_pipeline_state_get_pipeline(struct d3d12_pipeline_state *state,
         const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
         uint32_t *dynamic_state_flags);
