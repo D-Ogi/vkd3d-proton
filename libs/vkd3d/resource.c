@@ -907,7 +907,7 @@ static HRESULT vkd3d_get_image_create_info_tiling(struct d3d12_device *device,
             return E_INVALIDARG;
         }
 
-        if (!is_power_of_two(format->vk_aspect_mask))
+        if (!is_power_of_two(vkd3d_format_get_vk_image_aspect_mask(format)))
         {
             WARN("Multi-planar format %u not supported for tiled resources.\n", desc->Format);
             return E_INVALIDARG;
@@ -3001,7 +3001,8 @@ CONST_VTBL struct ID3D12Resource2Vtbl d3d12_resource_vtbl =
 VkImageAspectFlags vk_image_aspect_flags_from_d3d12(
         const struct vkd3d_format *format, uint32_t plane_idx)
 {
-    VkImageAspectFlags aspect_mask = format->vk_aspect_mask;
+    VkImageAspectFlags full_aspect_mask = vkd3d_format_get_vk_image_aspect_mask(format);
+    VkImageAspectFlags aspect_mask = full_aspect_mask;
     uint32_t i;
 
     /* For all formats we currently handle, the n-th aspect bit in Vulkan
@@ -3013,7 +3014,7 @@ VkImageAspectFlags vk_image_aspect_flags_from_d3d12(
     if (!aspect_mask)
     {
         WARN("Invalid plane index %u for format %u.\n", plane_idx, format->vk_format);
-        aspect_mask = format->vk_aspect_mask;
+        aspect_mask = full_aspect_mask;
     }
 
     return aspect_mask & -aspect_mask;
@@ -3026,7 +3027,7 @@ VkImageSubresource vk_image_subresource_from_d3d12(
 {
     VkImageSubresource subresource;
 
-    subresource.aspectMask = format->vk_aspect_mask;
+    subresource.aspectMask = vkd3d_format_get_vk_image_aspect_mask(format);
     subresource.mipLevel = subresource_idx % miplevel_count;
     subresource.arrayLayer = (subresource_idx / miplevel_count) % layer_count;
 
@@ -5392,7 +5393,7 @@ HRESULT d3d12_resource_create_reserved(struct d3d12_device *device,
          * RADV does not support depth-stencil sparse for example.
          * Letting this through is better than straight up crashing ...
          * Don't allow multi-aspect images. They have to fail. */
-        if (vkd3d_popcount(format->vk_aspect_mask) == 1 &&
+        if (vkd3d_popcount(vkd3d_format_get_vk_image_aspect_mask(format)) == 1 &&
                 !(format->supported_sparse_sample_counts & desc->SampleDesc.Count))
         {
             FIXME("Sparse is not supported for vk_format %d with %u samples, falling back to committed resource. "

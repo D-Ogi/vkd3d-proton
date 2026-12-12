@@ -4487,12 +4487,13 @@ static void d3d12_command_list_decay_optimal_dsv_resource(struct d3d12_command_l
         const struct d3d12_resource *resource, uint32_t plane_optimal_mask,
         struct d3d12_command_list_barrier_batch *batch)
 {
+    VkImageAspectFlags aspect_mask = vkd3d_format_get_vk_image_aspect_mask(resource->format);
     bool current_layout_is_shader_visible;
     VkImageMemoryBarrier2 barrier;
     VkImageLayout layout;
 
     assert(!(plane_optimal_mask & ~(VKD3D_DEPTH_PLANE_OPTIMAL | VKD3D_STENCIL_PLANE_OPTIMAL)));
-    layout = dsv_plane_optimal_mask_to_layout(plane_optimal_mask, resource->format->vk_aspect_mask);
+    layout = dsv_plane_optimal_mask_to_layout(plane_optimal_mask, aspect_mask);
     if (layout == resource->common_layout)
         return;
 
@@ -4514,7 +4515,7 @@ static void d3d12_command_list_decay_optimal_dsv_resource(struct d3d12_command_l
             : (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT);
     barrier.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
             (current_layout_is_shader_visible ? VK_ACCESS_2_SHADER_READ_BIT : 0);
-    barrier.subresourceRange.aspectMask = resource->format->vk_aspect_mask;
+    barrier.subresourceRange.aspectMask = aspect_mask;
     barrier.subresourceRange.baseMipLevel = 0;
     barrier.subresourceRange.baseArrayLayer = 0;
     barrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
@@ -4563,9 +4564,9 @@ static uint32_t d3d12_command_list_promote_dsv_resource(struct d3d12_command_lis
     /* For single aspect images, mirror the optimal mask in the unused aspect. This avoids some
      * extra checks elsewhere (particularly graphics pipeline setup and compat render passes)
      * to handle single aspect DSVs. */
-    if (!(resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT))
+    if (!(vkd3d_format_get_vk_image_aspect_mask(resource->format) & VK_IMAGE_ASPECT_STENCIL_BIT))
         plane_optimal_mask |= (plane_optimal_mask & VKD3D_DEPTH_PLANE_OPTIMAL) ? VKD3D_STENCIL_PLANE_OPTIMAL : 0;
-    if (!(resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT))
+    if (!(vkd3d_format_get_vk_image_aspect_mask(resource->format) & VK_IMAGE_ASPECT_DEPTH_BIT))
         plane_optimal_mask |= (plane_optimal_mask & VKD3D_STENCIL_PLANE_OPTIMAL) ? VKD3D_DEPTH_PLANE_OPTIMAL : 0;
 
     for (i = 0, n = list->dsv_resource_tracking_count; i < n; i++)
@@ -4616,22 +4617,19 @@ static void d3d12_command_list_notify_dsv_discard(struct d3d12_command_list *lis
         d3d12_command_list_promote_dsv_resource(list, resource,
                 VKD3D_DEPTH_PLANE_OPTIMAL | VKD3D_STENCIL_PLANE_OPTIMAL);
     }
-    else if (resource->format->vk_aspect_mask == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+    else if (vkd3d_format_get_vk_image_aspect_mask(resource->format) ==
+            (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
     {
         /* Can we at least discard a plane fully? */
 
         if (first_subresource == 0 && subresource_count >= resource_subresource_count / 2)
         {
-            if (resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)
-                d3d12_command_list_promote_dsv_resource(list, resource, VKD3D_DEPTH_PLANE_OPTIMAL);
-            else if (resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT)
-                d3d12_command_list_promote_dsv_resource(list, resource, VKD3D_STENCIL_PLANE_OPTIMAL);
+            d3d12_command_list_promote_dsv_resource(list, resource, VKD3D_DEPTH_PLANE_OPTIMAL);
         }
         else if (first_subresource <= resource_subresource_count / 2 &&
                 first_subresource + subresource_count == resource_subresource_count)
         {
-            if (resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT)
-                d3d12_command_list_promote_dsv_resource(list, resource, VKD3D_STENCIL_PLANE_OPTIMAL);
+            d3d12_command_list_promote_dsv_resource(list, resource, VKD3D_STENCIL_PLANE_OPTIMAL);
         }
     }
 }
@@ -4670,14 +4668,15 @@ static uint32_t d3d12_command_list_notify_dsv_state(struct d3d12_command_list *l
          * a specific subresource can be handled correctly. */
         if (subresource == 0)
         {
-            if (resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT)
+            if (vkd3d_format_get_vk_image_aspect_mask(resource->format) & VK_IMAGE_ASPECT_DEPTH_BIT)
                 d3d12_command_list_promote_dsv_resource(list, resource, VKD3D_DEPTH_PLANE_OPTIMAL);
-            else if (resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT)
+            else if (vkd3d_format_get_vk_image_aspect_mask(resource->format) & VK_IMAGE_ASPECT_STENCIL_BIT)
                 d3d12_command_list_promote_dsv_resource(list, resource, VKD3D_STENCIL_PLANE_OPTIMAL);
         }
         else if (subresource == 1)
         {
-            if (resource->format->vk_aspect_mask == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+            if (vkd3d_format_get_vk_image_aspect_mask(resource->format) ==
+                    (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
                 d3d12_command_list_promote_dsv_resource(list, resource, VKD3D_STENCIL_PLANE_OPTIMAL);
         }
     }
@@ -4754,7 +4753,7 @@ static VkImageLayout d3d12_command_list_get_depth_stencil_resource_layout(const 
             if (plane_optimal_mask)
                 *plane_optimal_mask = list->dsv_resource_tracking[i].plane_optimal_mask;
             return dsv_plane_optimal_mask_to_layout(list->dsv_resource_tracking[i].plane_optimal_mask,
-                    resource->format->vk_aspect_mask);
+                    vkd3d_format_get_vk_image_aspect_mask(resource->format));
         }
     }
 
@@ -4976,13 +4975,14 @@ static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, 
         /* This might be read-only if we couldn't promote the entire aspect in one go. */
         final_layouts[0] = dsv_plane_optimal_mask_to_layout(
                 d3d12_command_list_notify_dsv_writes(list, resource, view, plane_write_mask),
-                resource->format->vk_aspect_mask);
+                vkd3d_format_get_vk_image_aspect_mask(resource->format));
 
         /* For layered DSV where we only clear a single layer, we may
          * need to transition into OPTIMAL to clear, then transition out back to common READ_ONLY state
          * to not break tracking. */
         rp_layouts[0] = dsv_plane_optimal_mask_to_layout(
-                plane_optimal_mask | plane_write_mask, resource->format->vk_aspect_mask);
+                plane_optimal_mask | plane_write_mask,
+                vkd3d_format_get_vk_image_aspect_mask(resource->format));
 
         if (separate_ds_layouts)
         {
@@ -6411,7 +6411,7 @@ static void d3d12_command_list_fuse_attachment_clear(struct d3d12_command_list *
             {
                 list->dsv_plane_optimal_mask |= dsv_plane_write_mask;
                 list->dsv_layout = dsv_plane_optimal_mask_to_layout(list->dsv_plane_optimal_mask,
-                        resource->format->vk_aspect_mask);
+                        vkd3d_format_get_vk_image_aspect_mask(resource->format));
             }
 
             *discard = list->deferred_discards[--list->deferred_discard_count];
@@ -6478,7 +6478,8 @@ static void d3d12_command_list_fuse_attachment_clear(struct d3d12_command_list *
                      * so we have proved the resource is in DEPTH_WRITE state for the relevant aspects. */
                     d3d12_command_list_notify_dsv_writes(list, clear->resource, clear->view, plane_write_mask);
                     list->dsv_plane_optimal_mask |= plane_write_mask;
-                    list->dsv_layout = dsv_plane_optimal_mask_to_layout(list->dsv_plane_optimal_mask, resource->format->vk_aspect_mask);
+                    list->dsv_layout = dsv_plane_optimal_mask_to_layout(list->dsv_plane_optimal_mask,
+                            vkd3d_format_get_vk_image_aspect_mask(resource->format));
 
                     attachment->imageLayout = list->dsv_layout;
                     stencil_attachment->imageLayout = list->dsv_layout;
@@ -11414,7 +11415,8 @@ static void d3d12_command_list_copy_image_barrier_flags(struct d3d12_command_lis
     static const VkImageAspectFlags compatible_aspects = VK_IMAGE_ASPECT_COLOR_BIT |
             VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT | VK_IMAGE_ASPECT_PLANE_2_BIT;
 
-    barrier->use_copy = dst_format->vk_aspect_mask == src_format->vk_aspect_mask ||
+    barrier->use_copy = vkd3d_format_get_vk_image_aspect_mask(dst_format) ==
+                    vkd3d_format_get_vk_image_aspect_mask(src_format) ||
             ((dst_format->vk_aspect_mask & compatible_aspects) && (src_format->vk_aspect_mask & compatible_aspects)) ||
             d3d12_command_list_check_ds_color_copy_compatibility(list, dst_format, src_format);
     barrier->dst_is_depth_stencil = !!(dst_format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
@@ -11626,7 +11628,7 @@ static void d3d12_command_list_copy_image(struct d3d12_command_list *list,
         dst_view_desc.layer_idx = region->dstSubresource.baseArrayLayer;
         dst_view_desc.layer_count = region->dstSubresource.layerCount;
         /* A render pass must cover all depth-stencil aspects. */
-        dst_view_desc.aspect_mask = dst_resource->format->vk_aspect_mask;
+        dst_view_desc.aspect_mask = vkd3d_format_get_vk_image_aspect_mask(dst_resource->format);
         dst_view_desc.image_usage = (pipeline_key.dst_aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) ?
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         dst_view_desc.allowed_swizzle = false;
@@ -12248,7 +12250,8 @@ static bool d3d12_command_list_init_copy_texture_region(struct d3d12_command_lis
         /* Don't trigger false positive for depth-stencil <-> color copies. */
         if (dst_resource->format->byte_count * dst_resource->format->block_byte_count !=
             src_resource->format->byte_count * src_resource->format->block_byte_count &&
-            dst_resource->format->vk_aspect_mask == src_resource->format->vk_aspect_mask)
+            vkd3d_format_get_vk_image_aspect_mask(dst_resource->format) ==
+                    vkd3d_format_get_vk_image_aspect_mask(src_resource->format))
         {
             FIXME_ONCE("Invalid formats for resource copy. src format #%x, dst format #%x\n",
                     src_resource->format->dxgi_format, dst_resource->format->dxgi_format);
@@ -12558,7 +12561,8 @@ static bool d3d12_command_list_copy_requires_complex_barrier(
     /* Simple WAW hazards are OK, we can handle those inline. Mismatch in aspects might require fallback copies. */
     return info->writes_full_subresource ||
             (info->batch_type == VKD3D_BATCH_TYPE_COPY_IMAGE &&
-             info->dst_format->vk_aspect_mask != info->src_format->vk_aspect_mask);
+             vkd3d_format_get_vk_image_aspect_mask(info->dst_format) !=
+                     vkd3d_format_get_vk_image_aspect_mask(info->src_format));
 }
 
 static void d3d12_command_list_before_copy_texture_region(struct d3d12_command_list *list,
@@ -12668,7 +12672,9 @@ static void d3d12_command_list_before_copy_texture_region(struct d3d12_command_l
     {
         d3d12_command_list_track_resource_usage(list, dst_resource, !info->writes_full_resource);
 
-        if (!unified || info->writes_full_subresource || info->dst_format->vk_aspect_mask != info->src_format->vk_aspect_mask)
+        if (!unified || info->writes_full_subresource ||
+                vkd3d_format_get_vk_image_aspect_mask(info->dst_format) !=
+                        vkd3d_format_get_vk_image_aspect_mask(info->src_format))
         {
             d3d12_command_list_copy_image_transition_images(list, batch, dst_resource, info->dst_format,
                     src_resource, info->src_format, &info->copy.image, info->writes_full_subresource,
@@ -13249,7 +13255,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
         /* Don't trigger false positive for depth-stencil <-> color copies. */
         if (dst_resource->format->byte_count * dst_resource->format->block_byte_count !=
             src_resource->format->byte_count * src_resource->format->block_byte_count &&
-            dst_resource->format->vk_aspect_mask == src_resource->format->vk_aspect_mask)
+            vkd3d_format_get_vk_image_aspect_mask(dst_resource->format) ==
+                    vkd3d_format_get_vk_image_aspect_mask(src_resource->format))
         {
             FIXME_ONCE("Invalid formats for resource copy. src format #%x, dst format #%x\n",
                     src_resource->format->dxgi_format, dst_resource->format->dxgi_format);
@@ -13284,8 +13291,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
 
                 if (plane_count == 1)
                 {
-                    vk_image_copy.dstSubresource.aspectMask = dst_resource->format->vk_aspect_mask;
-                    vk_image_copy.srcSubresource.aspectMask = src_resource->format->vk_aspect_mask;
+                    vk_image_copy.dstSubresource.aspectMask = vkd3d_format_get_vk_image_aspect_mask(dst_resource->format);
+                    vk_image_copy.srcSubresource.aspectMask = vkd3d_format_get_vk_image_aspect_mask(src_resource->format);
                 }
 
                 writes_full_subresource = !d3d12_command_list_is_predicated(list) &&
@@ -13361,7 +13368,7 @@ static void d3d12_command_list_end_transfer_batch_if_trivial(struct d3d12_comman
     if (list->transfer_batch.batch_type == VKD3D_BATCH_TYPE_COPY_IMAGE &&
         (copy->dstSubresource.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) &&
         copy->dstSubresource.aspectMask == copy->srcSubresource.aspectMask &&
-        copy->dstSubresource.aspectMask != dst_resource->format->vk_aspect_mask)
+        copy->dstSubresource.aspectMask != vkd3d_format_get_vk_image_aspect_mask(dst_resource->format))
     {
         /* If we have a depth-stencil image, and we're trying to only copy depth,
          * we speculate that app might want to copy stencil aspect too, and therefore we should batch. */
@@ -13746,7 +13753,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
         vk_image_barrier.image = tiled_res->res.vk_image;
 
         /* The entire resource must be in the appropriate copy state */
-        vk_image_barrier.subresourceRange.aspectMask = tiled_res->format->vk_aspect_mask;
+        vk_image_barrier.subresourceRange.aspectMask = vkd3d_format_get_vk_image_aspect_mask(tiled_res->format);
         vk_image_barrier.subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
         vk_image_barrier.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
 
@@ -13755,9 +13762,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
         {
             VkExtent3D align = list->allocator->transfer_granularity;
 
-            if (((tiled_res->format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+            if (((vk_image_barrier.subresourceRange.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
                     !list->device->device_info.depth_aspect_copy_on_transfer) ||
-                ((tiled_res->format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+                ((vk_image_barrier.subresourceRange.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) &&
                     !list->device->device_info.stencil_aspect_copy_on_transfer))
             {
                 d3d12_command_list_copy_queue_fallback(list);
@@ -13927,7 +13934,8 @@ static const struct vkd3d_format *d3d12_command_list_get_resolve_format(struct d
      * pass in the stencil plane as subresource 1, but may also use a format
      * for which we only have one aspect flag set. Just ignore the explicit
      * format in that case so that we always know the full aspect mask. */
-    if (dst_resource->format->vk_aspect_mask == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+    if (vkd3d_format_get_vk_image_aspect_mask(dst_resource->format) ==
+            (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
         return dst_resource->format;
 
     return vkd3d_format_from_d3d12_resource_desc(list->device, &dst_resource->desc, format);
@@ -13984,7 +13992,8 @@ enum vkd3d_resolve_image_path d3d12_command_list_select_resolve_path(struct d3d1
         return VKD3D_RESOLVE_IMAGE_PATH_UNSUPPORTED;
     }
 
-    if (dst_resource->format->vk_aspect_mask != src_resource->format->vk_aspect_mask)
+    if (vkd3d_format_get_vk_image_aspect_mask(dst_resource->format) !=
+            vkd3d_format_get_vk_image_aspect_mask(src_resource->format))
     {
         /* Mismatched aspects may happen with some typeless formats */
         path = VKD3D_RESOLVE_IMAGE_PATH_RENDER_PASS_PIPELINE;
@@ -14103,7 +14112,8 @@ enum vkd3d_resolve_image_path d3d12_command_list_select_resolve_path(struct d3d1
             path = VKD3D_RESOLVE_IMAGE_PATH_SCRATCH_RENDER_PASS_PIPELINE;
         }
         else if (mode == D3D12_RESOLVE_MODE_AVERAGE &&
-                dst_resource->format->vk_aspect_mask == src_resource->format->vk_aspect_mask &&
+                vkd3d_format_get_vk_image_aspect_mask(dst_resource->format) ==
+                        vkd3d_format_get_vk_image_aspect_mask(src_resource->format) &&
                 dst_resource->format->vk_format == vkd3d_format->vk_format &&
                 src_resource->format->vk_format == vkd3d_format->vk_format &&
                 is_color)
@@ -15611,7 +15621,7 @@ static void vk_image_memory_barrier_subresources_from_d3d12_texture_barrier(
         /* SubresourceIndex path. */
         if (range->IndexOrFirstMipLevel == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
         {
-            vk_range->aspectMask = resource->format->vk_aspect_mask;
+            vk_range->aspectMask = vkd3d_format_get_vk_image_aspect_mask(resource->format);
             vk_range->baseMipLevel = 0;
             vk_range->baseArrayLayer = 0;
             vk_range->levelCount = VK_REMAINING_MIP_LEVELS;
@@ -15657,7 +15667,7 @@ static void vk_image_memory_barrier_subresources_from_d3d12_texture_barrier(
     /* In a decay, need to transition everything that we promoted back to the common state.
      * DSV decay is all or nothing, so just use a full transition. */
     if ((dsv_decay_mask & VKD3D_DEPTH_PLANE_OPTIMAL) &&
-            (resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT))
+            (vkd3d_format_get_vk_image_aspect_mask(resource->format) & VK_IMAGE_ASPECT_DEPTH_BIT))
     {
         vk_range->aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
         vk_range->baseMipLevel = 0;
@@ -15667,7 +15677,7 @@ static void vk_image_memory_barrier_subresources_from_d3d12_texture_barrier(
     }
 
     if ((dsv_decay_mask & VKD3D_STENCIL_PLANE_OPTIMAL) &&
-            (resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT))
+            (vkd3d_format_get_vk_image_aspect_mask(resource->format) & VK_IMAGE_ASPECT_STENCIL_BIT))
     {
         vk_range->aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
         vk_range->baseMipLevel = 0;
@@ -15715,7 +15725,7 @@ static void vk_image_memory_barrier_for_transition(
         /* In a decay, need to transition everything that we promoted back to the common state.
          * DSV decay is all or nothing, so just use a full transition. */
         if ((dsv_decay_mask & VKD3D_DEPTH_PLANE_OPTIMAL) &&
-                (resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT))
+                (vkd3d_format_get_vk_image_aspect_mask(resource->format) & VK_IMAGE_ASPECT_DEPTH_BIT))
         {
             image_barrier->subresourceRange.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
             image_barrier->subresourceRange.baseMipLevel = 0;
@@ -15725,7 +15735,7 @@ static void vk_image_memory_barrier_for_transition(
         }
 
         if ((dsv_decay_mask & VKD3D_STENCIL_PLANE_OPTIMAL) &&
-                (resource->format->vk_aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT))
+                (vkd3d_format_get_vk_image_aspect_mask(resource->format) & VK_IMAGE_ASPECT_STENCIL_BIT))
         {
             image_barrier->subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
             image_barrier->subresourceRange.baseMipLevel = 0;
@@ -15741,7 +15751,7 @@ static void vk_image_memory_barrier_for_transition(
     }
     else
     {
-        image_barrier->subresourceRange.aspectMask = resource->format->vk_aspect_mask;
+        image_barrier->subresourceRange.aspectMask = vkd3d_format_get_vk_image_aspect_mask(resource->format);
         image_barrier->subresourceRange.baseMipLevel = 0;
         image_barrier->subresourceRange.baseArrayLayer = 0;
         image_barrier->subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
@@ -16568,7 +16578,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
 
                     if (transition->Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
                     {
-                        vk_subresource_layers.aspectMask = preserve_resource->format->vk_aspect_mask;
+                        vk_subresource_layers.aspectMask = vkd3d_format_get_vk_image_aspect_mask(preserve_resource->format);
                         vk_subresource_layers.baseArrayLayer = 0;
                         vk_subresource_layers.layerCount = d3d12_resource_desc_get_layer_count(&preserve_resource->desc);
 
@@ -16582,7 +16592,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                     {
                         vk_subresource = d3d12_resource_get_vk_subresource(preserve_resource, transition->Subresource, false);
                         vk_subresource_layers = vk_subresource_layers_from_subresource(&vk_subresource);
-                        vk_subresource.aspectMask = preserve_resource->format->vk_aspect_mask;
+                        vk_subresource.aspectMask = vkd3d_format_get_vk_image_aspect_mask(preserve_resource->format);
                         d3d12_command_list_update_subresource_data(list, preserve_resource, vk_subresource_layers);
                     }
                 }
@@ -18080,7 +18090,7 @@ static bool vkd3d_rtv_and_aspects_fully_cover_resource(const struct d3d12_resour
         return false;
 
     /* Check that we're clearing all aspects. */
-    return resource->format->vk_aspect_mask == clear_aspects &&
+    return vkd3d_format_get_vk_image_aspect_mask(resource->format) == clear_aspects &&
             resource->desc.MipLevels == 1 &&
             view->info.texture.layer_idx == 0 &&
             view->info.texture.layer_count >= resource->desc.DepthOrArraySize; /* takes care of REMAINING_LAYERS as well. */
@@ -18097,7 +18107,7 @@ static VkImageAspectFlags d3d12_barrier_subresource_range_covers_aspects(const s
     if (range->NumMipLevels == 0)
     {
         if (range->IndexOrFirstMipLevel == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
-            return resource->format->vk_aspect_mask;
+            return vkd3d_format_get_vk_image_aspect_mask(resource->format);
         else if (d3d12_resource_desc_get_sub_resource_count_per_plane(&resource->desc) == 1)
             return vk_image_aspect_flags_from_d3d12(resource->format, range->IndexOrFirstMipLevel);
         else
@@ -18122,7 +18132,7 @@ static bool d3d12_barrier_subresource_range_covers_resource(const struct d3d12_r
         const D3D12_BARRIER_SUBRESOURCE_RANGE *range)
 {
     return d3d12_barrier_subresource_range_covers_aspects(resource, range) ==
-            resource->format->vk_aspect_mask;
+            vkd3d_format_get_vk_image_aspect_mask(resource->format);
 }
 
 static void d3d12_command_list_defer_attachment_clear(struct d3d12_command_list *list, struct d3d12_resource *resource,
@@ -20357,7 +20367,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DiscardResource(d3d12_command_l
         vk_subresource_range.baseArrayLayer = 0;
         vk_subresource_range.levelCount = VK_REMAINING_MIP_LEVELS;
         vk_subresource_range.layerCount = VK_REMAINING_ARRAY_LAYERS;
-        vk_subresource_range.aspectMask = texture->format->vk_aspect_mask;
+        vk_subresource_range.aspectMask = vkd3d_format_get_vk_image_aspect_mask(texture->format);
 
         d3d12_command_list_discard_attachment_barrier(list,
                 texture, &vk_subresource_range, !has_unbound_subresource);
@@ -23831,7 +23841,7 @@ static void d3d12_command_list_setup_render_pass_attachment_resolve(
     key.u.texture.format = format;
     key.u.texture.image_usage = (aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) ?
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    key.u.texture.aspect_mask = resource->format->vk_aspect_mask;
+    key.u.texture.aspect_mask = vkd3d_format_get_vk_image_aspect_mask(resource->format);
 
     dst = vk_image_subresource_layers_from_d3d12(
             resource->format, resolve->pSubresourceParameters[0].SrcSubresource,
@@ -31244,7 +31254,7 @@ bool vk_image_memory_barrier_for_initial_transition(const struct d3d12_resource 
     barrier->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier->image = resource->res.vk_image;
-    barrier->subresourceRange.aspectMask = resource->format->vk_aspect_mask;
+    barrier->subresourceRange.aspectMask = vkd3d_format_get_vk_image_aspect_mask(resource->format);
     barrier->subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
     barrier->subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
 

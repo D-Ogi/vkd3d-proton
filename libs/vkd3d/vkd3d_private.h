@@ -7941,10 +7941,18 @@ static inline unsigned int d3d12_resource_desc_get_sub_resource_count(const stru
     return d3d12_resource_desc_get_sub_resource_count_per_plane(desc) * (format ? format->plane_count : 1);
 }
 
+static inline VkImageAspectFlags vkd3d_format_get_vk_image_aspect_mask(const struct vkd3d_format *format)
+{
+    if (format->plane_count == 2 &&
+            (format->vk_aspect_mask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)))
+        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    return format->vk_aspect_mask;
+}
+
 static inline unsigned int d3d12_resource_get_sub_resource_count(const struct d3d12_resource *resource)
 {
     return d3d12_resource_desc_get_sub_resource_count_per_plane(&resource->desc) *
-            (resource->format ? vkd3d_popcount(resource->format->vk_aspect_mask) : 1);
+            (resource->format ? resource->format->plane_count : 1);
 }
 
 #ifndef D3D12_STANDARD_MULTISAMPLE_PATTERN

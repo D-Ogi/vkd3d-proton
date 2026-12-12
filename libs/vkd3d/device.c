@@ -4779,7 +4779,7 @@ static HRESULT d3d12_device_get_format_support(struct d3d12_device *device, D3D1
     }
 
     /* Do not support tiled resources for planar formats, matches D3D12. */
-    if (!format->is_emulated && is_power_of_two(format->vk_aspect_mask))
+    if (!format->is_emulated && is_power_of_two(vkd3d_format_get_vk_image_aspect_mask(format)))
     {
         if ((image_features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) &&
                 device->device_info.features2.features.sparseResidencyImage2D)
