@@ -2891,16 +2891,22 @@ static struct vkd3d_shader_transform_feedback_info *vkd3d_shader_transform_feedb
     if (!xfb_info)
         return NULL;
 
-    new_buffer_strides = vkd3d_malloc(so_desc->NumStrides * sizeof(*new_buffer_strides));
-    if (!new_buffer_strides)
-        goto fail;
-    memcpy(new_buffer_strides, so_desc->pBufferStrides, so_desc->NumStrides * sizeof(*new_buffer_strides));
+    if (so_desc->NumStrides)
+    {
+        new_buffer_strides = vkd3d_malloc(so_desc->NumStrides * sizeof(*new_buffer_strides));
+        if (!new_buffer_strides)
+            goto fail;
+        memcpy(new_buffer_strides, so_desc->pBufferStrides, so_desc->NumStrides * sizeof(*new_buffer_strides));
+    }
     xfb_info->buffer_strides = new_buffer_strides;
 
-    new_entries = vkd3d_malloc(so_desc->NumEntries * sizeof(*new_entries));
-    if (!new_entries)
-        goto fail;
-    memcpy(new_entries, so_desc->pSODeclaration, so_desc->NumEntries * sizeof(*new_entries));
+    if (so_desc->NumEntries)
+    {
+        new_entries = vkd3d_malloc(so_desc->NumEntries * sizeof(*new_entries));
+        if (!new_entries)
+            goto fail;
+        memcpy(new_entries, so_desc->pSODeclaration, so_desc->NumEntries * sizeof(*new_entries));
+    }
     xfb_info->elements = new_entries;
 
     for (i = 0; i < so_desc->NumEntries; i++, num_duped++)
@@ -6119,6 +6125,13 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
             goto fail;
         }
 
+        if (!so_desc->pSODeclaration || so_desc->NumStrides > D3D12_SO_BUFFER_SLOT_COUNT ||
+                (so_desc->NumStrides && !so_desc->pBufferStrides))
+        {
+            hr = E_INVALIDARG;
+            goto fail;
+        }
+
         graphics->cached_desc.xfb_info = vkd3d_shader_transform_feedback_info_dup(so_desc);
 
         if (!graphics->cached_desc.xfb_info)
@@ -6129,11 +6142,13 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
 
         for (i = 0; i < graphics->cached_desc.xfb_info->element_count; i++)
         {
-            if (graphics->cached_desc.xfb_info->elements[i].semantic_name)
+            unsigned int slot = graphics->cached_desc.xfb_info->elements[i].output_slot;
+            if (slot >= D3D12_SO_BUFFER_SLOT_COUNT)
             {
-                graphics->xfb_buffer_count = max(graphics->xfb_buffer_count,
-                        graphics->cached_desc.xfb_info->elements[i].output_slot + 1u);
+                hr = E_INVALIDARG;
+                goto fail;
             }
+            graphics->xfb_buffer_count = max(graphics->xfb_buffer_count, slot + 1u);
         }
 
         if (graphics->stage_flags & VK_SHADER_STAGE_GEOMETRY_BIT)
@@ -7142,21 +7157,43 @@ static HRESULT d3d12_partial_so_capture_desc(const struct d3d12_pipeline_state_d
     for (i = 0; i < signature->element_count; ++i)
     {
         const struct vkd3d_shader_signature_element *e = &signature->elements[i];
+        unsigned int mask, span_start, span_end;
         if (!e->semantic_name || e->stream_index >= 4 || (!desc->gs.BytecodeLength && e->stream_index) ||
                 !(e->mask & 15u))
             return E_INVALIDARG;
-        first = vkd3d_bitmask_tzcnt32(e->mask & 15u);
-        for (c = first; c < 4; ++c)
-            if (e->mask & (1u << c))
-            {
-                if (words[e->stream_index]++ >= 128 || n >= 512)
-                    return E_INVALIDARG;
+        mask = e->mask & 15u;
+        first = vkd3d_bitmask_tzcnt32(mask);
+        if (e->sysval_semantic == VKD3D_SV_POSITION)
+        {
+            /* dxil-spirv forces SV_Position outputs to vec4 regardless of mask. */
+            span_start = 0;
+            span_end = 4;
+        }
+        else
+        {
+            span_start = first;
+            span_end = first + 1;
+            for (c = first + 1; c < 4; ++c)
+                if (mask & (1u << c))
+                    span_end = c + 1;
+        }
+        for (c = span_start; c < span_end; ++c)
+        {
+            if (words[e->stream_index]++ >= 128 || n >= 512)
+                return E_INVALIDARG;
+            if (mask & (1u << c))
                 entries[n++] = (D3D12_SO_DECLARATION_ENTRY){e->stream_index,
                         e->semantic_name, e->semantic_index, c - first, 1, e->stream_index};
-            }
+            else if (e->sysval_semantic == VKD3D_SV_POSITION && c == 0)
+                /* Anchor dxil_output_remap at component 0 so vec4 gl_Position does not
+                 * shift into the next output; StartComponent 4 cannot match user SO entries. */
+                entries[n++] = (D3D12_SO_DECLARATION_ENTRY){e->stream_index,
+                        e->semantic_name, e->semantic_index, 4, 1, e->stream_index};
+            else
+                entries[n++] = (D3D12_SO_DECLARATION_ENTRY){e->stream_index,
+                        NULL, 0, 0, 1, e->stream_index};
+        }
     }
-    if (!n)
-        return E_INVALIDARG;
     for (i = 0; i < 4; ++i)
         strides[i] = 512;
     *so = (D3D12_STREAM_OUTPUT_DESC){entries, n, strides, 4, 0};
@@ -7167,10 +7204,10 @@ static HRESULT d3d12_partial_so_build_table(const D3D12_STREAM_OUTPUT_DESC *so,
         const struct vkd3d_shader_transform_feedback_info *canonical, bool geometry,
         struct bc250_pgp_so_table *table)
 {
-    unsigned int positions[4] = {0}, canonical_words[4], tails[512];
+    unsigned int positions[4] = {0}, implied_strides[4] = {0}, canonical_words[4], tails[512];
     unsigned int i, j, c, source, n, buffer, stream, component;
     if (!so || !canonical || !table || !so->NumEntries || !so->pSODeclaration ||
-            !so->NumStrides || so->NumStrides > 4 || !so->pBufferStrides ||
+            so->NumStrides > 4 || (so->NumStrides && !so->pBufferStrides) ||
             (so->RasterizedStream != D3D12_SO_NO_RASTERIZED_STREAM && so->RasterizedStream >= 4))
         return E_INVALIDARG;
     memset(table, 0, sizeof(*table));
@@ -7180,17 +7217,32 @@ static HRESULT d3d12_partial_so_build_table(const D3D12_STREAM_OUTPUT_DESC *so,
     memset(table->head, 0xff, sizeof(table->head));
     memset(tails, 0xff, sizeof(tails));
     memset(table->buffer_stream, 0xff, sizeof(table->buffer_stream));
-    for (i = 0; i < so->NumStrides; ++i)
+    for (i = 0; i < so->NumEntries; ++i)
     {
-        if (so->pBufferStrides[i] > 2048 || (so->pBufferStrides[i] & 3u))
+        const D3D12_SO_DECLARATION_ENTRY *e = &so->pSODeclaration[i];
+        if (e->OutputSlot >= 4 || !e->ComponentCount || e->ComponentCount > 512 ||
+                implied_strides[e->OutputSlot] > 2048 - 4 * e->ComponentCount)
             return E_INVALIDARG;
-        table->stride[i] = so->pBufferStrides[i];
+        implied_strides[e->OutputSlot] += 4 * e->ComponentCount;
+    }
+    for (i = 0; i < 4; ++i)
+    {
+        if (i < so->NumStrides)
+        {
+            if (so->pBufferStrides[i] > 2048 || (so->pBufferStrides[i] & 3u))
+                return E_INVALIDARG;
+            table->stride[i] = so->pBufferStrides[i];
+        }
+        else
+        {
+            table->stride[i] = implied_strides[i];
+        }
     }
     for (i = 0; i < so->NumEntries; ++i)
     {
         const D3D12_SO_DECLARATION_ENTRY *e = &so->pSODeclaration[i];
         buffer = e->OutputSlot; stream = e->Stream;
-        if (buffer >= so->NumStrides || stream >= 4 || (!geometry && stream) ||
+        if (buffer >= 4 || stream >= 4 || (!geometry && stream) ||
                 !e->ComponentCount || (e->SemanticName && (e->StartComponent >= 4 ||
                 e->ComponentCount > 4 - e->StartComponent)))
             return E_INVALIDARG;
@@ -7200,12 +7252,13 @@ static HRESULT d3d12_partial_so_build_table(const D3D12_STREAM_OUTPUT_DESC *so,
         if (table->buffer_stream[buffer] != BC250_PGP_SO_END && table->buffer_stream[buffer] != stream)
             return E_INVALIDARG;
         table->buffer_stream[buffer] = stream;
+        if (table->stride[buffer])
+            table->buffer_mask |= 1u << buffer;
         if (!e->SemanticName)
         {
             positions[buffer] += 4 * e->ComponentCount;
             continue;
         }
-        table->buffer_mask |= 1u << buffer;
         for (c = 0; c < e->ComponentCount; ++c)
         {
             component = e->StartComponent + c;
@@ -7228,7 +7281,7 @@ static HRESULT d3d12_partial_so_build_table(const D3D12_STREAM_OUTPUT_DESC *so,
                 }
             }
             n = table->destination_count;
-            if (source == BC250_PGP_SO_END || n >= BC250_PGP_SO_DESTINATIONS || positions[buffer] > 508)
+            if (source == BC250_PGP_SO_END || n >= BC250_PGP_SO_DESTINATIONS || positions[buffer] > 2044)
                 return E_INVALIDARG;
             table->destinations[n] = (struct bc250_pgp_so_destination){buffer, positions[buffer], BC250_PGP_SO_END};
             if (tails[source] == BC250_PGP_SO_END)
@@ -7240,7 +7293,7 @@ static HRESULT d3d12_partial_so_build_table(const D3D12_STREAM_OUTPUT_DESC *so,
             positions[buffer] += 4;
         }
     }
-    if (!table->destination_count)
+    if (!table->buffer_mask)
         return E_INVALIDARG;
     return S_OK;
 }

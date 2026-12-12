@@ -8517,8 +8517,11 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
     if (pso_invalidates_rp)
         d3d12_command_list_end_current_render_pass(list, false);
 
-    /* We can't change pipelines while transform feedback is active, so end the render pass here if necessary. */
-    if (list->command_buffer_pipeline != vk_pipeline && list->xfb_buffer_count)
+    /* We can't change pipelines while transform feedback is active, and entering
+     * a transform feedback pipeline inside an active render pass would skip
+     * vkCmdBindTransformFeedbackBuffersEXT / vkCmdBeginTransformFeedbackEXT. */
+    if (list->command_buffer_pipeline != vk_pipeline &&
+            (list->xfb_buffer_count || list->state->graphics.xfb_buffer_count))
         d3d12_command_list_end_current_render_pass(list, true);
 
     list->dsv_plane_optimal_mask = dsv_plane_optimal_mask;
@@ -9930,10 +9933,11 @@ static bool d3d12_command_list_fixup_null_xfb_buffers(struct d3d12_command_list 
         if (list->so_buffers[i])
             continue;
 
-        /* We can't bind actual null buffers for transform feedback, so just allocate a minimal
-         * amount of scratch memory. This is safe because out-of-bounds writes will be discarded.
-         * We never expect to hit this path in practice, so don't try to be clever about caching
-         * the allocation or anything, just make sure not to crash. */
+        /* We can't bind VK_NULL_HANDLE for transform feedback, so bind a valid scratch
+         * handle with size 0. Although VUID-vkCmdBindTransformFeedbackBuffersEXT-pSizes-02362
+         * forbids size 0 in strict validation, RADV GFX10-GFX12 honors size 0 directly on
+         * both legacy (VGT_STRMOUT_BUFFER_SIZE = 0) and NGG streamout so 0 primitives are
+         * written and SO_OVERFLOW_PREDICATE fires accurately instead of absorbing into 16 B. */
         if (!scratch.buffer)
         {
             if (!d3d12_command_allocator_allocate_scratch_memory(list->allocator,
@@ -9946,7 +9950,7 @@ static bool d3d12_command_list_fixup_null_xfb_buffers(struct d3d12_command_list 
 
         list->so_buffers[i] = scratch.buffer;
         list->so_buffer_offsets[i] = scratch.offset;
-        list->so_buffer_sizes[i] = VKD3D_NULL_BUFFER_SIZE;
+        list->so_buffer_sizes[i] = 0;
     }
 
     return true;
@@ -17437,7 +17441,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(d3d12_command_list
 
     for (i = 0; i < view_count; ++i)
     {
-        if (views[i].BufferLocation && views[i].SizeInBytes)
+        if (views && views[i].BufferLocation && views[i].SizeInBytes)
         {
             resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, views[i].BufferLocation);
             if (resource)
