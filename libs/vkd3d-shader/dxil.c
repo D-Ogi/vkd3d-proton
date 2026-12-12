@@ -2577,6 +2577,94 @@ end:
     return ret;
 }
 
+static const char *vkd3d_dxil_strip_mangled_prefix(const char *s)
+{
+    return (s && s[0] == '\x01') ? s + 1 : s;
+}
+
+static bool vkd3d_dxil_is_mangled_name(const char *s)
+{
+    const char *q;
+
+    if (!s)
+        return false;
+    q = strchr(s, '?');
+    return q && strchr(q + 1, '@') != NULL;
+}
+
+static bool vkd3d_dxil_entry_matches(const char *mangled_entry,
+        const char *demangled_entry, const char *query)
+{
+    if (vkd3d_dxil_is_mangled_name(query))
+        return strcmp(vkd3d_dxil_strip_mangled_prefix(mangled_entry),
+                vkd3d_dxil_strip_mangled_prefix(query)) == 0;
+    return strcmp(demangled_entry, query) == 0;
+}
+
+/* Construct MSVC-mangled alias "\x01?<new_name>@<sig>" from orig_mangled when renaming an unmangled export.
+ * Returns false only on OOM; sets *out_name = NULL if orig_mangled has no MSVC qualified-name terminator. */
+static bool vkd3d_dxil_remangle_name(const char *orig_mangled, const char *new_name, WCHAR **out_name)
+{
+    const char *q, *p, *suffix;
+    size_t suffix_len, new_len, alloc_len;
+    char *buf, *dst;
+    WCHAR *wide;
+
+    *out_name = NULL;
+
+    if (!orig_mangled || !new_name || !*new_name)
+        return true;
+
+    q = strchr(orig_mangled, '?');
+    if (!q)
+        return true;
+
+    p = q + 1;
+    suffix = NULL;
+    while (*p)
+    {
+        if (*p == '@')
+        {
+            suffix = p;
+            break;
+        }
+        if (*p >= '0' && *p <= '9')
+        {
+            p++;
+            continue;
+        }
+        p = strchr(p, '@');
+        if (!p)
+            break;
+        p++;
+    }
+
+    if (!suffix)
+        return true;
+
+    suffix_len = strlen(suffix);
+    new_len = strlen(new_name);
+    alloc_len = 2 + new_len + 1 + suffix_len + 1;
+    if (!(buf = vkd3d_malloc(alloc_len)))
+        return false;
+
+    dst = buf;
+    *dst++ = '\x01';
+    *dst++ = '?';
+    memcpy(dst, new_name, new_len);
+    dst += new_len;
+    *dst++ = '@';
+    memcpy(dst, suffix, suffix_len + 1);
+
+    wide = vkd3d_dup_entry_point(buf);
+    vkd3d_free(buf);
+    if (!wide)
+        return false;
+
+    *out_name = wide;
+    return true;
+}
+
 int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
         const D3D12_DXIL_LIBRARY_DESC *library_desc,
         unsigned int identifier,
@@ -2594,6 +2682,7 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
     const char *demangled_entry;
     const char *mangled_entry;
     char *ascii_entry = NULL;
+    char *name_utf8 = NULL;
     vkd3d_shader_hash_t hash;
     unsigned int count, i, j;
     unsigned int rdat_count;
@@ -2615,20 +2704,38 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
             library_desc->DXILLibrary.BytecodeLength,
             &blob) != DXIL_SPV_SUCCESS)
     {
+        ERR("Failed to parse DXIL blob (size %zu).\n", library_desc->DXILLibrary.BytecodeLength);
         ret = VKD3D_ERROR_INVALID_ARGUMENT;
         goto end;
     }
 
     rdat_count = dxil_spv_parsed_blob_get_num_rdat_subobjects(blob);
 
+    if (dxil_spv_parsed_blob_get_num_entry_points(blob, &count) != DXIL_SPV_SUCCESS)
+    {
+        ERR("Failed to query DXIL library entry point count.\n");
+        ret = VKD3D_ERROR_INVALID_ARGUMENT;
+        goto end;
+    }
+
     if (library_desc->NumExports)
     {
         for (i = 0; i < library_desc->NumExports; i++)
         {
-            if (library_desc->pExports[i].ExportToRename)
-                ascii_entry = vkd3d_strdup_w_utf8(library_desc->pExports[i].ExportToRename, 0);
+            const D3D12_EXPORT_DESC *export_desc = &library_desc->pExports[i];
+            bool has_rename = export_desc->ExportToRename != NULL;
+            unsigned int matched_entries = 0;
+            unsigned int k;
+
+            if (has_rename)
+                ascii_entry = vkd3d_strdup_w_utf8(export_desc->ExportToRename, 0);
             else
-                ascii_entry = vkd3d_strdup_w_utf8(library_desc->pExports[i].Name, 0);
+                ascii_entry = vkd3d_strdup_w_utf8(export_desc->Name, 0);
+            if (!ascii_entry)
+            {
+                ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                goto end;
+            }
 
             /* An export can point to a subobject or an entry point. */
             for (j = 0; j < rdat_count; j++)
@@ -2653,69 +2760,175 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
                     ret = VKD3D_ERROR_OUT_OF_MEMORY;
                     goto end;
                 }
+                if (has_rename)
+                {
+                    WCHAR *renamed = vkd3d_wstrdup(export_desc->Name);
+                    if (!renamed)
+                    {
+                        vkd3d_shader_dxil_free_library_subobject(subobject);
+                        ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                        goto end;
+                    }
+                    vkd3d_free(subobject->name);
+                    subobject->name = renamed;
+
+                    if (subobject->kind == VKD3D_SHADER_SUBOBJECT_KIND_HIT_GROUP)
+                    {
+                        WCHAR *hg_renamed = vkd3d_wstrdup(export_desc->Name);
+                        if (!hg_renamed)
+                        {
+                            vkd3d_shader_dxil_free_library_subobject(subobject);
+                            ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                            goto end;
+                        }
+                        vkd3d_free((void *)subobject->data.hit_group.HitGroupExport);
+                        subobject->data.hit_group.HitGroupExport = hg_renamed;
+                    }
+                }
                 *subobjects_count += 1;
                 vkd3d_free(ascii_entry);
                 ascii_entry = NULL;
+                continue;
             }
-            else
+
+            if (has_rename)
             {
-                stage = dxil_spv_parsed_blob_get_shader_stage_for_entry(blob, ascii_entry);
-                if (stage == DXIL_SPV_STAGE_UNKNOWN)
+                name_utf8 = vkd3d_strdup_w_utf8(export_desc->Name, 0);
+                if (!name_utf8)
                 {
-                    ret = VKD3D_ERROR_INVALID_ARGUMENT;
+                    ret = VKD3D_ERROR_OUT_OF_MEMORY;
                     goto end;
                 }
+            }
 
-                new_entry.real_entry_point = ascii_entry;
-                new_entry.debug_entry_point = NULL;
-                new_entry.plain_entry_point = vkd3d_wstrdup(library_desc->pExports[i].Name);
-                new_entry.mangled_entry_point = NULL;
-                new_entry.identifier = identifier;
-                new_entry.stage = convert_stage(stage);
-                new_entry.pipeline_variant_index = UINT32_MAX;
-                new_entry.stage_index = UINT32_MAX;
-                new_entry.export_index = UINT32_MAX;
+            {
+                const char *export_name_utf8 = has_rename ? name_utf8 : ascii_entry;
+                bool export_name_is_mangled = vkd3d_dxil_is_mangled_name(export_name_utf8);
 
-                if (stage == DXIL_SPV_STAGE_COMPUTE)
+                for (k = 0; k < count; k++)
                 {
-                    /* Parse node information as well. */
-                    dxil_spv_node_output_data node_output_data;
-                    dxil_spv_node_input_data node_input_data;
-                    unsigned int entry_index, num_outputs;
+                    dxil_spv_parsed_blob_get_entry_point_name(blob, k, &mangled_entry);
+                    dxil_spv_parsed_blob_get_entry_point_demangled_name(blob, k, &demangled_entry);
 
-                    if (dxil_spv_parsed_blob_get_entry_index_by_name(blob, ascii_entry, &entry_index) == DXIL_SPV_SUCCESS)
+                    if (!vkd3d_dxil_entry_matches(mangled_entry, demangled_entry, ascii_entry))
+                        continue;
+
+                    stage = dxil_spv_parsed_blob_get_shader_stage_for_entry(blob, mangled_entry);
+                    if (stage == DXIL_SPV_STAGE_UNKNOWN)
+                        continue;
+
+                    memset(&new_entry, 0, sizeof(new_entry));
+                    new_entry.real_entry_point = vkd3d_strdup(mangled_entry);
+                    new_entry.debug_entry_point = vkd3d_strdup(has_rename ? export_name_utf8 : demangled_entry);
+                    if (!new_entry.real_entry_point || !new_entry.debug_entry_point)
                     {
-                        if (dxil_spv_parsed_blob_get_entry_point_export_index(blob, entry_index,
+                        ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                        goto end;
+                    }
+
+                    if (export_name_is_mangled)
+                    {
+                        new_entry.plain_entry_point = NULL;
+                        new_entry.mangled_entry_point = has_rename
+                                ? vkd3d_wstrdup(export_desc->Name)
+                                : vkd3d_dup_entry_point(mangled_entry);
+                        if (!new_entry.mangled_entry_point)
+                        {
+                            ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                            goto end;
+                        }
+                    }
+                    else
+                    {
+                        new_entry.plain_entry_point = vkd3d_wstrdup(export_desc->Name);
+                        if (!new_entry.plain_entry_point)
+                        {
+                            ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                            goto end;
+                        }
+
+                        if (has_rename)
+                        {
+                            if (vkd3d_dxil_is_mangled_name(mangled_entry) &&
+                                    !vkd3d_dxil_remangle_name(mangled_entry, export_name_utf8,
+                                            &new_entry.mangled_entry_point))
+                            {
+                                ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                                goto end;
+                            }
+                        }
+                        else
+                        {
+                            new_entry.mangled_entry_point = vkd3d_dup_entry_point(mangled_entry);
+                            if (!new_entry.mangled_entry_point)
+                            {
+                                ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                                goto end;
+                            }
+                        }
+                    }
+
+                    new_entry.identifier = identifier;
+                    new_entry.stage = convert_stage(stage);
+                    new_entry.pipeline_variant_index = UINT32_MAX;
+                    new_entry.stage_index = UINT32_MAX;
+                    new_entry.export_index = UINT32_MAX;
+
+                    if (stage == DXIL_SPV_STAGE_COMPUTE)
+                    {
+                        /* Parse node information as well. */
+                        dxil_spv_node_output_data node_output_data;
+                        dxil_spv_node_input_data node_input_data;
+                        unsigned int num_outputs;
+
+                        if (dxil_spv_parsed_blob_get_entry_point_export_index(blob, k,
                                 &new_entry.export_index) != DXIL_SPV_SUCCESS)
                             new_entry.export_index = UINT32_MAX;
 
-                        if (dxil_spv_parsed_blob_get_entry_point_node_input(blob, entry_index, &node_input_data) == DXIL_SPV_SUCCESS)
+                        if (dxil_spv_parsed_blob_get_entry_point_node_input(blob, k, &node_input_data) == DXIL_SPV_SUCCESS)
                             vkd3d_shader_dxil_dup_node_input(&new_entry, &node_input_data);
 
-                        if (dxil_spv_parsed_blob_get_entry_point_num_node_outputs(blob, entry_index, &num_outputs) == DXIL_SPV_SUCCESS)
+                        if (dxil_spv_parsed_blob_get_entry_point_num_node_outputs(blob, k, &num_outputs) == DXIL_SPV_SUCCESS)
                             for (j = 0; j < num_outputs; j++)
-                                if (dxil_spv_parsed_blob_get_entry_point_node_output(blob, entry_index, j, &node_output_data) == DXIL_SPV_SUCCESS)
+                                if (dxil_spv_parsed_blob_get_entry_point_node_output(blob, k, j, &node_output_data) == DXIL_SPV_SUCCESS)
                                     vkd3d_shader_dxil_dup_node_output(&new_entry, &node_output_data);
                     }
+
+                    if (!vkd3d_array_reserve((void**)entry_points, entry_point_size,
+                            *entry_point_count + 1, sizeof(new_entry)))
+                    {
+                        ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                        goto end;
+                    }
+                    (*entry_points)[(*entry_point_count)++] = new_entry;
+                    memset(&new_entry, 0, sizeof(new_entry));
+                    matched_entries++;
                 }
-
-                ascii_entry = NULL;
-
-                vkd3d_array_reserve((void**)entry_points, entry_point_size,
-                        *entry_point_count + 1, sizeof(new_entry));
-                (*entry_points)[(*entry_point_count)++] = new_entry;
-                memset(&new_entry, 0, sizeof(new_entry));
             }
+
+            if (!matched_entries)
+            {
+                if (dxil_spv_parsed_blob_has_function(blob, ascii_entry))
+                {
+                    TRACE("Skipping non-shader exported library function '%s'.\n", ascii_entry);
+                }
+                else
+                {
+                    ERR("Failed to resolve DXIL library export %u/%u '%s'.\n",
+                            i, library_desc->NumExports, ascii_entry);
+                    ret = VKD3D_ERROR_INVALID_ARGUMENT;
+                    goto end;
+                }
+            }
+
+            vkd3d_free(name_utf8);
+            name_utf8 = NULL;
+            vkd3d_free(ascii_entry);
+            ascii_entry = NULL;
         }
     }
     else
     {
-        if (dxil_spv_parsed_blob_get_num_entry_points(blob, &count) != DXIL_SPV_SUCCESS)
-        {
-            ret = VKD3D_ERROR_INVALID_ARGUMENT;
-            goto end;
-        }
-
         for (i = 0; i < count; i++)
         {
             dxil_spv_parsed_blob_get_entry_point_name(blob, i, &mangled_entry);
@@ -2785,6 +2998,7 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
     }
 
 end:
+    vkd3d_free(name_utf8);
     vkd3d_free(ascii_entry);
     vkd3d_free(new_entry.mangled_entry_point);
     vkd3d_free(new_entry.plain_entry_point);

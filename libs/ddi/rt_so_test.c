@@ -10,6 +10,7 @@
 #include "../../tests/shaders/rt/headers/default.h"
 #include "../../tests/shaders/rt/headers/collection_handle_invariance.h"
 #include "../../tests/shaders/rt/headers/embedded_subobject.h"
+#include "rt_so_exports_fixture.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1117,12 +1118,375 @@ static void test_collection_shader_config_optional_pipeline_config_and_rename(vo
     destroy_mock_device(device);
 }
 
+static void test_dxil_library_exports_overloads_mangling_and_helpers(void)
+{
+    struct d3d12_device *device = create_mock_device();
+    D3D12_RAYTRACING_SHADER_CONFIG scfg = { 16, 8 };
+    D3D12_RAYTRACING_PIPELINE_CONFIG pcfg = { 1 };
+    D3D12_STATE_SUBOBJECT subs[4];
+    D3D12_STATE_OBJECT_DESC desc;
+    D3D12_DXIL_LIBRARY_DESC lib;
+    struct vkd3d_shader_library_entry_point *entries = NULL;
+    struct vkd3d_shader_library_subobject *subobjects = NULL;
+    size_t entries_size = 0, entries_count = 0;
+    size_t subobjects_size = 0, subobjects_count = 0;
+    struct d3d12_rt_state_object *rtpso = NULL;
+    ID3D12StateObjectProperties *props = NULL;
+    HRESULT hr;
+    int ret;
+
+    /* 1. Mangled-only exports with and without leading 0x01: plain_entry_point == NULL,
+     *    mangled_entry_point populated, GetShaderIdentifier matches with and without 0x01. */
+    {
+        D3D12_EXPORT_DESC exports[2] = {
+            { u"?RayGen@@YAXXZ", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"\x01?OverloadedMiss@@YAXUPayloadA@@@Z", NULL, D3D12_EXPORT_FLAG_NONE },
+        };
+        memset(&lib, 0, sizeof(lib));
+        lib.DXILLibrary.pShaderBytecode = rt_so_exports_fixture_code;
+        lib.DXILLibrary.BytecodeLength = sizeof(rt_so_exports_fixture_code);
+        lib.NumExports = 2;
+        lib.pExports = exports;
+
+        ret = vkd3d_shader_dxil_append_library_entry_points_and_subobjects(&lib, 0,
+                &entries, &entries_size, &entries_count,
+                &subobjects, &subobjects_size, &subobjects_count);
+        CHECK(ret == VKD3D_OK && entries_count == 2,
+                "Mangled exports (with/without 0x01) must resolve 2 entries (ret=%d count=%zu)",
+                ret, entries_count);
+        if (entries_count == 2)
+        {
+            CHECK(entries[0].plain_entry_point == NULL && entries[0].mangled_entry_point != NULL,
+                    "Mangled-only RayGen must have NULL plain_entry_point and non-NULL mangled_entry_point");
+            CHECK(entries[1].plain_entry_point == NULL && entries[1].mangled_entry_point != NULL,
+                    "Mangled-only OverloadedMiss must have NULL plain_entry_point and non-NULL mangled_entry_point");
+        }
+        vkd3d_shader_dxil_free_library_entry_points(entries, entries_count);
+        vkd3d_shader_dxil_free_library_subobjects(subobjects, subobjects_count);
+        entries = NULL; entries_size = 0; entries_count = 0;
+        subobjects = NULL; subobjects_size = 0; subobjects_count = 0;
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subs[0].pDesc = &lib;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+        subs[1].pDesc = &scfg;
+        subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subs[2].pDesc = &pcfg;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 3;
+        desc.pSubobjects = subs;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso);
+        CHECK(hr == S_OK && rtpso && g_mock.last_group_count == 2,
+                "RTPSO with mangled-only exports must succeed with 2 groups (hr=%#x groups=%u)",
+                (unsigned)hr, g_mock.last_group_count);
+        if (rtpso)
+        {
+            hr = ID3D12StateObject_QueryInterface(&rtpso->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&props);
+            if (hr == S_OK && props)
+            {
+                void *id_rg_01 = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"\x01?RayGen@@YAXXZ");
+                void *id_rg_no01 = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"?RayGen@@YAXXZ");
+                void *id_rg_plain = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"RayGen");
+                void *id_miss_01 = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"\x01?OverloadedMiss@@YAXUPayloadA@@@Z");
+                void *id_miss_no01 = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"?OverloadedMiss@@YAXUPayloadA@@@Z");
+                CHECK(id_rg_01 != NULL && id_rg_01 == id_rg_no01 && id_rg_plain == NULL,
+                        "Mangled-only RayGen must resolve with/without 0x01 and not by plain name");
+                CHECK(id_miss_01 != NULL && id_miss_01 == id_miss_no01 && id_miss_01 != id_rg_01,
+                        "Mangled-only OverloadedMiss must resolve with/without 0x01");
+                ID3D12StateObjectProperties_Release(props);
+                props = NULL;
+            }
+            ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+            rtpso = NULL;
+        }
+    }
+
+    /* 2. Multi-overload unmangled export: Name = OverloadedMiss emits BOTH overloads. */
+    {
+        D3D12_EXPORT_DESC exports[1] = {
+            { u"OverloadedMiss", NULL, D3D12_EXPORT_FLAG_NONE },
+        };
+        memset(&lib, 0, sizeof(lib));
+        lib.DXILLibrary.pShaderBytecode = rt_so_exports_fixture_code;
+        lib.DXILLibrary.BytecodeLength = sizeof(rt_so_exports_fixture_code);
+        lib.NumExports = 1;
+        lib.pExports = exports;
+
+        ret = vkd3d_shader_dxil_append_library_entry_points_and_subobjects(&lib, 0,
+                &entries, &entries_size, &entries_count,
+                &subobjects, &subobjects_size, &subobjects_count);
+        CHECK(ret == VKD3D_OK && entries_count == 2,
+                "Unmangled OverloadedMiss must emit both overloads (ret=%d count=%zu)",
+                ret, entries_count);
+        if (entries_count == 2)
+        {
+            CHECK(vkd3d_export_strequal(entries[0].plain_entry_point, u"OverloadedMiss") &&
+                    vkd3d_export_strequal(entries[1].plain_entry_point, u"OverloadedMiss") &&
+                    entries[0].mangled_entry_point && entries[1].mangled_entry_point &&
+                    !vkd3d_export_strequal(entries[0].mangled_entry_point, entries[1].mangled_entry_point),
+                    "Both OverloadedMiss entries must share plain name and keep distinct mangled names");
+        }
+        vkd3d_shader_dxil_free_library_entry_points(entries, entries_count);
+        vkd3d_shader_dxil_free_library_subobjects(subobjects, subobjects_count);
+        entries = NULL; entries_size = 0; entries_count = 0;
+        subobjects = NULL; subobjects_size = 0; subobjects_count = 0;
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subs[0].pDesc = &lib;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+        subs[1].pDesc = &scfg;
+        subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subs[2].pDesc = &pcfg;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 3;
+        desc.pSubobjects = subs;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso);
+        CHECK(hr == S_OK && rtpso && g_mock.last_group_count == 2,
+                "RTPSO with overloaded miss export must emit 2 groups (hr=%#x groups=%u)",
+                (unsigned)hr, g_mock.last_group_count);
+        if (rtpso)
+        {
+            hr = ID3D12StateObject_QueryInterface(&rtpso->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&props);
+            if (hr == S_OK && props)
+            {
+                void *id_a = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"?OverloadedMiss@@YAXUPayloadA@@@Z");
+                void *id_b = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"\x01?OverloadedMiss@@YAXUPayloadB@@@Z");
+                CHECK(id_a != NULL && id_b != NULL && id_a != id_b,
+                        "OverloadedMiss must yield distinct identifiers for PayloadA (%p) and PayloadB (%p)",
+                        id_a, id_b);
+                ID3D12StateObjectProperties_Release(props);
+                props = NULL;
+            }
+            ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+            rtpso = NULL;
+        }
+    }
+
+    /* 3. ExportToRename re-mangling: both unmangled multi-overload rename and specific mangled rename. */
+    {
+        D3D12_EXPORT_DESC exports[2] = {
+            { u"RenamedMiss", u"OverloadedMiss", D3D12_EXPORT_FLAG_NONE },
+            { u"SingleMiss", u"?OverloadedMiss@@YAXUPayloadB@@@Z", D3D12_EXPORT_FLAG_NONE },
+        };
+        memset(&lib, 0, sizeof(lib));
+        lib.DXILLibrary.pShaderBytecode = rt_so_exports_fixture_code;
+        lib.DXILLibrary.BytecodeLength = sizeof(rt_so_exports_fixture_code);
+        lib.NumExports = 2;
+        lib.pExports = exports;
+
+        ret = vkd3d_shader_dxil_append_library_entry_points_and_subobjects(&lib, 0,
+                &entries, &entries_size, &entries_count,
+                &subobjects, &subobjects_size, &subobjects_count);
+        CHECK(ret == VKD3D_OK && entries_count == 3,
+                "Renamed multi-overload + single mangled rename must emit 3 entries (ret=%d count=%zu)",
+                ret, entries_count);
+        if (entries_count == 3)
+        {
+            bool saw_ren_a = false, saw_ren_b = false, saw_single_b = false;
+            size_t i;
+            for (i = 0; i < entries_count; i++)
+            {
+                if (vkd3d_export_strequal(entries[i].plain_entry_point, u"RenamedMiss") &&
+                        vkd3d_export_strequal(entries[i].mangled_entry_point, u"\x01?RenamedMiss@@YAXUPayloadA@@@Z"))
+                    saw_ren_a = true;
+                if (vkd3d_export_strequal(entries[i].plain_entry_point, u"RenamedMiss") &&
+                        vkd3d_export_strequal(entries[i].mangled_entry_point, u"\x01?RenamedMiss@@YAXUPayloadB@@@Z"))
+                    saw_ren_b = true;
+                if (vkd3d_export_strequal(entries[i].plain_entry_point, u"SingleMiss") &&
+                        vkd3d_export_strequal(entries[i].mangled_entry_point, u"\x01?SingleMiss@@YAXUPayloadB@@@Z"))
+                    saw_single_b = true;
+            }
+            CHECK(saw_ren_a && saw_ren_b && saw_single_b,
+                    "Expected remangled aliases RenamedMiss(A=%d,B=%d) and SingleMiss(B=%d)",
+                    saw_ren_a, saw_ren_b, saw_single_b);
+        }
+        vkd3d_shader_dxil_free_library_entry_points(entries, entries_count);
+        vkd3d_shader_dxil_free_library_subobjects(subobjects, subobjects_count);
+        entries = NULL; entries_size = 0; entries_count = 0;
+        subobjects = NULL; subobjects_size = 0; subobjects_count = 0;
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subs[0].pDesc = &lib;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+        subs[1].pDesc = &scfg;
+        subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subs[2].pDesc = &pcfg;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 3;
+        desc.pSubobjects = subs;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso);
+        CHECK(hr == S_OK && rtpso && g_mock.last_group_count == 3,
+                "RTPSO with renamed overloads must succeed with 3 groups (hr=%#x groups=%u)",
+                (unsigned)hr, g_mock.last_group_count);
+        if (rtpso)
+        {
+            hr = ID3D12StateObject_QueryInterface(&rtpso->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&props);
+            if (hr == S_OK && props)
+            {
+                void *id_s = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"SingleMiss");
+                void *id_sm = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"?SingleMiss@@YAXUPayloadB@@@Z");
+                void *id_ra = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"\x01?RenamedMiss@@YAXUPayloadA@@@Z");
+                void *id_rb = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"?RenamedMiss@@YAXUPayloadB@@@Z");
+                CHECK(id_s != NULL && id_s == id_sm && id_ra != NULL && id_rb != NULL && id_ra != id_rb,
+                        "Remangled renamed exports must resolve via GetShaderIdentifier");
+                ID3D12StateObjectProperties_Release(props);
+                props = NULL;
+            }
+            ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+            rtpso = NULL;
+        }
+    }
+
+    /* 4. Non-shader exported helper functions (plain, namespaced, nested, back-ref, mangled with/without 0x01)
+     *    are skipped cleanly; namespaced shader NS::NsMiss resolves via GetShaderIdentifier; missing export fails. */
+    {
+        D3D12_EXPORT_DESC exports[9] = {
+            { u"RayGen", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"NS::NsMiss", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"ExportHelper", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"NS::NsHelper", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"Outer::Inner::NestedHelper", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"Foo::Foo", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"?ExportHelper@@YAMM@Z", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"\x01?NsHelper@NS@@YAMM@Z", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"?Foo@0@YAMM@Z", NULL, D3D12_EXPORT_FLAG_NONE },
+        };
+        memset(&lib, 0, sizeof(lib));
+        lib.DXILLibrary.pShaderBytecode = rt_so_exports_fixture_code;
+        lib.DXILLibrary.BytecodeLength = sizeof(rt_so_exports_fixture_code);
+        lib.NumExports = 9;
+        lib.pExports = exports;
+
+        ret = vkd3d_shader_dxil_append_library_entry_points_and_subobjects(&lib, 0,
+                &entries, &entries_size, &entries_count,
+                &subobjects, &subobjects_size, &subobjects_count);
+        CHECK(ret == VKD3D_OK && entries_count == 2,
+                "Non-shader helpers (including NS::, Outer::Inner::, Foo::Foo) must skip cleanly leaving 2 shaders (ret=%d count=%zu)",
+                ret, entries_count);
+        vkd3d_shader_dxil_free_library_entry_points(entries, entries_count);
+        vkd3d_shader_dxil_free_library_subobjects(subobjects, subobjects_count);
+        entries = NULL; entries_size = 0; entries_count = 0;
+        subobjects = NULL; subobjects_size = 0; subobjects_count = 0;
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subs[0].pDesc = &lib;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
+        subs[1].pDesc = &scfg;
+        subs[2].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subs[2].pDesc = &pcfg;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 3;
+        desc.pSubobjects = subs;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso);
+        CHECK(hr == S_OK && rtpso && g_mock.last_group_count == 2,
+                "RTPSO with skipped helpers and NS::NsMiss must succeed (hr=%#x groups=%u)",
+                (unsigned)hr, g_mock.last_group_count);
+        if (rtpso)
+        {
+            hr = ID3D12StateObject_QueryInterface(&rtpso->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&props);
+            if (hr == S_OK && props)
+            {
+                void *id_ns = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"NS::NsMiss");
+                CHECK(id_ns != NULL,
+                        "Namespaced shader NS::NsMiss must resolve via GetShaderIdentifier (not split as subtype)");
+                ID3D12StateObjectProperties_Release(props);
+                props = NULL;
+            }
+            ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+            rtpso = NULL;
+        }
+    }
+
+    /* 5. Genuinely missing export name must still fail with VKD3D_ERROR_INVALID_ARGUMENT / E_INVALIDARG. */
+    {
+        D3D12_EXPORT_DESC bad_export = { u"DefinitelyMissingFunction", NULL, D3D12_EXPORT_FLAG_NONE };
+        memset(&lib, 0, sizeof(lib));
+        lib.DXILLibrary.pShaderBytecode = rt_so_exports_fixture_code;
+        lib.DXILLibrary.BytecodeLength = sizeof(rt_so_exports_fixture_code);
+        lib.NumExports = 1;
+        lib.pExports = &bad_export;
+
+        ret = vkd3d_shader_dxil_append_library_entry_points_and_subobjects(&lib, 0,
+                &entries, &entries_size, &entries_count,
+                &subobjects, &subobjects_size, &subobjects_count);
+        CHECK(ret == VKD3D_ERROR_INVALID_ARGUMENT,
+                "Missing export must fail with VKD3D_ERROR_INVALID_ARGUMENT (got %d)", ret);
+        vkd3d_shader_dxil_free_library_entry_points(entries, entries_count);
+        vkd3d_shader_dxil_free_library_subobjects(subobjects, subobjects_count);
+        entries = NULL; entries_size = 0; entries_count = 0;
+        subobjects = NULL; subobjects_size = 0; subobjects_count = 0;
+    }
+
+    /* 6. RDAT subobject rename via D3D12_DXIL_LIBRARY_DESC::pExports. */
+    {
+        D3D12_EXPORT_DESC rdat_exports[6] = {
+            { u"thg_from_dxil_rename", u"thg", D3D12_EXPORT_FLAG_NONE },
+            { u"RayClosestHit", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"config", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"grs", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"lrs_other1", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"exports3", NULL, D3D12_EXPORT_FLAG_NONE },
+        };
+        memset(&lib, 0, sizeof(lib));
+        lib.DXILLibrary.pShaderBytecode = embedded_subobject_code_dxil;
+        lib.DXILLibrary.BytecodeLength = sizeof(embedded_subobject_code_dxil);
+        lib.NumExports = 6;
+        lib.pExports = rdat_exports;
+
+        subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subs[0].pDesc = &lib;
+        subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
+        subs[1].pDesc = &pcfg;
+        desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+        desc.NumSubobjects = 2;
+        desc.pSubobjects = subs;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso);
+        CHECK(hr == S_OK && rtpso && g_mock.last_group_count == 1,
+                "RDAT hit group renamed in DXIL_LIBRARY_DESC must succeed (hr=%#x groups=%u)",
+                (unsigned)hr, g_mock.last_group_count);
+        if (rtpso)
+        {
+            hr = ID3D12StateObject_QueryInterface(&rtpso->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&props);
+            if (hr == S_OK && props)
+            {
+                void *id_new = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"thg_from_dxil_rename");
+                void *id_old = ID3D12StateObjectProperties_GetShaderIdentifier(props, u"thg");
+                CHECK(id_new != NULL && id_old == NULL,
+                        "Renamed RDAT hit group must expose thg_from_dxil_rename (%p) and hide thg (%p)",
+                        id_new, id_old);
+                ID3D12StateObjectProperties_Release(props);
+                props = NULL;
+            }
+            ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+            rtpso = NULL;
+        }
+    }
+
+    destroy_mock_device(device);
+}
+
 int main(void)
 {
     test_null_guards();
     test_empty_and_partial_config_collections();
     test_uncompiled_hitgroup_deferral_and_destruction_notifier();
     test_collection_shader_config_optional_pipeline_config_and_rename();
+    test_dxil_library_exports_overloads_mangling_and_helpers();
 
     if (failures)
     {

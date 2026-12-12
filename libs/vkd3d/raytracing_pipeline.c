@@ -257,20 +257,76 @@ static HRESULT STDMETHODCALLTYPE d3d12_state_object_GetDevice(ID3D12StateObject 
     return d3d12_device_query_interface(state_object->device, iid, device);
 }
 
+static bool vkd3d_export_is_mangled_w(const WCHAR *name)
+{
+    size_t i;
+    bool seen_q = false;
+
+    if (!name)
+        return false;
+
+    for (i = 0; name[i] != 0; i++)
+    {
+        if (!seen_q)
+        {
+            if (name[i] == '?')
+                seen_q = true;
+        }
+        else if (name[i] == '@')
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static const WCHAR *vkd3d_export_find_hitgroup_subtype(const WCHAR *export_name, size_t len)
+{
+    static const WCHAR suffix_intersection[] = u"::intersection";
+    static const WCHAR suffix_anyhit[] = u"::anyhit";
+    static const WCHAR suffix_closesthit[] = u"::closesthit";
+    const WCHAR *suffixes[3] = { suffix_intersection, suffix_anyhit, suffix_closesthit };
+    size_t i;
+
+    for (i = 0; i < ARRAY_SIZE(suffixes); i++)
+    {
+        size_t slen = vkd3d_wcslen(suffixes[i]);
+        if (len >= slen && vkd3d_export_strequal(export_name + (len - slen), suffixes[i]))
+            return export_name + (len - slen);
+    }
+
+    return NULL;
+}
+
 static uint32_t d3d12_state_object_get_export_index(struct d3d12_rt_state_object *object,
         const WCHAR *export_name, const WCHAR **out_subtype)
 {
     const WCHAR *subtype = NULL;
-    size_t i, n;
+    size_t i, full_len, n;
 
-    /* Need to check for hitgroup::{closesthit,anyhit,intersection}. */
-    n = 0;
-    while (export_name[n] != 0 && export_name[n] != ':')
-        n++;
+    if (!export_name)
+        return UINT32_MAX;
 
-    if (export_name[n] == ':')
-        subtype = export_name + n;
+    full_len = vkd3d_wcslen(export_name);
 
+    /* Try exact full-name match first so namespaced exports (e.g. NS::Func) are never split. */
+    for (i = 0; i < object->exports_count; i++)
+    {
+        if (vkd3d_export_strequal_substr(export_name, full_len, object->exports[i].mangled_export) ||
+                vkd3d_export_strequal_substr(export_name, full_len, object->exports[i].plain_export))
+        {
+            *out_subtype = NULL;
+            return i;
+        }
+    }
+
+    /* Fall back to hitgroup::{closesthit,anyhit,intersection} suffix lookup. */
+    subtype = vkd3d_export_find_hitgroup_subtype(export_name, full_len);
+    if (!subtype)
+        return UINT32_MAX;
+
+    n = (size_t)(subtype - export_name);
     for (i = 0; i < object->exports_count; i++)
     {
         if (vkd3d_export_strequal_substr(export_name, n, object->exports[i].mangled_export) ||
@@ -868,8 +924,16 @@ static HRESULT d3d12_state_object_append_deferred_entry_point(
 
     if (export_desc && export_desc->ExportToRename)
     {
-        if (!(dup_entry->plain_entry_point = vkd3d_wstrdup(export_desc->Name)))
-            return E_OUTOFMEMORY;
+        if (vkd3d_export_is_mangled_w(export_desc->Name))
+        {
+            if (!(dup_entry->mangled_entry_point = vkd3d_wstrdup(export_desc->Name)))
+                return E_OUTOFMEMORY;
+        }
+        else
+        {
+            if (!(dup_entry->plain_entry_point = vkd3d_wstrdup(export_desc->Name)))
+                return E_OUTOFMEMORY;
+        }
     }
     else
     {
@@ -2430,7 +2494,9 @@ static HRESULT d3d12_state_object_compile_pipeline_variant(struct d3d12_rt_state
         if (!d3d12_root_signature_is_layout_compatible(variant->global_root_signature, per_entry_global_signature))
             continue;
 
-        RT_TRACE("Compiling entry point: %s (stage = #%x).\n", debugstr_w(entry->plain_entry_point), entry->stage);
+        RT_TRACE("Compiling entry point: %s (stage = #%x).\n",
+                debugstr_w(entry->plain_entry_point ? entry->plain_entry_point : entry->mangled_entry_point),
+                entry->stage);
 
         local_signature = d3d12_state_object_pipeline_data_get_root_signature(
                 VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE, data, entry);
@@ -2783,94 +2849,101 @@ static HRESULT d3d12_state_object_compile_pipeline_variant(struct d3d12_rt_state
 
         for (j = 0; j < num_groups_to_export; j++)
         {
-            const struct d3d12_rt_state_object_identifier *input_export;
-            uint32_t input_index;
+            size_t match_begin, match_end, k;
 
             if (collection->num_exports == 0)
             {
-                input_export = &collection->object->exports[j];
-
-                /* An export might not be compatible with this global root signature. */
-                if (input_export->pipeline_variant_index != collection_variant_index)
-                    continue;
-
-                input_index = j;
-                vkd3d_array_reserve((void **)&data->exports, &data->exports_size,
-                        data->exports_count + 1, sizeof(*data->exports));
-
-                export = &data->exports[data->exports_count];
-                memset(export, 0, sizeof(*export));
-
-                if (input_export->plain_export)
-                    export->plain_export = vkd3d_wstrdup(input_export->plain_export);
-                if (input_export->mangled_export)
-                    export->mangled_export = vkd3d_wstrdup(input_export->mangled_export);
+                match_begin = j;
+                match_end = j + 1;
             }
             else
             {
-                const WCHAR *original_export;
-                const WCHAR *subtype = NULL;
+                match_begin = 0;
+                match_end = collection->object->exports_count;
+            }
 
-                if (collection->exports[j].ExportToRename)
-                    original_export = collection->exports[j].ExportToRename;
-                else
-                    original_export = collection->exports[j].Name;
+            for (k = match_begin; k < match_end; k++)
+            {
+                const struct d3d12_rt_state_object_identifier *input_export = &collection->object->exports[k];
 
-                input_index = d3d12_state_object_get_export_index(collection->object, original_export, &subtype);
-                if (subtype || input_index == UINT32_MAX)
+                if (collection->num_exports != 0)
                 {
-                    /* If we import things, but don't use them, this can happen. Just ignore it. */
-                    continue;
+                    const WCHAR *original_export = collection->exports[j].ExportToRename
+                            ? collection->exports[j].ExportToRename
+                            : collection->exports[j].Name;
+
+                    if (!vkd3d_export_strequal(original_export, input_export->mangled_export) &&
+                            !vkd3d_export_strequal(original_export, input_export->plain_export))
+                        continue;
                 }
 
-                input_export = &collection->object->exports[input_index];
-
                 /* An export might not be compatible with this global root signature. */
                 if (input_export->pipeline_variant_index != collection_variant_index)
                     continue;
 
-                vkd3d_array_reserve((void **)&data->exports, &data->exports_size,
-                        data->exports_count + 1, sizeof(*data->exports));
+                if (!vkd3d_array_reserve((void **)&data->exports, &data->exports_size,
+                        data->exports_count + 1, sizeof(*data->exports)))
+                    return E_OUTOFMEMORY;
 
                 export = &data->exports[data->exports_count];
                 memset(export, 0, sizeof(*export));
 
-                export->plain_export = vkd3d_wstrdup(collection->exports[j].Name);
-                export->mangled_export = NULL;
+                if (collection->num_exports == 0 || !collection->exports[j].ExportToRename)
+                {
+                    bool select_mangled_only = collection->num_exports != 0 &&
+                            vkd3d_export_is_mangled_w(collection->exports[j].Name);
+
+                    if (!select_mangled_only && input_export->plain_export)
+                        export->plain_export = vkd3d_wstrdup(input_export->plain_export);
+                    if (input_export->mangled_export)
+                        export->mangled_export = vkd3d_wstrdup(input_export->mangled_export);
+                    else if (select_mangled_only)
+                        export->mangled_export = vkd3d_wstrdup(collection->exports[j].Name);
+                }
+                else if (vkd3d_export_is_mangled_w(collection->exports[j].Name))
+                {
+                    export->plain_export = NULL;
+                    export->mangled_export = vkd3d_wstrdup(collection->exports[j].Name);
+                }
+                else
+                {
+                    export->plain_export = vkd3d_wstrdup(collection->exports[j].Name);
+                    export->mangled_export = NULL;
+                }
+
+                export->general_stage_index = input_export->general_stage_index;
+                export->closest_stage_index = input_export->closest_stage_index;
+                export->anyhit_stage_index = input_export->anyhit_stage_index;
+                export->intersection_stage_index = input_export->intersection_stage_index;
+                export->general_stage = input_export->general_stage;
+
+                if (export->general_stage_index != VK_SHADER_UNUSED_KHR)
+                    export->general_stage_index += pstage_offset;
+                if (export->closest_stage_index != VK_SHADER_UNUSED_KHR)
+                    export->closest_stage_index += pstage_offset;
+                if (export->anyhit_stage_index != VK_SHADER_UNUSED_KHR)
+                    export->anyhit_stage_index += pstage_offset;
+                if (export->intersection_stage_index != VK_SHADER_UNUSED_KHR)
+                    export->intersection_stage_index += pstage_offset;
+
+                /* If we inherited from a real pipeline, we must observe the rules of AddToStateObject().
+                 * SBT pointer must be invariant as well as its contents.
+                 * Vulkan does not guarantee this without VK_EXT_pipeline_library_group_handles,
+                 * but we can validate and accept the pipeline if implementation happens to satisfy this rule. */
+                if (collection->object->type == D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE ||
+                        object->device->device_info.pipeline_library_group_handles_features.pipelineLibraryGroupHandles)
+                {
+                    export->inherited_collection_index = (int)i;
+                }
+                else
+                    export->inherited_collection_index = -1;
+                export->inherited_collection_export_index = (uint32_t)k;
+
+                export->pipeline_variant_index = pipeline_variant_index;
+                export->per_variant_group_index = pgroup_offset + input_export->per_variant_group_index;
+
+                data->exports_count += 1;
             }
-
-            export->general_stage_index = input_export->general_stage_index;
-            export->closest_stage_index = input_export->closest_stage_index;
-            export->anyhit_stage_index = input_export->anyhit_stage_index;
-            export->intersection_stage_index = input_export->intersection_stage_index;
-            export->general_stage = input_export->general_stage;
-
-            if (export->general_stage_index != VK_SHADER_UNUSED_KHR)
-                export->general_stage_index += pstage_offset;
-            if (export->closest_stage_index != VK_SHADER_UNUSED_KHR)
-                export->closest_stage_index += pstage_offset;
-            if (export->anyhit_stage_index != VK_SHADER_UNUSED_KHR)
-                export->anyhit_stage_index += pstage_offset;
-            if (export->intersection_stage_index != VK_SHADER_UNUSED_KHR)
-                export->intersection_stage_index += pstage_offset;
-
-            /* If we inherited from a real pipeline, we must observe the rules of AddToStateObject().
-             * SBT pointer must be invariant as well as its contents.
-             * Vulkan does not guarantee this without VK_EXT_pipeline_library_group_handles,
-             * but we can validate and accept the pipeline if implementation happens to satisfy this rule. */
-            if (collection->object->type == D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE ||
-                    object->device->device_info.pipeline_library_group_handles_features.pipelineLibraryGroupHandles)
-            {
-                export->inherited_collection_index = (int)i;
-            }
-            else
-                export->inherited_collection_index = -1;
-            export->inherited_collection_export_index = input_index;
-
-            export->pipeline_variant_index = pipeline_variant_index;
-            export->per_variant_group_index = pgroup_offset + input_export->per_variant_group_index;
-
-            data->exports_count += 1;
         }
 
         vkd3d_array_reserve((void **)&data->vk_libraries, &data->vk_libraries_size,

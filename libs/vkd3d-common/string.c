@@ -67,10 +67,27 @@ WCHAR *vkd3d_wstrdup(const WCHAR *str)
     return duped;
 }
 
+static const WCHAR *vkd3d_export_strip_mangled_prefix_w(const WCHAR *s)
+{
+    if (s && s[0] == 1 && s[1] == '?')
+        return s + 1;
+    return s;
+}
+
+static const char *vkd3d_export_strip_mangled_prefix_a(const char *s)
+{
+    if (s && s[0] == '\x01' && s[1] == '?')
+        return s + 1;
+    return s;
+}
+
 bool vkd3d_export_strequal(const WCHAR *a, const WCHAR *b)
 {
     if (!a || !b)
         return false;
+
+    a = vkd3d_export_strip_mangled_prefix_w(a);
+    b = vkd3d_export_strip_mangled_prefix_w(b);
 
     while (*a != '\0' && *b != '\0')
     {
@@ -86,6 +103,9 @@ bool vkd3d_export_strequal_mixed(const WCHAR *a, const char *b)
 {
     if (!a || !b)
         return false;
+
+    a = vkd3d_export_strip_mangled_prefix_w(a);
+    b = vkd3d_export_strip_mangled_prefix_a(b);
 
     while (*a != '\0' && *b != '\0')
     {
@@ -103,6 +123,13 @@ bool vkd3d_export_strequal_substr(const WCHAR *a, size_t expected_n, const WCHAR
 
     if (!a || !b)
         return false;
+
+    if (expected_n >= 2 && a[0] == 1 && a[1] == '?')
+    {
+        a++;
+        expected_n--;
+    }
+    b = vkd3d_export_strip_mangled_prefix_w(b);
 
     while (*a != '\0' && *b != '\0' && n < expected_n)
     {
