@@ -6291,76 +6291,78 @@ bool vkd3d_setup_texture_view(struct d3d12_device *device,
 
     /* If the clamp is defined such that it would only access mip levels
      * outside the view range, don't make a view and use a NULL descriptor.
-     * The clamp is absolute, and not affected by the baseMipLevel. */
-    miplevel_clamp_fixed = vkd3d_float_to_fixed_24_8(desc->miplevel_clamp);
-
-    if (miplevel_clamp_fixed <= vkd3d_float_to_fixed_24_8(desc->miplevel_idx + desc->miplevel_count - 1))
+     * The clamp is absolute, and not affected by the baseMipLevel.
+     * Guard before vkd3d_float_to_fixed_24_8() so large/non-finite clamps
+     * (such as FLT_MAX) do not overflow lroundf() to LONG_MIN on LLP64. */
+    if (!isnan(desc->miplevel_clamp) && desc->miplevel_clamp > (float)desc->miplevel_idx)
     {
-        if (desc->miplevel_clamp > (float)desc->miplevel_idx)
+        const uint32_t max_level = desc->miplevel_idx + desc->miplevel_count - 1;
+
+        if (!isfinite(desc->miplevel_clamp) || desc->miplevel_clamp > (float)(max_level + 1u))
+            return false;
+
+        miplevel_clamp_fixed = vkd3d_float_to_fixed_24_8(desc->miplevel_clamp);
+        if (miplevel_clamp_fixed > vkd3d_float_to_fixed_24_8((float)max_level))
+            return false;
+
+        if (device->device_info.image_view_min_lod_features.minLod)
         {
-            if (device->device_info.image_view_min_lod_features.minLod)
-            {
-                /* Clamp minLod the highest accessed mip level to stay within spec */
-                info->min_lod_desc.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT;
-                info->min_lod_desc.minLod = vkd3d_fixed_24_8_to_float(miplevel_clamp_fixed);
-                vk_prepend_struct(&info->view_desc, &info->min_lod_desc);
-            }
-            else
-            {
-                FIXME_ONCE("Cannot handle MinResourceLOD clamp of %f correctly.\n", desc->miplevel_clamp);
-                /* This is not correct, but it's the best we can do without VK_EXT_image_view_min_lod.
-                 * It should at least avoid a scenario where implicit LOD fetches from invalid levels. */
-                clamp_base_level = (uint32_t)desc->miplevel_clamp;
-                end_level = info->view_desc.subresourceRange.baseMipLevel + info->view_desc.subresourceRange.levelCount;
-                info->view_desc.subresourceRange.levelCount = end_level - clamp_base_level;
-                info->view_desc.subresourceRange.baseMipLevel = clamp_base_level;
-            }
+            /* Clamp minLod the highest accessed mip level to stay within spec */
+            info->min_lod_desc.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT;
+            info->min_lod_desc.minLod = vkd3d_fixed_24_8_to_float(miplevel_clamp_fixed);
+            vk_prepend_struct(&info->view_desc, &info->min_lod_desc);
         }
-
-        info->image_usage_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
-        info->image_usage_create_info.usage = desc->image_usage;
-        vk_prepend_struct(&info->view_desc, &info->image_usage_create_info);
-
-        if (desc->view_type == VK_IMAGE_VIEW_TYPE_3D &&
-                (desc->w_offset != 0 || desc->w_size != VK_REMAINING_3D_SLICES_EXT) &&
-                device->device_info.image_sliced_view_of_3d_features.imageSlicedViewOf3D)
+        else
         {
-            info->sliced_desc.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_SLICED_CREATE_INFO_EXT;
-            info->sliced_desc.pNext = NULL;
-            info->sliced_desc.sliceOffset = desc->w_offset;
-            info->sliced_desc.sliceCount = desc->w_size;
-            vk_prepend_struct(&info->view_desc, &info->sliced_desc);
+            FIXME_ONCE("Cannot handle MinResourceLOD clamp of %f correctly.\n", desc->miplevel_clamp);
+            /* This is not correct, but it's the best we can do without VK_EXT_image_view_min_lod.
+             * It should at least avoid a scenario where implicit LOD fetches from invalid levels. */
+            clamp_base_level = (uint32_t)desc->miplevel_clamp;
+            end_level = info->view_desc.subresourceRange.baseMipLevel + info->view_desc.subresourceRange.levelCount;
+            info->view_desc.subresourceRange.levelCount = end_level - clamp_base_level;
+            info->view_desc.subresourceRange.baseMipLevel = clamp_base_level;
         }
-
-        if (desc->allowed_swizzle &&
-                (format->dxgi_format == DXGI_FORMAT_R8G8_B8G8_UNORM ||
-                 format->dxgi_format == DXGI_FORMAT_G8R8_G8B8_UNORM) &&
-                device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV)
-        {
-            info->subsampled_rgb_border_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_SUBSAMPLED_RGB_BORDER_INFO_MESA;
-            info->subsampled_rgb_border_info.pNext = NULL;
-            info->subsampled_rgb_border_info.rgbBorderOrder = VK_TRUE;
-            vk_prepend_struct(&info->view_desc, &info->subsampled_rgb_border_info);
-        }
-
-        if (format->is_emulated &&
-                format->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
-                desc->aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT &&
-                (desc->image_usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
-                device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV)
-        {
-            info->unorm_depth_clamp_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_UNORM_DEPTH_CLAMP_INFO_MESA;
-            info->unorm_depth_clamp_info.pNext = NULL;
-            info->unorm_depth_clamp_info.clampToUnorm = VK_TRUE;
-            vk_prepend_struct(&info->view_desc, &info->unorm_depth_clamp_info);
-        }
-
-        return true;
     }
-    else
+
+    info->image_usage_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+    info->image_usage_create_info.usage = desc->image_usage;
+    vk_prepend_struct(&info->view_desc, &info->image_usage_create_info);
+
+    if (desc->view_type == VK_IMAGE_VIEW_TYPE_3D &&
+            (desc->w_offset != 0 || desc->w_size != VK_REMAINING_3D_SLICES_EXT) &&
+            device->device_info.image_sliced_view_of_3d_features.imageSlicedViewOf3D)
     {
-        return false;
+        info->sliced_desc.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_SLICED_CREATE_INFO_EXT;
+        info->sliced_desc.pNext = NULL;
+        info->sliced_desc.sliceOffset = desc->w_offset;
+        info->sliced_desc.sliceCount = desc->w_size;
+        vk_prepend_struct(&info->view_desc, &info->sliced_desc);
     }
+
+    if (desc->allowed_swizzle &&
+            (format->dxgi_format == DXGI_FORMAT_R8G8_B8G8_UNORM ||
+             format->dxgi_format == DXGI_FORMAT_G8R8_G8B8_UNORM) &&
+            device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV)
+    {
+        info->subsampled_rgb_border_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_SUBSAMPLED_RGB_BORDER_INFO_MESA;
+        info->subsampled_rgb_border_info.pNext = NULL;
+        info->subsampled_rgb_border_info.rgbBorderOrder = VK_TRUE;
+        vk_prepend_struct(&info->view_desc, &info->subsampled_rgb_border_info);
+    }
+
+    if (format->is_emulated &&
+            format->vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+            desc->aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT &&
+            (desc->image_usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+            device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV)
+    {
+        info->unorm_depth_clamp_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_UNORM_DEPTH_CLAMP_INFO_MESA;
+        info->unorm_depth_clamp_info.pNext = NULL;
+        info->unorm_depth_clamp_info.clampToUnorm = VK_TRUE;
+        vk_prepend_struct(&info->view_desc, &info->unorm_depth_clamp_info);
+    }
+
+    return true;
 }
 
 bool vkd3d_create_texture_view(struct d3d12_device *device, const struct vkd3d_texture_view_desc *desc, struct vkd3d_view **view)
