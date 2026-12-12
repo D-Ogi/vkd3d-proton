@@ -21085,6 +21085,15 @@ STATIC_ASSERT(sizeof(VkDispatchIndirectCommand) == sizeof(D3D12_DISPATCH_ARGUMEN
 STATIC_ASSERT(sizeof(VkDrawIndexedIndirectCommand) == sizeof(D3D12_DRAW_INDEXED_ARGUMENTS));
 STATIC_ASSERT(sizeof(VkDrawIndirectCommand) == sizeof(D3D12_DRAW_ARGUMENTS));
 STATIC_ASSERT(offsetof(VkTraceRaysIndirectCommand2KHR, depth) == offsetof(D3D12_DISPATCH_RAYS_DESC, Depth));
+STATIC_ASSERT(sizeof(VkTraceRaysIndirectCommand2KHR) == sizeof(D3D12_DISPATCH_RAYS_DESC));
+
+#define VKD3D_RT_DGC_SHADER_STAGES \
+        (VK_SHADER_STAGE_RAYGEN_BIT_KHR | \
+         VK_SHADER_STAGE_ANY_HIT_BIT_KHR | \
+         VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | \
+         VK_SHADER_STAGE_MISS_BIT_KHR | \
+         VK_SHADER_STAGE_INTERSECTION_BIT_KHR | \
+         VK_SHADER_STAGE_CALLABLE_BIT_KHR)
 
 static void d3d12_command_list_clear_signature_state(
         struct d3d12_command_list *list,
@@ -21093,8 +21102,9 @@ static void d3d12_command_list_clear_signature_state(
     struct vkd3d_pipeline_bindings *bindings;
     unsigned int i;
 
-    bindings = signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE ?
-          &list->compute_bindings : &list->graphics_bindings;
+    bindings = signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE ||
+            signature->pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING ?
+            &list->compute_bindings : &list->graphics_bindings;
 
     /* Need to clear state to zero if it was part of a command signature. */
     for (i = 0; i < signature->desc.NumArgumentDescs; i++)
@@ -21287,7 +21297,8 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
      * Don't do this on tilers since we'll be introducing more technically unnecessary render pass flushes. */
     if (!list->predication.va && dgc_mode == VKD3D_DGC_MODE_APPLICATION_CALL &&
         !list->device->workarounds.tiler_suspend_resume &&
-        !explicit_preprocess && list->state && list->state->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE &&
+        !explicit_preprocess && signature->pipeline_type != VKD3D_PIPELINE_TYPE_RAY_TRACING &&
+        list->state && list->state->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE &&
         !list->state->graphics.multiview.draw_loop)
     {
         /* FIXME: Will not work if doing indirect breadcrumb trace, but that's not merged. */
@@ -21325,15 +21336,22 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
     {
         if (!d3d12_command_list_update_compute_pipeline(list))
             return;
+        current_pipeline = list->current_pipeline;
+    }
+    else if (signature->pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING)
+    {
+        d3d12_command_list_end_current_render_pass(list, false);
+        if (!d3d12_command_list_update_raygen_pipeline(list) || !list->rt_state_variant)
+            return;
+        current_pipeline = list->rt_state_variant->pipeline;
     }
     else
     {
         d3d12_command_list_promote_dsv_layout(list);
         if (!d3d12_command_list_update_graphics_pipeline(list, signature->pipeline_type))
             return;
+        current_pipeline = list->current_pipeline;
     }
-
-    current_pipeline = list->current_pipeline;
 
     memset(&patch_args, 0, sizeof(patch_args));
     patch_args.debug_tag = 0; /* Modify to non-zero value as desired when debugging. */
@@ -21469,6 +21487,10 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
             !d3d12_command_list_update_compute_state(list))
         return;
 
+    if (signature->pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING &&
+            !d3d12_command_list_update_raygen_state(list))
+        return;
+
     if (!require_ibo_update &&
             signature->desc.pArgumentDescs[signature->desc.NumArgumentDescs - 1].Type ==
                     D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED &&
@@ -21490,7 +21512,8 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
 
     pipeline_info.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT;
     pipeline_info.pNext = NULL;
-    pipeline_info.pipeline = list->current_pipeline;
+    pipeline_info.pipeline = signature->pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING ?
+            list->rt_state_variant->pipeline : list->current_pipeline;
 
     memset(&generated_ext, 0, sizeof(generated_ext));
     generated_ext.sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT;
@@ -21498,6 +21521,8 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
 
     if (signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
         generated_ext.shaderStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    else if (signature->pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING)
+        generated_ext.shaderStages = VKD3D_RT_DGC_SHADER_STAGES;
     else
         generated_ext.shaderStages = list->state->graphics.stage_flags;
 
@@ -21563,6 +21588,13 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
             tag = "EI (compute, indirect count)";
         else
             tag = "EI (compute, direct count)";
+    }
+    else if (signature->pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING)
+    {
+        if (count_buffer)
+            tag = "EI (rt, indirect count)";
+        else
+            tag = "EI (rt, direct count)";
     }
     else
     {
@@ -21999,7 +22031,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
     struct d3d12_view_draw_scope scope;
     uint32_t view;
 
-    if (impl_from_ID3D12CommandSignature(command_signature)->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
+    if (impl_from_ID3D12CommandSignature(command_signature)->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE ||
+            impl_from_ID3D12CommandSignature(command_signature)->pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING)
     {
         d3d12_command_list_ExecuteIndirect_one_view(iface, command_signature, max_command_count,
                 arg_buffer, arg_buffer_offset, count_buffer, count_buffer_offset);
@@ -30582,6 +30615,9 @@ static HRESULT d3d12_command_signature_init_indirect_commands_layout(
                     VK_SHADER_STAGE_TASK_BIT_EXT |
                     VK_SHADER_STAGE_FRAGMENT_BIT;
             break;
+        case VKD3D_PIPELINE_TYPE_RAY_TRACING:
+            create_info.shaderStages = VKD3D_RT_DGC_SHADER_STAGES;
+            break;
         default:
             FIXME("DGC layout for pipeline not implemented");
             return E_NOTIMPL;
@@ -30959,6 +30995,17 @@ static HRESULT d3d12_command_signature_init_state_template_dgc(struct d3d12_comm
                 generic_u32_copy_types = NULL;
                 break;
 
+            case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS:
+                token.type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_TRACE_RAYS2_EXT;
+                required_alignment = sizeof(uint32_t);
+                stream_stride = align(stream_stride, required_alignment);
+                token.offset = stream_stride;
+                stream_stride += sizeof(VkTraceRaysIndirectCommand2KHR);
+                dst_word_offset = token.offset / sizeof(uint32_t);
+                generic_u32_copy_count = sizeof(VkTraceRaysIndirectCommand2KHR) / sizeof(uint32_t);
+                generic_u32_copy_types = NULL;
+                break;
+
             default:
                 FIXME("Unsupported token type %u.\n", argument_desc->Type);
                 hr = E_NOTIMPL;
@@ -31183,10 +31230,14 @@ HRESULT d3d12_command_signature_create(struct d3d12_device *device, struct d3d12
             goto out;
         }
 
-        if (pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING)
+        if (pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING &&
+                ((device->device_info.device_generated_commands_properties.supportedIndirectCommandsShaderStages &
+                        VKD3D_RT_DGC_SHADER_STAGES) != VKD3D_RT_DGC_SHADER_STAGES ||
+                !d3d12_device_supports_ray_tracing_tier_1_0(device) ||
+                !device->device_info.ray_tracing_maintenance1_features.rayTracingMaintenance1 ||
+                !device->device_info.ray_tracing_maintenance1_features.rayTracingPipelineTraceRaysIndirect2))
         {
-            /* Very similar idea as indirect compute would be. */
-            FIXME("State template is required for indirect ray tracing, but it is unimplemented.\n");
+            FIXME("Device generated commands does not support indirect ray tracing.\n");
             if (VKD3D_CONFIG_FLAG_IS_SET(FAIL_UNSUPPORTED_STATE_TEMPLATE))
             {
                 hr = E_NOTIMPL;

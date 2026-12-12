@@ -77,3 +77,11 @@ amdgpu_wddm_vkd3d_patch_so_test = executable('amdgpu_wddm_vkd3d_patch_so_test',
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-patch-so', amdgpu_wddm_vkd3d_patch_so_test, timeout : 30)
+
+# BD-495 RT indirect DGC command signature, layout/tokens, and ExecuteIndirect tests; no GPU.
+amdgpu_wddm_vkd3d_rt_dgc_test = executable('amdgpu_wddm_vkd3d_rt_dgc_test',
+  'rt_dgc_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-rt-dgc', amdgpu_wddm_vkd3d_rt_dgc_test, timeout : 30)
