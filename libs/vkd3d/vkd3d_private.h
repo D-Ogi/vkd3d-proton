@@ -163,6 +163,7 @@ struct vkd3d_vulkan_info
     bool KHR_device_address_commands;
     bool KHR_opacity_micromap;
     bool KHR_index_type_uint8;
+    bool KHR_shader_clock;
     bool KHR_shader_float_controls2;
     bool KHR_dynamic_rendering_local_read;
     bool KHR_shader_untyped_pointers;
@@ -6382,6 +6383,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceRayTracingLinearSweptSpheresFeaturesNV ray_tracing_linear_swept_spheres_features_nv;
     VkPhysicalDeviceDescriptorHeapFeaturesEXT descriptor_heap_features;
     VkPhysicalDeviceDeviceAddressCommandsFeaturesKHR device_address_commands_features;
+    VkPhysicalDeviceShaderClockFeaturesKHR shader_clock_features;
     VkPhysicalDeviceShaderFloatControls2FeaturesKHR float_controls2_features;
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dynamic_rendering_local_read_features;
     VkPhysicalDeviceBufferDeviceAddressAllocationAlignmentFeaturesVALVE buffer_device_address_allocation_alignment_features;
