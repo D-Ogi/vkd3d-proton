@@ -2225,6 +2225,220 @@ static void test_s5x_position_location_mirror(void)
     }
 }
 
+static void test_combined_ds_aspect_and_planes(void)
+{
+    static const struct
+    {
+        const char *name;
+        DXGI_FORMAT dxgi_format;
+        VkFormat vk_format;
+        VkImageAspectFlags view_aspect_mask;
+        unsigned int plane_count;
+    } combined_ds_cases[] = {
+        { "R24G8_TYPELESS",           DXGI_FORMAT_R24G8_TYPELESS,           VK_FORMAT_D24_UNORM_S8_UINT,  VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 2 },
+        { "D24_UNORM_S8_UINT",        DXGI_FORMAT_D24_UNORM_S8_UINT,        VK_FORMAT_D24_UNORM_S8_UINT,  VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 2 },
+        { "R24_UNORM_X8_TYPELESS",    DXGI_FORMAT_R24_UNORM_X8_TYPELESS,    VK_FORMAT_D24_UNORM_S8_UINT,  VK_IMAGE_ASPECT_DEPTH_BIT,                               2 },
+        { "X24_TYPELESS_G8_UINT",     DXGI_FORMAT_X24_TYPELESS_G8_UINT,     VK_FORMAT_D24_UNORM_S8_UINT,  VK_IMAGE_ASPECT_STENCIL_BIT,                             2 },
+        { "R32G8X24_TYPELESS",        DXGI_FORMAT_R32G8X24_TYPELESS,        VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 2 },
+        { "D32_FLOAT_S8X24_UINT",     DXGI_FORMAT_D32_FLOAT_S8X24_UINT,     VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 2 },
+        { "R32_FLOAT_X8X24_TYPELESS", DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT,                               2 },
+        { "X32_TYPELESS_G8X24_UINT",  DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,  VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT,                             2 },
+    };
+    struct d3d12_device *device;
+    struct vkd3d_format *formats;
+    struct vkd3d_format *ds_formats;
+    struct vkd3d_format fmt_d32, fmt_d16, fmt_nv12, fmt_rgba8;
+    struct d3d12_resource resource;
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc;
+    struct vkd3d_texture_view_desc view_desc;
+    struct vkd3d_texture_view_create_info create_info;
+    VkImageSubresource sub;
+    unsigned int i, mip, layer;
+
+    device = calloc(1, sizeof(*device));
+    formats = calloc(DXGI_FORMAT_B4G4R4A4_UNORM + 1, sizeof(*formats));
+    ds_formats = calloc(DXGI_FORMAT_B4G4R4A4_UNORM + 1, sizeof(*ds_formats));
+    CHECK(device && formats && ds_formats, "alloc mock device/formats for BD-477 test");
+    if (!device || !formats || !ds_formats)
+    {
+        free(ds_formats);
+        free(formats);
+        free(device);
+        return;
+    }
+
+    device->formats = formats;
+    device->depth_stencil_formats = ds_formats;
+
+    /* 1. All 8 combined depth-stencil formats: plane 0 -> DEPTH, plane 1 -> STENCIL, all_aspects -> DEPTH|STENCIL. */
+    for (i = 0; i < ARRAY_SIZE(combined_ds_cases); i++)
+    {
+        struct vkd3d_format *f = &ds_formats[combined_ds_cases[i].dxgi_format];
+        unsigned int mips = 4, layers = 2;
+
+        memset(f, 0, sizeof(*f));
+        f->dxgi_format = combined_ds_cases[i].dxgi_format;
+        f->vk_format = combined_ds_cases[i].vk_format;
+        f->vk_aspect_mask = combined_ds_cases[i].view_aspect_mask;
+        f->plane_count = combined_ds_cases[i].plane_count;
+        f->block_width = 1;
+        f->block_height = 1;
+        f->block_byte_count = 1;
+        f->byte_count = 4;
+
+        CHECK(vkd3d_format_get_vk_image_aspect_mask(f) ==
+                (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT),
+                "BD-477 %s: full VkImage aspect mask must be DEPTH|STENCIL", combined_ds_cases[i].name);
+        CHECK(vk_image_aspect_flags_from_d3d12(f, 0) == VK_IMAGE_ASPECT_DEPTH_BIT,
+                "BD-477 %s: plane 0 must map to DEPTH_BIT", combined_ds_cases[i].name);
+        CHECK(vk_image_aspect_flags_from_d3d12(f, 1) == VK_IMAGE_ASPECT_STENCIL_BIT,
+                "BD-477 %s: plane 1 must map to STENCIL_BIT", combined_ds_cases[i].name);
+
+        sub = vk_image_subresource_from_d3d12(f, 0, mips, layers, true);
+        CHECK(sub.aspectMask == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT),
+                "BD-477 %s: all_aspects=true must return DEPTH|STENCIL", combined_ds_cases[i].name);
+
+        for (layer = 0; layer < layers; layer++)
+        {
+            for (mip = 0; mip < mips; mip++)
+            {
+                uint32_t sr_depth = mip + layer * mips;
+                uint32_t sr_stencil = sr_depth + mips * layers;
+
+                sub = vk_image_subresource_from_d3d12(f, sr_depth, mips, layers, false);
+                CHECK(sub.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT &&
+                        sub.mipLevel == mip && sub.arrayLayer == layer,
+                        "BD-477 %s: subresource %u must be DEPTH mip %u layer %u",
+                        combined_ds_cases[i].name, sr_depth, mip, layer);
+
+                sub = vk_image_subresource_from_d3d12(f, sr_stencil, mips, layers, false);
+                CHECK(sub.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT &&
+                        sub.mipLevel == mip && sub.arrayLayer == layer,
+                        "BD-477 %s: subresource %u must be STENCIL mip %u layer %u",
+                        combined_ds_cases[i].name, sr_stencil, mip, layer);
+            }
+        }
+
+        /* Subresource count parity: d3d12_resource_get_sub_resource_count == d3d12_resource_desc_get_sub_resource_count. */
+        memset(&resource, 0, sizeof(resource));
+        resource.device = device;
+        resource.format = f;
+        resource.res.vk_image = (VkImage)(uintptr_t)(0xB4770u + i);
+        resource.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        resource.desc.Width = 64;
+        resource.desc.Height = 64;
+        resource.desc.DepthOrArraySize = (UINT16)layers;
+        resource.desc.MipLevels = (UINT16)mips;
+        resource.desc.SampleDesc.Count = 1;
+        resource.desc.Format = f->dxgi_format;
+
+        CHECK(d3d12_resource_get_sub_resource_count(&resource) == mips * layers * 2u,
+                "BD-477 %s: resource subresource count must be %u (got %u)",
+                combined_ds_cases[i].name, mips * layers * 2u,
+                d3d12_resource_get_sub_resource_count(&resource));
+        CHECK(d3d12_resource_get_sub_resource_count(&resource) ==
+                d3d12_resource_desc_get_sub_resource_count(device, &resource.desc),
+                "BD-477 %s: resource vs desc subresource count must match",
+                combined_ds_cases[i].name);
+    }
+
+    /* 2. Single-aspect SRV defaults must remain untouched for R24_UNORM_X8, R32_FLOAT_X8X24, X24_G8, X32_G8X24. */
+    {
+        static const struct
+        {
+            const char *name;
+            DXGI_FORMAT fmt;
+            VkImageAspectFlags expected_aspect;
+            UINT plane_slice;
+        } srv_cases[] = {
+            { "R24_UNORM_X8_TYPELESS",    DXGI_FORMAT_R24_UNORM_X8_TYPELESS,    VK_IMAGE_ASPECT_DEPTH_BIT,   0 },
+            { "R32_FLOAT_X8X24_TYPELESS", DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, VK_IMAGE_ASPECT_DEPTH_BIT,   0 },
+            { "X24_TYPELESS_G8_UINT",     DXGI_FORMAT_X24_TYPELESS_G8_UINT,     VK_IMAGE_ASPECT_STENCIL_BIT, 1 },
+            { "X32_TYPELESS_G8X24_UINT",  DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,  VK_IMAGE_ASPECT_STENCIL_BIT, 1 },
+        };
+
+        for (i = 0; i < ARRAY_SIZE(srv_cases); i++)
+        {
+            memset(&resource, 0, sizeof(resource));
+            resource.device = device;
+            resource.format = &ds_formats[srv_cases[i].fmt];
+            resource.res.vk_image = (VkImage)(uintptr_t)(0xB4780u + i);
+            resource.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            resource.desc.Width = 64;
+            resource.desc.Height = 64;
+            resource.desc.DepthOrArraySize = 1;
+            resource.desc.MipLevels = 4;
+            resource.desc.SampleDesc.Count = 1;
+            resource.desc.Format = srv_cases[i].fmt;
+
+            /* Default NULL SRV desc keeps single aspect from format->vk_aspect_mask. */
+            CHECK(vkd3d_setup_texture_srv_view(device, &resource, NULL, &view_desc) &&
+                    view_desc.aspect_mask == srv_cases[i].expected_aspect &&
+                    vkd3d_setup_texture_view(device, &view_desc, &create_info) &&
+                    create_info.view_desc.subresourceRange.aspectMask == srv_cases[i].expected_aspect,
+                    "BD-477 %s: default SRV must keep single aspect %#x",
+                    srv_cases[i].name, srv_cases[i].expected_aspect);
+
+            /* Explicit TEXTURE2D SRV with PlaneSlice selects exact single aspect. */
+            memset(&srv_desc, 0, sizeof(srv_desc));
+            srv_desc.Format = srv_cases[i].fmt;
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv_desc.Texture2D.MipLevels = 4;
+            srv_desc.Texture2D.PlaneSlice = srv_cases[i].plane_slice;
+            CHECK(vkd3d_setup_texture_srv_view(device, &resource, &srv_desc, &view_desc) &&
+                    view_desc.aspect_mask == srv_cases[i].expected_aspect &&
+                    vkd3d_setup_texture_view(device, &view_desc, &create_info) &&
+                    create_info.view_desc.subresourceRange.aspectMask == srv_cases[i].expected_aspect,
+                    "BD-477 %s: explicit TEXTURE2D SRV (PlaneSlice=%u) must use aspect %#x",
+                    srv_cases[i].name, srv_cases[i].plane_slice, srv_cases[i].expected_aspect);
+        }
+    }
+
+    /* 3. Control formats: D32_FLOAT, D16_UNORM, NV12, R8G8B8A8_UNORM remain exact. */
+    memset(&fmt_d32, 0, sizeof(fmt_d32));
+    fmt_d32.dxgi_format = DXGI_FORMAT_D32_FLOAT;
+    fmt_d32.vk_format = VK_FORMAT_D32_SFLOAT;
+    fmt_d32.vk_aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    fmt_d32.plane_count = 1;
+    CHECK(vkd3d_format_get_vk_image_aspect_mask(&fmt_d32) == VK_IMAGE_ASPECT_DEPTH_BIT &&
+            vk_image_aspect_flags_from_d3d12(&fmt_d32, 0) == VK_IMAGE_ASPECT_DEPTH_BIT,
+            "BD-477 control: D32_FLOAT must stay single DEPTH_BIT");
+
+    memset(&fmt_d16, 0, sizeof(fmt_d16));
+    fmt_d16.dxgi_format = DXGI_FORMAT_D16_UNORM;
+    fmt_d16.vk_format = VK_FORMAT_D16_UNORM;
+    fmt_d16.vk_aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    fmt_d16.plane_count = 1;
+    CHECK(vkd3d_format_get_vk_image_aspect_mask(&fmt_d16) == VK_IMAGE_ASPECT_DEPTH_BIT &&
+            vk_image_aspect_flags_from_d3d12(&fmt_d16, 0) == VK_IMAGE_ASPECT_DEPTH_BIT,
+            "BD-477 control: D16_UNORM must stay single DEPTH_BIT");
+
+    memset(&fmt_nv12, 0, sizeof(fmt_nv12));
+    fmt_nv12.dxgi_format = DXGI_FORMAT_NV12;
+    fmt_nv12.vk_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    fmt_nv12.vk_aspect_mask = VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT;
+    fmt_nv12.plane_count = 2;
+    CHECK(vkd3d_format_get_vk_image_aspect_mask(&fmt_nv12) ==
+            (VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT) &&
+            vk_image_aspect_flags_from_d3d12(&fmt_nv12, 0) == VK_IMAGE_ASPECT_PLANE_0_BIT &&
+            vk_image_aspect_flags_from_d3d12(&fmt_nv12, 1) == VK_IMAGE_ASPECT_PLANE_1_BIT,
+            "BD-477 control: NV12 planes must stay PLANE_0 and PLANE_1");
+
+    memset(&fmt_rgba8, 0, sizeof(fmt_rgba8));
+    fmt_rgba8.dxgi_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    fmt_rgba8.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+    fmt_rgba8.vk_aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+    fmt_rgba8.plane_count = 1;
+    CHECK(vkd3d_format_get_vk_image_aspect_mask(&fmt_rgba8) == VK_IMAGE_ASPECT_COLOR_BIT &&
+            vk_image_aspect_flags_from_d3d12(&fmt_rgba8, 0) == VK_IMAGE_ASPECT_COLOR_BIT,
+            "BD-477 control: RGBA8 must stay COLOR_BIT");
+
+    free(ds_formats);
+    free(formats);
+    free(device);
+}
+
 int main(int argc, char **argv)
 {
     static const uint32_t uav_all_flags[8] = {
@@ -2304,6 +2518,7 @@ int main(int argc, char **argv)
     test_s5x_samplepos_spirv();
     test_center_sample_locations_view_pnext();
     test_s5x_position_location_mirror();
+    test_combined_ds_aspect_and_planes();
 
     if (failures)
     {
@@ -2311,6 +2526,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("patch_so_test: PASS (BD-480..493: IO/resinfo/dtoi/dfma/clock/samplepos/pos-mirror + InputPatch + RTAS vis + ClearUAV/copy/D24).\n");
+    printf("patch_so_test: PASS (BD-477, BD-480..493: DS-planes + IO/resinfo/dtoi/dfma/clock/samplepos/pos-mirror + InputPatch + RTAS vis + ClearUAV/copy/D24).\n");
     return 0;
 }
