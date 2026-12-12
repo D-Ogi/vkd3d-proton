@@ -12312,6 +12312,10 @@ static void d3d12_command_list_before_copy_texture_region(struct d3d12_command_l
 
         if (info->needs_conversion)
         {
+            if (list->transfer_batch.tracked_copy_buffer_count ||
+                    list->transfer_batch.tracked_copy_texture_count)
+                d3d12_command_list_merge_copy_tracking(list, batch);
+
             d3d12_command_list_barrier_batch_add_global_transition(list, batch,
                     VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_NONE,
                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
@@ -12431,7 +12435,7 @@ static void d3d12_command_list_copy_image_to_buffer_compute(struct d3d12_command
     }
 
     memset(&compute_args, 0, sizeof(compute_args));
-    compute_args.dst_va = dst_resource->res.va + info->dst.PlacedFootprint.Offset;
+    compute_args.dst_va = dst_resource->res.va + (info->copy.buffer_image.bufferOffset - dst_resource->mem.offset);
     compute_args.offset.x = info->copy.buffer_image.imageOffset.x;
     compute_args.offset.y = info->copy.buffer_image.imageOffset.y;
     compute_args.extent.width = info->copy.buffer_image.imageExtent.width;
@@ -12496,7 +12500,7 @@ static void d3d12_command_list_copy_buffer_to_scratch_compute(struct d3d12_comma
 
     memset(&compute_args, 0, sizeof(compute_args));
     compute_args.dst_va = dst_scratch->va;
-    compute_args.src_va = src_resource->res.va + info->src.PlacedFootprint.Offset;
+    compute_args.src_va = src_resource->res.va + (info->copy.buffer_image.bufferOffset - src_resource->mem.offset);
     compute_args.extent.width = info->copy.buffer_image.imageExtent.width;
     compute_args.extent.height = info->copy.buffer_image.imageExtent.height;
     compute_args.row_pitch = info->src.PlacedFootprint.Footprint.RowPitch;
