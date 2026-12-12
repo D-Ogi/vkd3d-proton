@@ -4783,13 +4783,6 @@ void vkd3d_vertex_input_pipeline_free(struct hash_map_entry *entry, void *userda
 
 
 
-#ifndef D3D12_STANDARD_MULTISAMPLE_PATTERN
-#define D3D12_STANDARD_MULTISAMPLE_PATTERN 0xffffffffu
-#endif
-#ifndef D3D12_CENTER_MULTISAMPLE_PATTERN
-#define D3D12_CENTER_MULTISAMPLE_PATTERN 0xfffffffeu
-#endif
-
 static void vkd3d_init_center_sample_locations(VkPipelineSampleLocationsStateCreateInfoEXT *info,
         VkSampleLocationEXT *locations, VkSampleCountFlagBits sample_count)
 {
@@ -6280,6 +6273,10 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     shader_param->data_type = VKD3D_SHADER_PARAMETER_DATA_TYPE_UINT32;
     shader_param->immediate_constant.u32 = desc->rasterizer_state.ForcedSampleCount ?
             desc->rasterizer_state.ForcedSampleCount : sample_count;
+    if (graphics->use_center_sample_locations &&
+            !desc->rasterizer_state.ForcedSampleCount &&
+            device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV)
+        shader_param->immediate_constant.u32 |= 0x10000u;
 
     if (desc->view_instancing_desc.ViewInstanceCount)
     {
@@ -8052,7 +8049,9 @@ static HRESULT d3d12_partial_graphics_library_compile_samples(struct d3d12_pipel
         info->map_entries[n].constantID = VKD3D_SHADER_RASTERIZER_SAMPLE_COUNT_SPEC_CONSTANT;
         info->map_entries[n].offset = 7 * sizeof(uint32_t);
         info->map_entries[n].size = sizeof(uint32_t);
-        info->generic_u32[7] = original;
+        info->generic_u32[7] = original | ((graphics->use_center_sample_locations &&
+                original > VK_SAMPLE_COUNT_1_BIT &&
+                source->device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV) ? 0x10000u : 0u);
         info->spec_info.pData = info->generic_u32;
         info->spec_info.dataSize = 8 * sizeof(uint32_t);
         info->spec_info.pMapEntries = info->map_entries;
@@ -8072,7 +8071,9 @@ static HRESULT d3d12_partial_graphics_library_compile_samples(struct d3d12_pipel
                 continue;
             graphics->ms_desc.rasterizationSamples = count;
             for (i = 0; i < graphics->stage_count; ++i)
-                specs[i].generic_u32[7] = count;
+                specs[i].generic_u32[7] = count | ((graphics->use_center_sample_locations &&
+                        count > VK_SAMPLE_COUNT_1_BIT &&
+                        source->device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV) ? 0x10000u : 0u);
             (*library)->sample_variants[bit] = d3d12_pipeline_state_create_pipeline_variant(source, NULL,
                     graphics->dsv_format, source->vk_pso_cache, subsets, &dynamic_states);
             graphics->library_flags = saved_subsets;

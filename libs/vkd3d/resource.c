@@ -1511,6 +1511,7 @@ static uint32_t vkd3d_view_entry_hash(const void *key)
             hash = hash_combine(hash, k->u.texture.components.a);
             hash = hash_combine(hash, k->u.texture.image_usage);
             hash = hash_combine(hash, k->u.texture.allowed_swizzle);
+            hash = hash_combine(hash, k->u.texture.center_sample_locations);
             break;
 
         case VKD3D_VIEW_TYPE_SAMPLER:
@@ -1577,7 +1578,8 @@ static bool vkd3d_view_entry_compare(const void *key, const struct hash_map_entr
                     k->u.texture.components.b == e->key.u.texture.components.b &&
                     k->u.texture.components.a == e->key.u.texture.components.a &&
                     k->u.texture.image_usage == e->key.u.texture.image_usage &&
-                    k->u.texture.allowed_swizzle == e->key.u.texture.allowed_swizzle;
+                    k->u.texture.allowed_swizzle == e->key.u.texture.allowed_swizzle &&
+                    k->u.texture.center_sample_locations == e->key.u.texture.center_sample_locations;
 
         case VKD3D_VIEW_TYPE_SAMPLER:
             return k->u.sampler.Filter == e->key.u.sampler.Filter &&
@@ -6281,6 +6283,7 @@ static bool init_default_texture_view_desc(struct vkd3d_texture_view_desc *desc,
     desc->components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
     desc->components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
     desc->allowed_swizzle = false;
+    desc->center_sample_locations = false;
     return true;
 }
 
@@ -6379,6 +6382,16 @@ bool vkd3d_setup_texture_view(struct d3d12_device *device,
         info->unorm_depth_clamp_info.pNext = NULL;
         info->unorm_depth_clamp_info.clampToUnorm = VK_TRUE;
         vk_prepend_struct(&info->view_desc, &info->unorm_depth_clamp_info);
+    }
+
+    if (desc->center_sample_locations &&
+            (desc->image_usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
+            device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV)
+    {
+        info->center_sample_locations_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CENTER_SAMPLE_LOCATIONS_INFO_MESA;
+        info->center_sample_locations_info.pNext = NULL;
+        info->center_sample_locations_info.centerSampleLocations = VK_TRUE;
+        vk_prepend_struct(&info->view_desc, &info->center_sample_locations_info);
     }
 
     return true;
@@ -7753,7 +7766,7 @@ static struct vkd3d_view *vkd3d_create_texture_uav_view(struct d3d12_device *dev
     return vkd3d_view_map_create_view(&resource->view_map, device, &key);
 }
 
-static bool vkd3d_setup_texture_srv_view(struct d3d12_device *device,
+bool vkd3d_setup_texture_srv_view(struct d3d12_device *device,
         struct d3d12_resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
         struct vkd3d_texture_view_desc *texture)
 {
@@ -7763,6 +7776,8 @@ static bool vkd3d_setup_texture_srv_view(struct d3d12_device *device,
     texture->miplevel_count = VK_REMAINING_MIP_LEVELS;
     texture->allowed_swizzle = true;
     texture->image_usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    texture->center_sample_locations = resource->desc.SampleDesc.Count > 1 &&
+            resource->desc.SampleDesc.Quality == D3D12_CENTER_MULTISAMPLE_PATTERN;
 
     if (desc)
     {

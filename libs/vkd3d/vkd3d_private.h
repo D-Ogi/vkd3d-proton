@@ -1461,6 +1461,7 @@ struct vkd3d_texture_view_desc
     float miplevel_clamp;
     VkComponentMapping components;
     bool allowed_swizzle;
+    bool center_sample_locations;
 };
 
 bool vkd3d_create_buffer_view(struct d3d12_device *device,
@@ -7942,6 +7943,13 @@ static inline unsigned int d3d12_resource_get_sub_resource_count(const struct d3
             (resource->format ? vkd3d_popcount(resource->format->vk_aspect_mask) : 1);
 }
 
+#ifndef D3D12_STANDARD_MULTISAMPLE_PATTERN
+#define D3D12_STANDARD_MULTISAMPLE_PATTERN 0xffffffffu
+#endif
+#ifndef D3D12_CENTER_MULTISAMPLE_PATTERN
+#define D3D12_CENTER_MULTISAMPLE_PATTERN 0xfffffffeu
+#endif
+
 #define VK_STRUCTURE_TYPE_IMAGE_VIEW_UNORM_DEPTH_CLAMP_INFO_MESA ((VkStructureType)0x4D455301)
 typedef struct VkImageViewUnormDepthClampInfoMESA
 {
@@ -7958,6 +7966,14 @@ typedef struct VkImageViewSubsampledRgbBorderInfoMESA
     VkBool32 rgbBorderOrder;
 } VkImageViewSubsampledRgbBorderInfoMESA;
 
+#define VK_STRUCTURE_TYPE_IMAGE_VIEW_CENTER_SAMPLE_LOCATIONS_INFO_MESA ((VkStructureType)0x4D455303)
+typedef struct VkImageViewCenterSampleLocationsInfoMESA
+{
+    VkStructureType sType;
+    const void *pNext;
+    VkBool32 centerSampleLocations;
+} VkImageViewCenterSampleLocationsInfoMESA;
+
 struct vkd3d_texture_view_create_info
 {
     VkImageViewUsageCreateInfo image_usage_create_info;
@@ -7965,8 +7981,13 @@ struct vkd3d_texture_view_create_info
     VkImageViewSlicedCreateInfoEXT sliced_desc;
     VkImageViewSubsampledRgbBorderInfoMESA subsampled_rgb_border_info;
     VkImageViewUnormDepthClampInfoMESA unorm_depth_clamp_info;
+    VkImageViewCenterSampleLocationsInfoMESA center_sample_locations_info;
     VkImageViewCreateInfo view_desc;
 };
+
+bool vkd3d_setup_texture_srv_view(struct d3d12_device *device,
+        struct d3d12_resource *resource, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
+        struct vkd3d_texture_view_desc *texture);
 
 bool vkd3d_setup_texture_view(struct d3d12_device *device,
         const struct vkd3d_texture_view_desc *desc,

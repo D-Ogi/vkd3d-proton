@@ -1412,6 +1412,18 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
                     return VKD3D_ERROR_NOT_IMPLEMENTED;
                 }
             }
+            else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_SAMPLE_COUNT_CENTER_PATTERN_BIT)
+            {
+                static const dxil_spv_option_sample_count_center_pattern_bit center_pattern = {
+                    { DXIL_SPV_OPTION_SAMPLE_COUNT_CENTER_PATTERN_BIT }, DXIL_SPV_TRUE,
+                };
+
+                if (dxil_spv_converter_add_option(converter, &center_pattern.base) != DXIL_SPV_SUCCESS)
+                {
+                    ERR("dxil-spirv does not support SAMPLE_COUNT_CENTER_PATTERN_BIT.\n");
+                    return VKD3D_ERROR_NOT_IMPLEMENTED;
+                }
+            }
         }
 
         if (compiler_args->driver_version)
