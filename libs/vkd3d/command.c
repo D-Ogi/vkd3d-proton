@@ -22365,6 +22365,9 @@ static void d3d12_command_list_atomic_copy_buffer(struct d3d12_command_list *lis
     {
         union vkd3d_predicate_command_direct_args direct_args;
 
+        if (list->type == D3D12_COMMAND_LIST_TYPE_COPY)
+            list->cmd.vk_post_indirect_barrier_commands = list->cmd.vk_command_buffer;
+
         direct_args.dispatch.x = 1;
         direct_args.dispatch.y = 1;
         direct_args.dispatch.z = 1;
