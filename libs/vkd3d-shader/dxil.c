@@ -1960,8 +1960,39 @@ end:
     return ret;
 }
 
-int vkd3d_shader_compile_dxil_export(const struct vkd3d_shader_code *dxil,
+struct vkd3d_dxil_parsed_ext_blob
+{
+    const void *code;
+    size_t size;
+    vkd3d_shader_hash_t hash;
+    dxil_spv_parsed_blob parsed;
+    bool owned;
+};
+
+static inline vkd3d_shader_hash_t vkd3d_dxil_hash_mix_u64(vkd3d_shader_hash_t h, uint64_t v)
+{
+    h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h;
+}
+
+static inline vkd3d_shader_hash_t vkd3d_dxil_hash_mix_str(vkd3d_shader_hash_t h, const char *s)
+{
+    uint64_t acc = 0xcbf29ce484222325ull;
+    if (s)
+    {
+        while (*s)
+        {
+            acc ^= (uint8_t)*s++;
+            acc *= 0x100000001b3ull;
+        }
+    }
+    return vkd3d_dxil_hash_mix_u64(h, acc);
+}
+
+int vkd3d_shader_compile_dxil_export_ex(const struct vkd3d_shader_code *dxil,
         const char *export, const char *demangled_export,
+        const struct vkd3d_shader_external_function *external_functions,
+        size_t external_function_count,
         struct vkd3d_shader_code *spirv, struct vkd3d_shader_code_debug *spirv_debug,
         const struct vkd3d_shader_interface_info *shader_interface_info,
         const struct vkd3d_shader_interface_local_info *shader_interface_local_info,
@@ -1970,12 +2001,15 @@ int vkd3d_shader_compile_dxil_export(const struct vkd3d_shader_code *dxil,
     const struct vkd3d_shader_push_constant_buffer *record_constant_buffer;
     const struct vkd3d_shader_resource_binding *resource_binding;
     const struct vkd3d_shader_root_parameter *root_parameter;
+    struct vkd3d_dxil_parsed_ext_blob *ext_blobs = NULL;
     struct vkd3d_dxil_remap_userdata remap_userdata;
     unsigned int num_root_descriptors = 0;
     unsigned int root_constant_words = 0;
     dxil_spv_converter converter = NULL;
     dxil_spv_parsed_blob blob = NULL;
     dxil_spv_compiled_spirv compiled;
+    size_t ext_blobs_count = 0;
+    size_t ext_blobs_size = 0;
     bool root_desc_heap_lowering;
     vkd3d_shader_quirks_t quirks;
     unsigned int i, j, max_size;
@@ -2026,6 +2060,87 @@ int vkd3d_shader_compile_dxil_export(const struct vkd3d_shader_code *dxil,
     {
         ret = VKD3D_ERROR_INVALID_ARGUMENT;
         goto end;
+    }
+
+    if (external_function_count > 0 && external_functions &&
+            dxil_spv_parsed_blob_entry_has_external_calls(blob, export) == DXIL_SPV_TRUE)
+    {
+        size_t e, b;
+
+        for (e = 0; e < external_function_count; e++)
+        {
+            const struct vkd3d_shader_external_function *ext = &external_functions[e];
+            dxil_spv_parsed_blob ext_parsed = NULL;
+            dxil_spv_external_function spv_ext;
+            vkd3d_shader_hash_t ext_hash;
+
+            if (!ext->dxil || !ext->dxil->code || !ext->dxil->size || !ext->defined_name || !ext->defined_name[0])
+                continue;
+
+            if (ext->dxil->size == dxil->size &&
+                    (ext->dxil->code == dxil->code || memcmp(ext->dxil->code, dxil->code, dxil->size) == 0))
+            {
+                ext_parsed = blob;
+                ext_hash = hash;
+            }
+            else
+            {
+                ext_hash = vkd3d_shader_hash(ext->dxil);
+                for (b = 0; b < ext_blobs_count; b++)
+                {
+                    if (ext_blobs[b].size == ext->dxil->size &&
+                            (ext_blobs[b].code == ext->dxil->code ||
+                             (ext_blobs[b].hash == ext_hash &&
+                              memcmp(ext_blobs[b].code, ext->dxil->code, ext->dxil->size) == 0)))
+                    {
+                        ext_parsed = ext_blobs[b].parsed;
+                        break;
+                    }
+                }
+
+                if (!ext_parsed)
+                {
+                    if (dxil_spv_parse_dxil_blob(ext->dxil->code, ext->dxil->size, &ext_parsed) != DXIL_SPV_SUCCESS)
+                    {
+                        ERR("Failed to parse external DXIL library blob (size %zu).\n", ext->dxil->size);
+                        ret = VKD3D_ERROR_INVALID_SHADER;
+                        goto end;
+                    }
+
+                    if (!vkd3d_array_reserve((void **)&ext_blobs, &ext_blobs_size,
+                            ext_blobs_count + 1, sizeof(*ext_blobs)))
+                    {
+                        dxil_spv_parsed_blob_free(ext_parsed);
+                        ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                        goto end;
+                    }
+
+                    ext_blobs[ext_blobs_count].code = ext->dxil->code;
+                    ext_blobs[ext_blobs_count].size = ext->dxil->size;
+                    ext_blobs[ext_blobs_count].hash = ext_hash;
+                    ext_blobs[ext_blobs_count].parsed = ext_parsed;
+                    ext_blobs[ext_blobs_count].owned = true;
+                    ext_blobs_count++;
+                }
+            }
+
+            memset(&spv_ext, 0, sizeof(spv_ext));
+            spv_ext.blob = ext_parsed;
+            spv_ext.defined_name = ext->defined_name;
+            spv_ext.exported_mangled_name = ext->exported_mangled_name;
+            spv_ext.exported_plain_name = ext->exported_plain_name;
+
+            if (dxil_spv_converter_add_external_function(converter, &spv_ext) != DXIL_SPV_SUCCESS)
+            {
+                ret = VKD3D_ERROR_INVALID_ARGUMENT;
+                goto end;
+            }
+
+            spirv->meta.hash = vkd3d_dxil_hash_mix_u64(spirv->meta.hash, ext_hash);
+            spirv->meta.hash = vkd3d_dxil_hash_mix_str(spirv->meta.hash, ext->defined_name);
+            spirv->meta.hash = vkd3d_dxil_hash_mix_str(spirv->meta.hash, ext->exported_mangled_name);
+            spirv->meta.hash = vkd3d_dxil_hash_mix_str(spirv->meta.hash, ext->exported_plain_name);
+        }
     }
 
     /* Figure out how many words we need for push constants. */
@@ -2253,9 +2368,27 @@ int vkd3d_shader_compile_dxil_export(const struct vkd3d_shader_code *dxil,
 
 end:
     dxil_spv_converter_free(converter);
+    for (i = 0; i < ext_blobs_count; i++)
+    {
+        if (ext_blobs[i].owned && ext_blobs[i].parsed)
+            dxil_spv_parsed_blob_free(ext_blobs[i].parsed);
+    }
+    vkd3d_free(ext_blobs);
     dxil_spv_parsed_blob_free(blob);
     dxil_spv_end_thread_allocator_context();
     return ret;
+}
+
+int vkd3d_shader_compile_dxil_export(const struct vkd3d_shader_code *dxil,
+        const char *export, const char *demangled_export,
+        struct vkd3d_shader_code *spirv, struct vkd3d_shader_code_debug *spirv_debug,
+        const struct vkd3d_shader_interface_info *shader_interface_info,
+        const struct vkd3d_shader_interface_local_info *shader_interface_local_info,
+        const struct vkd3d_shader_compile_arguments *compiler_args)
+{
+    return vkd3d_shader_compile_dxil_export_ex(dxil, export, demangled_export,
+            NULL, 0, spirv, spirv_debug,
+            shader_interface_info, shader_interface_local_info, compiler_args);
 }
 
 static void vkd3d_shader_dxil_free_node_meta(struct vkd3d_shader_library_entry_point *entry_point)
@@ -2601,12 +2734,16 @@ static bool vkd3d_dxil_entry_matches(const char *mangled_entry,
     return strcmp(demangled_entry, query) == 0;
 }
 
-/* Construct MSVC-mangled alias "\x01?<new_name>@<sig>" from orig_mangled when renaming an unmangled export.
+/* Construct MSVC-mangled alias "\x01?<Func>@<Inner>@<Outer>@<sig>" from orig_mangled when renaming an
+ * unmangled export (supporting optional "::" namespace scopes).
  * Returns false only on OOM; sets *out_name = NULL if orig_mangled has no MSVC qualified-name terminator. */
-static bool vkd3d_dxil_remangle_name(const char *orig_mangled, const char *new_name, WCHAR **out_name)
+bool vkd3d_shader_dxil_remangle_name(const char *orig_mangled, const char *new_name, WCHAR **out_name)
 {
-    const char *q, *p, *suffix;
-    size_t suffix_len, new_len, alloc_len;
+    const char *q, *p, *suffix, *seg;
+    const char *seg_starts[32];
+    size_t seg_lens[32];
+    size_t seg_count = 0;
+    size_t suffix_len, qual_len = 0, alloc_len, idx;
     char *buf, *dst;
     WCHAR *wide;
 
@@ -2642,18 +2779,40 @@ static bool vkd3d_dxil_remangle_name(const char *orig_mangled, const char *new_n
     if (!suffix)
         return true;
 
+    /* Split optional "Outer::Inner::Func" into segments; emit in reverse MSVC order "Func@Inner@Outer@". */
+    seg = new_name;
+    while (*seg && seg_count < ARRAY_SIZE(seg_starts))
+    {
+        const char *sep = strstr(seg, "::");
+        size_t len = sep ? (size_t)(sep - seg) : strlen(seg);
+        if (len)
+        {
+            seg_starts[seg_count] = seg;
+            seg_lens[seg_count] = len;
+            qual_len += len + 1;
+            seg_count++;
+        }
+        if (!sep)
+            break;
+        seg = sep + 2;
+    }
+    if (!seg_count)
+        return true;
+
     suffix_len = strlen(suffix);
-    new_len = strlen(new_name);
-    alloc_len = 2 + new_len + 1 + suffix_len + 1;
+    alloc_len = 2 + qual_len + suffix_len + 1;
     if (!(buf = vkd3d_malloc(alloc_len)))
         return false;
 
     dst = buf;
     *dst++ = '\x01';
     *dst++ = '?';
-    memcpy(dst, new_name, new_len);
-    dst += new_len;
-    *dst++ = '@';
+    for (idx = seg_count; idx > 0; idx--)
+    {
+        memcpy(dst, seg_starts[idx - 1], seg_lens[idx - 1]);
+        dst += seg_lens[idx - 1];
+        *dst++ = '@';
+    }
     memcpy(dst, suffix, suffix_len + 1);
 
     wide = vkd3d_dup_entry_point(buf);
@@ -2665,15 +2824,46 @@ static bool vkd3d_dxil_remangle_name(const char *orig_mangled, const char *new_n
     return true;
 }
 
-int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
+void vkd3d_shader_dxil_free_library_functions(struct vkd3d_shader_library_function *functions, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++)
+    {
+        vkd3d_free(functions[i].mangled_export);
+        vkd3d_free(functions[i].plain_export);
+        vkd3d_free(functions[i].real_name);
+    }
+    vkd3d_free(functions);
+}
+
+static bool vkd3d_dxil_is_entry_point_name(dxil_spv_parsed_blob blob, unsigned int ep_count, const char *mangled_func)
+{
+    const char *ep_mangled;
+    unsigned int i;
+
+    for (i = 0; i < ep_count; i++)
+    {
+        if (dxil_spv_parsed_blob_get_entry_point_name(blob, i, &ep_mangled) == DXIL_SPV_SUCCESS &&
+                strcmp(vkd3d_dxil_strip_mangled_prefix(ep_mangled),
+                        vkd3d_dxil_strip_mangled_prefix(mangled_func)) == 0)
+            return true;
+    }
+    return false;
+}
+
+int vkd3d_shader_dxil_append_library_entry_points_and_subobjects_ex(
         const D3D12_DXIL_LIBRARY_DESC *library_desc,
         unsigned int identifier,
         struct vkd3d_shader_library_entry_point **entry_points,
         size_t *entry_point_size, size_t *entry_point_count,
         struct vkd3d_shader_library_subobject **subobjects,
-        size_t *subobjects_size, size_t *subobjects_count)
+        size_t *subobjects_size, size_t *subobjects_count,
+        struct vkd3d_shader_library_function **functions,
+        size_t *functions_size, size_t *functions_count)
 {
     struct vkd3d_shader_library_entry_point new_entry;
+    struct vkd3d_shader_library_function new_func;
     struct vkd3d_shader_library_subobject *subobject;
     dxil_spv_parsed_blob blob = NULL;
     struct vkd3d_shader_code code;
@@ -2684,13 +2874,14 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
     char *ascii_entry = NULL;
     char *name_utf8 = NULL;
     vkd3d_shader_hash_t hash;
-    unsigned int count, i, j;
+    unsigned int count, func_count = 0, i, j;
     unsigned int rdat_count;
     int ret = VKD3D_OK;
 
     dxil_spv_set_thread_log_callback(vkd3d_dxil_log_callback, NULL);
 
     memset(&new_entry, 0, sizeof(new_entry));
+    memset(&new_func, 0, sizeof(new_func));
     dxil_spv_begin_thread_allocator_context();
 
     memset(&code, 0, sizeof(code));
@@ -2718,6 +2909,9 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
         goto end;
     }
 
+    if (dxil_spv_parsed_blob_get_num_functions(blob, &func_count) != DXIL_SPV_SUCCESS)
+        func_count = 0;
+
     if (library_desc->NumExports)
     {
         for (i = 0; i < library_desc->NumExports; i++)
@@ -2725,6 +2919,7 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
             const D3D12_EXPORT_DESC *export_desc = &library_desc->pExports[i];
             bool has_rename = export_desc->ExportToRename != NULL;
             unsigned int matched_entries = 0;
+            unsigned int matched_functions = 0;
             unsigned int k;
 
             if (has_rename)
@@ -2850,7 +3045,7 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
                         if (has_rename)
                         {
                             if (vkd3d_dxil_is_mangled_name(mangled_entry) &&
-                                    !vkd3d_dxil_remangle_name(mangled_entry, export_name_utf8,
+                                    !vkd3d_shader_dxil_remangle_name(mangled_entry, export_name_utf8,
                                             &new_entry.mangled_entry_point))
                             {
                                 ret = VKD3D_ERROR_OUT_OF_MEMORY;
@@ -2904,21 +3099,95 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
                     memset(&new_entry, 0, sizeof(new_entry));
                     matched_entries++;
                 }
+
+                for (k = 0; k < func_count; k++)
+                {
+                    const char *mangled_func = NULL;
+                    const char *demangled_func = NULL;
+
+                    dxil_spv_parsed_blob_get_function_name(blob, k, &mangled_func);
+                    dxil_spv_parsed_blob_get_function_demangled_name(blob, k, &demangled_func);
+                    if (!mangled_func || !demangled_func)
+                        continue;
+
+                    if (vkd3d_dxil_is_entry_point_name(blob, count, mangled_func))
+                        continue;
+
+                    if (!vkd3d_dxil_entry_matches(mangled_func, demangled_func, ascii_entry))
+                        continue;
+
+                    matched_functions++;
+                    if (!functions)
+                        continue;
+
+                    memset(&new_func, 0, sizeof(new_func));
+                    new_func.identifier = identifier;
+                    new_func.real_name = vkd3d_strdup(mangled_func);
+                    if (!new_func.real_name)
+                    {
+                        ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                        goto end;
+                    }
+
+                    if (export_name_is_mangled)
+                    {
+                        new_func.plain_export = NULL;
+                        new_func.mangled_export = has_rename
+                                ? vkd3d_wstrdup(export_desc->Name)
+                                : vkd3d_dup_entry_point(mangled_func);
+                        if (!new_func.mangled_export)
+                        {
+                            ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                            goto end;
+                        }
+                    }
+                    else
+                    {
+                        new_func.plain_export = vkd3d_wstrdup(export_desc->Name);
+                        if (!new_func.plain_export)
+                        {
+                            ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                            goto end;
+                        }
+
+                        if (has_rename)
+                        {
+                            if (vkd3d_dxil_is_mangled_name(mangled_func) &&
+                                    !vkd3d_shader_dxil_remangle_name(mangled_func, export_name_utf8,
+                                            &new_func.mangled_export))
+                            {
+                                ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                                goto end;
+                            }
+                        }
+                        else
+                        {
+                            new_func.mangled_export = vkd3d_dup_entry_point(mangled_func);
+                            if (!new_func.mangled_export)
+                            {
+                                ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                                goto end;
+                            }
+                        }
+                    }
+
+                    if (!vkd3d_array_reserve((void **)functions, functions_size,
+                            *functions_count + 1, sizeof(new_func)))
+                    {
+                        ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                        goto end;
+                    }
+                    (*functions)[(*functions_count)++] = new_func;
+                    memset(&new_func, 0, sizeof(new_func));
+                }
             }
 
-            if (!matched_entries)
+            if (!matched_entries && !matched_functions)
             {
-                if (dxil_spv_parsed_blob_has_function(blob, ascii_entry))
-                {
-                    TRACE("Skipping non-shader exported library function '%s'.\n", ascii_entry);
-                }
-                else
-                {
-                    ERR("Failed to resolve DXIL library export %u/%u '%s'.\n",
-                            i, library_desc->NumExports, ascii_entry);
-                    ret = VKD3D_ERROR_INVALID_ARGUMENT;
-                    goto end;
-                }
+                ERR("Failed to resolve DXIL library export %u/%u '%s'.\n",
+                        i, library_desc->NumExports, ascii_entry);
+                ret = VKD3D_ERROR_INVALID_ARGUMENT;
+                goto end;
             }
 
             vkd3d_free(name_utf8);
@@ -2967,10 +3236,51 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
                             vkd3d_shader_dxil_dup_node_output(&new_entry, &node_output_data);
             }
 
-            vkd3d_array_reserve((void**)entry_points, entry_point_size,
-                    *entry_point_count + 1, sizeof(new_entry));
+            if (!vkd3d_array_reserve((void**)entry_points, entry_point_size,
+                    *entry_point_count + 1, sizeof(new_entry)))
+            {
+                ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                goto end;
+            }
             (*entry_points)[(*entry_point_count)++] = new_entry;
             memset(&new_entry, 0, sizeof(new_entry));
+        }
+
+        if (functions && func_count)
+        {
+            for (i = 0; i < func_count; i++)
+            {
+                const char *mangled_func = NULL;
+                const char *demangled_func = NULL;
+
+                dxil_spv_parsed_blob_get_function_name(blob, i, &mangled_func);
+                dxil_spv_parsed_blob_get_function_demangled_name(blob, i, &demangled_func);
+                if (!mangled_func || !demangled_func)
+                    continue;
+
+                if (vkd3d_dxil_is_entry_point_name(blob, count, mangled_func))
+                    continue;
+
+                memset(&new_func, 0, sizeof(new_func));
+                new_func.identifier = identifier;
+                new_func.real_name = vkd3d_strdup(mangled_func);
+                new_func.mangled_export = vkd3d_dup_entry_point(mangled_func);
+                new_func.plain_export = vkd3d_dup_entry_point(demangled_func);
+                if (!new_func.real_name || !new_func.mangled_export || !new_func.plain_export)
+                {
+                    ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                    goto end;
+                }
+
+                if (!vkd3d_array_reserve((void **)functions, functions_size,
+                        *functions_count + 1, sizeof(new_func)))
+                {
+                    ret = VKD3D_ERROR_OUT_OF_MEMORY;
+                    goto end;
+                }
+                (*functions)[(*functions_count)++] = new_func;
+                memset(&new_func, 0, sizeof(new_func));
+            }
         }
 
         if (rdat_count)
@@ -3000,6 +3310,9 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
 end:
     vkd3d_free(name_utf8);
     vkd3d_free(ascii_entry);
+    vkd3d_free(new_func.mangled_export);
+    vkd3d_free(new_func.plain_export);
+    vkd3d_free(new_func.real_name);
     vkd3d_free(new_entry.mangled_entry_point);
     vkd3d_free(new_entry.plain_entry_point);
     vkd3d_free(new_entry.real_entry_point);
@@ -3009,4 +3322,18 @@ end:
         dxil_spv_parsed_blob_free(blob);
     dxil_spv_end_thread_allocator_context();
     return ret;
+}
+
+int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
+        const D3D12_DXIL_LIBRARY_DESC *library_desc,
+        unsigned int identifier,
+        struct vkd3d_shader_library_entry_point **entry_points,
+        size_t *entry_point_size, size_t *entry_point_count,
+        struct vkd3d_shader_library_subobject **subobjects,
+        size_t *subobjects_size, size_t *subobjects_count)
+{
+    return vkd3d_shader_dxil_append_library_entry_points_and_subobjects_ex(library_desc, identifier,
+            entry_points, entry_point_size, entry_point_count,
+            subobjects, subobjects_size, subobjects_count,
+            NULL, NULL, NULL);
 }

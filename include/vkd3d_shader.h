@@ -1254,6 +1254,26 @@ struct vkd3d_shader_library_subobject
     } data;
 };
 
+struct vkd3d_shader_library_function
+{
+    unsigned int identifier;
+
+    /* Exported names (WCHAR, matching D3D12 API). */
+    WCHAR *mangled_export;
+    WCHAR *plain_export;
+
+    /* Exact mangled LLVM function name inside the DXIL blob (UTF-8). */
+    char *real_name;
+};
+
+struct vkd3d_shader_external_function
+{
+    const struct vkd3d_shader_code *dxil;
+    const char *defined_name;
+    const char *exported_mangled_name;
+    const char *exported_plain_name;
+};
+
 int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
         const D3D12_DXIL_LIBRARY_DESC *library_desc,
         unsigned int identifier,
@@ -1262,8 +1282,20 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
         struct vkd3d_shader_library_subobject **subobjects,
         size_t *subobjects_size, size_t *subobjects_count);
 
+int vkd3d_shader_dxil_append_library_entry_points_and_subobjects_ex(
+        const D3D12_DXIL_LIBRARY_DESC *library_desc,
+        unsigned int identifier,
+        struct vkd3d_shader_library_entry_point **entry_points,
+        size_t *entry_point_size, size_t *entry_point_count,
+        struct vkd3d_shader_library_subobject **subobjects,
+        size_t *subobjects_size, size_t *subobjects_count,
+        struct vkd3d_shader_library_function **functions,
+        size_t *functions_size, size_t *functions_count);
+
 void vkd3d_shader_dxil_free_library_entry_points(struct vkd3d_shader_library_entry_point *entry_points, size_t count);
 void vkd3d_shader_dxil_free_library_subobjects(struct vkd3d_shader_library_subobject *subobjects, size_t count);
+void vkd3d_shader_dxil_free_library_functions(struct vkd3d_shader_library_function *functions, size_t count);
+bool vkd3d_shader_dxil_remangle_name(const char *orig_mangled, const char *new_name, WCHAR **out_name);
 
 int vkd3d_shader_dxil_find_global_root_signature_subobject(const void *dxbc, size_t size,
         struct vkd3d_shader_code *code);
@@ -1273,6 +1305,16 @@ int vkd3d_shader_dxil_find_global_root_signature_subobject(const void *dxbc, siz
  * demangled_export is always a demangled name, for debug purposes. Can be NULL. */
 int vkd3d_shader_compile_dxil_export(const struct vkd3d_shader_code *dxil,
         const char *export, const char *demangled_export,
+        struct vkd3d_shader_code *spirv,
+        struct vkd3d_shader_code_debug *spirv_debug,
+        const struct vkd3d_shader_interface_info *shader_interface_info,
+        const struct vkd3d_shader_interface_local_info *shader_interface_local_info,
+        const struct vkd3d_shader_compile_arguments *compiler_args);
+
+int vkd3d_shader_compile_dxil_export_ex(const struct vkd3d_shader_code *dxil,
+        const char *export, const char *demangled_export,
+        const struct vkd3d_shader_external_function *external_functions,
+        size_t external_function_count,
         struct vkd3d_shader_code *spirv,
         struct vkd3d_shader_code_debug *spirv_debug,
         const struct vkd3d_shader_interface_info *shader_interface_info,

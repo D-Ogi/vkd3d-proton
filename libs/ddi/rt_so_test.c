@@ -11,6 +11,7 @@
 #include "../../tests/shaders/rt/headers/collection_handle_invariance.h"
 #include "../../tests/shaders/rt/headers/embedded_subobject.h"
 #include "rt_so_exports_fixture.h"
+#include "rt_so_link_fixture.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,9 +42,17 @@ bool vkd3d_debug_control_mute_message_id(const char *vuid)
     } \
 } while (0)
 
+struct mock_pipeline_record
+{
+    VkPipeline handle;
+    uint32_t group_count;
+    uint32_t group_tags[32];
+};
+
 static struct
 {
     uint64_t next_handle;
+    uint32_t next_group_tag;
     unsigned int create_rt_pipeline_calls;
     uint32_t last_stage_count;
     uint32_t last_group_count;
@@ -52,6 +61,8 @@ static struct
     uint32_t last_max_payload_size;
     uint32_t last_max_attr_size;
     VkRayTracingShaderGroupCreateInfoKHR last_groups[16];
+    struct mock_pipeline_record pipelines[64];
+    unsigned int pipelines_count;
     unsigned int destruction_cb_calls;
 } g_mock;
 
@@ -59,6 +70,7 @@ static void mock_reset(void)
 {
     memset(&g_mock, 0, sizeof(g_mock));
     g_mock.next_handle = 0x2000u;
+    g_mock.next_group_tag = 0xA5000000u;
 }
 
 static VkResult VKAPI_CALL mock_vkCreateShaderModule(VkDevice device,
@@ -143,6 +155,32 @@ static VkResult VKAPI_CALL mock_vkCreateRayTracingPipelinesKHR(VkDevice device,
         for (g = 0; g < pCreateInfos[i].groupCount && g < ARRAY_SIZE(g_mock.last_groups); g++)
             g_mock.last_groups[g] = pCreateInfos[i].pGroups[g];
         pPipelines[i] = (VkPipeline)(uintptr_t)(g_mock.next_handle++);
+        if (g_mock.pipelines_count < ARRAY_SIZE(g_mock.pipelines))
+        {
+            struct mock_pipeline_record *rec = &g_mock.pipelines[g_mock.pipelines_count++];
+            uint32_t l, p;
+            memset(rec, 0, sizeof(*rec));
+            rec->handle = pPipelines[i];
+            for (g = 0; g < pCreateInfos[i].groupCount && rec->group_count < ARRAY_SIZE(rec->group_tags); g++)
+                rec->group_tags[rec->group_count++] = g_mock.next_group_tag++;
+            if (pCreateInfos[i].pLibraryInfo)
+            {
+                for (l = 0; l < pCreateInfos[i].pLibraryInfo->libraryCount; l++)
+                {
+                    VkPipeline lib = pCreateInfos[i].pLibraryInfo->pLibraries[l];
+                    for (p = 0; p < g_mock.pipelines_count; p++)
+                    {
+                        if (g_mock.pipelines[p].handle == lib)
+                        {
+                            for (g = 0; g < g_mock.pipelines[p].group_count &&
+                                    rec->group_count < ARRAY_SIZE(rec->group_tags); g++)
+                                rec->group_tags[rec->group_count++] = g_mock.pipelines[p].group_tags[g];
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
     g_mock.create_rt_pipeline_calls += createInfoCount;
     return VK_SUCCESS;
@@ -159,14 +197,23 @@ static void VKAPI_CALL mock_vkDestroyPipeline(VkDevice device, VkPipeline pipeli
 static VkResult VKAPI_CALL mock_vkGetRayTracingShaderGroupHandlesKHR(VkDevice device,
         VkPipeline pipeline, uint32_t firstGroup, uint32_t groupCount, size_t dataSize, void *pData)
 {
+    const struct mock_pipeline_record *rec = NULL;
     uint8_t *dst = pData;
-    uint32_t i;
+    uint32_t i, p;
     (void)device;
-    (void)pipeline;
+    for (p = 0; p < g_mock.pipelines_count; p++)
+    {
+        if (g_mock.pipelines[p].handle == pipeline)
+        {
+            rec = &g_mock.pipelines[p];
+            break;
+        }
+    }
     memset(dst, 0, dataSize);
     for (i = 0; i < groupCount && (i + 1) * 32u <= dataSize; i++)
     {
-        uint32_t tag = 0xA5000000u | (firstGroup + i);
+        uint32_t idx = firstGroup + i;
+        uint32_t tag = (rec && idx < rec->group_count) ? rec->group_tags[idx] : (0xA5000000u | idx);
         memcpy(dst + i * 32u, &tag, sizeof(tag));
     }
     return VK_SUCCESS;
@@ -1480,6 +1527,338 @@ static void test_dxil_library_exports_overloads_mangling_and_helpers(void)
     destroy_mock_device(device);
 }
 
+static void test_cross_library_function_linking(void)
+{
+    D3D12_RAYTRACING_PIPELINE_CONFIG pcfg = { 1 };
+    D3D12_RAYTRACING_SHADER_CONFIG scfg = { 16, 16 };
+    D3D12_STATE_OBJECT_CONFIG add_cfg = { D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS };
+    struct d3d12_device *device = create_mock_device();
+
+    /* 1. Direct sibling DXIL_LIBRARY linking + ExportToRename (including namespace remangling NS::NsCalc -> NS2::RenamedCalc). */
+    {
+        D3D12_EXPORT_DESC helper_exports[4] = {
+            { u"ComputeCubeHit0", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"ComputeRayOrigin1", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"ComputeRayOriginA", u"ComputeRayOrigin0", D3D12_EXPORT_FLAG_NONE },
+            { u"NS2::RenamedCalc", u"NS::NsCalc", D3D12_EXPORT_FLAG_NONE },
+        };
+        D3D12_DXIL_LIBRARY_DESC lib_helpers = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 4, helper_exports };
+        D3D12_DXIL_LIBRARY_DESC lib_callers = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 0, NULL };
+        D3D12_HIT_GROUP_DESC hg = { u"hg0", D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE, NULL, u"cs0", u"is0" };
+        D3D12_HIT_GROUP_DESC hg_ren = { u"hg_ren", D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE, NULL, u"cs_renamed", u"is0" };
+        D3D12_STATE_SUBOBJECT subs[6] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_helpers },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_callers },
+            { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg },
+            { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_ren },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+        };
+        D3D12_STATE_OBJECT_DESC desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 6, subs };
+        struct d3d12_rt_state_object *rtpso = NULL;
+        ID3D12StateObjectProperties *props = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso);
+        CHECK(hr == S_OK && rtpso != NULL,
+                "BD-497 sibling DXIL_LIBRARY with helper ExportToRename & NS remangle must succeed (hr=%#x)",
+                (unsigned)hr);
+        if (rtpso)
+        {
+            if (ID3D12StateObject_QueryInterface(&rtpso->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&props) == S_OK && props)
+            {
+                CHECK(ID3D12StateObjectProperties_GetShaderIdentifier(props, u"hg0") != NULL,
+                        "BD-497 hg0 shader identifier must resolve");
+                CHECK(ID3D12StateObjectProperties_GetShaderIdentifier(props, u"hg_ren") != NULL,
+                        "BD-497 hg_ren shader identifier must resolve");
+                CHECK(ID3D12StateObjectProperties_GetShaderIdentifier(props, u"ms_ns_renamed") != NULL,
+                        "BD-497 ms_ns_renamed shader identifier must resolve");
+                ID3D12StateObjectProperties_Release(props);
+            }
+            ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 2. Negative control: missing external helper must fail with E_INVALIDARG. */
+    {
+        D3D12_EXPORT_DESC caller_export = { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_DXIL_LIBRARY_DESC lib_callers = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 1, &caller_export };
+        D3D12_HIT_GROUP_DESC hg = { u"hg0", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"cs0", NULL };
+        D3D12_STATE_SUBOBJECT subs[4] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_callers },
+            { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+        };
+        D3D12_STATE_OBJECT_DESC desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 4, subs };
+        struct d3d12_rt_state_object *rtpso = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &desc, NULL, &rtpso);
+        CHECK(hr == E_INVALIDARG && !rtpso,
+                "BD-497 missing external helper must fail with E_INVALIDARG (hr=%#x)", (unsigned)hr);
+    }
+
+    /* 3. Helper-only COLLECTION (0 shaders, no configs) + EXISTING_COLLECTION rename (ComputeRayOrigin0 -> ComputeRayOriginA). */
+    {
+        D3D12_DXIL_LIBRARY_DESC lib_helpers = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 0, NULL };
+        D3D12_STATE_SUBOBJECT col_subs[1] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_helpers },
+        };
+        D3D12_STATE_OBJECT_DESC col_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 1, col_subs };
+        struct d3d12_rt_state_object *helper_col = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &col_desc, NULL, &helper_col);
+        CHECK(hr == S_OK && helper_col && helper_col->helper_functions_count == 4 && !helper_col->deferred_data,
+                "BD-497 helper-only COLLECTION must succeed and retain 4 helpers (hr=%#x count=%zu)",
+                (unsigned)hr, helper_col ? helper_col->helper_functions_count : 0);
+
+        if (helper_col)
+        {
+            D3D12_EXPORT_DESC col_exports[2] = {
+                { u"ComputeCubeHit0", NULL, D3D12_EXPORT_FLAG_NONE },
+                { u"ComputeRayOriginA", u"ComputeRayOrigin0", D3D12_EXPORT_FLAG_NONE },
+            };
+            D3D12_EXISTING_COLLECTION_DESC ec = { &helper_col->ID3D12StateObject_iface, 2, col_exports };
+            D3D12_EXPORT_DESC caller_exports[2] = {
+                { u"is0", NULL, D3D12_EXPORT_FLAG_NONE },
+                { u"cs_renamed", NULL, D3D12_EXPORT_FLAG_NONE },
+            };
+            D3D12_DXIL_LIBRARY_DESC lib_callers = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 2, caller_exports };
+            D3D12_HIT_GROUP_DESC hg = { u"hg_col_ren", D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE, NULL, u"cs_renamed", u"is0" };
+            D3D12_STATE_SUBOBJECT rt_subs[5] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec },
+                { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_callers },
+                { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+            };
+            D3D12_STATE_OBJECT_DESC rt_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 5, rt_subs };
+            struct d3d12_rt_state_object *rtpso = NULL;
+
+            mock_reset();
+            hr = d3d12_rt_state_object_create(device, &rt_desc, NULL, &rtpso);
+            CHECK(hr == S_OK && rtpso != NULL,
+                    "BD-497 RTPSO importing helper-only COLLECTION with ExportToRename must succeed (hr=%#x)",
+                    (unsigned)hr);
+            if (rtpso)
+                ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+
+            ID3D12StateObject_Release(&helper_col->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 4. Filtered deferred COLLECTION carry-over without downstream leak:
+     *    - Deferred collection C has cs0 + helper ComputeRayOrigin1 (no pipeline config -> deferred).
+     *    - Compiled collection M imports C with pExports = { "cs0" } (filtering out ComputeRayOrigin1).
+     *      M must still compile cs0 via reexport=false carry-over.
+     *    - Downstream RTPSO imports M + a new shader calling ComputeRayOrigin1; must FAIL because
+     *      ComputeRayOrigin1 did not leak downstream. */
+    {
+        D3D12_EXPORT_DESC c_caller_exp = { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_EXPORT_DESC c_helper_exp = { u"ComputeRayOrigin1", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_DXIL_LIBRARY_DESC lib_c_caller = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 1, &c_caller_exp };
+        D3D12_DXIL_LIBRARY_DESC lib_c_helper = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 1, &c_helper_exp };
+        D3D12_STATE_SUBOBJECT c_subs[3] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_c_caller },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_c_helper },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+        };
+        D3D12_STATE_OBJECT_DESC c_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 3, c_subs };
+        struct d3d12_rt_state_object *col_c = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &c_desc, NULL, &col_c);
+        CHECK(hr == S_OK && col_c && col_c->deferred_data && col_c->helper_functions_count == 1,
+                "BD-497 deferred collection C must defer and retain 1 helper (hr=%#x)", (unsigned)hr);
+
+        if (col_c)
+        {
+            D3D12_EXPORT_DESC m_filter = { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE };
+            D3D12_EXISTING_COLLECTION_DESC ec_c = { &col_c->ID3D12StateObject_iface, 1, &m_filter };
+            D3D12_HIT_GROUP_DESC hg_m = { u"hg_m", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"cs0", NULL };
+            D3D12_STATE_SUBOBJECT m_subs[4] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_c },
+                { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_m },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+            };
+            D3D12_STATE_OBJECT_DESC m_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 4, m_subs };
+            struct d3d12_rt_state_object *col_m = NULL;
+
+            mock_reset();
+            hr = d3d12_rt_state_object_create(device, &m_desc, NULL, &col_m);
+            CHECK(hr == S_OK && col_m && !col_m->deferred_data,
+                    "BD-497 filtered deferred collection M must compile cs0 via sibling helper carry-over (hr=%#x)",
+                    (unsigned)hr);
+
+            if (col_m)
+            {
+                D3D12_EXISTING_COLLECTION_DESC ec_m = { &col_m->ID3D12StateObject_iface, 0, NULL };
+                D3D12_EXPORT_DESC probe_exp = { u"cs0_probe", u"cs0", D3D12_EXPORT_FLAG_NONE };
+                D3D12_DXIL_LIBRARY_DESC lib_probe = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 1, &probe_exp };
+                D3D12_HIT_GROUP_DESC hg_p = { u"hg_probe", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"cs0_probe", NULL };
+                D3D12_STATE_SUBOBJECT p_subs[5] = {
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_m },
+                    { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_probe },
+                    { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_p },
+                    { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                    { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+                };
+                D3D12_STATE_OBJECT_DESC p_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 5, p_subs };
+                struct d3d12_rt_state_object *rtpso = NULL;
+
+                mock_reset();
+                hr = d3d12_rt_state_object_create(device, &p_desc, NULL, &rtpso);
+                CHECK(hr == E_INVALIDARG && !rtpso,
+                        "BD-497 carried-over unexported helper must NOT leak downstream from compiled collection M (hr=%#x)",
+                        (unsigned)hr);
+                if (rtpso)
+                    ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+
+                ID3D12StateObject_Release(&col_m->ID3D12StateObject_iface);
+            }
+
+            ID3D12StateObject_Release(&col_c->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 5. Diamond MakeSharedCollection graph: shared helper collection S imported via BOTH A and B into RTPSO. */
+    {
+        D3D12_DXIL_LIBRARY_DESC lib_s = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 0, NULL };
+        D3D12_STATE_SUBOBJECT s_subs[1] = { { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_s } };
+        D3D12_STATE_OBJECT_DESC s_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 1, s_subs };
+        struct d3d12_rt_state_object *col_s = NULL, *col_a = NULL, *col_b = NULL, *rtpso = NULL;
+        HRESULT hr;
+
+        hr = d3d12_rt_state_object_create(device, &s_desc, NULL, &col_s);
+        CHECK(hr == S_OK && col_s != NULL, "BD-497 diamond shared collection S creation (hr=%#x)", (unsigned)hr);
+
+        if (col_s)
+        {
+            D3D12_EXISTING_COLLECTION_DESC ec_s = { &col_s->ID3D12StateObject_iface, 0, NULL };
+            D3D12_STATE_SUBOBJECT ab_subs[1] = { { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_s } };
+            D3D12_STATE_OBJECT_DESC ab_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 1, ab_subs };
+
+            hr = d3d12_rt_state_object_create(device, &ab_desc, NULL, &col_a);
+            CHECK(hr == S_OK && col_a != NULL, "BD-497 diamond branch collection A creation (hr=%#x)", (unsigned)hr);
+            hr = d3d12_rt_state_object_create(device, &ab_desc, NULL, &col_b);
+            CHECK(hr == S_OK && col_b != NULL, "BD-497 diamond branch collection B creation (hr=%#x)", (unsigned)hr);
+
+            if (col_a && col_b)
+            {
+                D3D12_EXISTING_COLLECTION_DESC ec_a = { &col_a->ID3D12StateObject_iface, 0, NULL };
+                D3D12_EXISTING_COLLECTION_DESC ec_b = { &col_b->ID3D12StateObject_iface, 0, NULL };
+                D3D12_EXPORT_DESC c_exps[2] = {
+                    { u"is0", NULL, D3D12_EXPORT_FLAG_NONE },
+                    { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE },
+                };
+                D3D12_DXIL_LIBRARY_DESC lib_callers = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 2, c_exps };
+                D3D12_HIT_GROUP_DESC hg = { u"hg_diamond", D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE, NULL, u"cs0", u"is0" };
+                D3D12_STATE_SUBOBJECT rt_subs[6] = {
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_a },
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_b },
+                    { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_callers },
+                    { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg },
+                    { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                    { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+                };
+                D3D12_STATE_OBJECT_DESC rt_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 6, rt_subs };
+
+                mock_reset();
+                hr = d3d12_rt_state_object_create(device, &rt_desc, NULL, &rtpso);
+                CHECK(hr == S_OK && rtpso != NULL,
+                        "BD-497 diamond MakeSharedCollection import must deduplicate helpers cleanly (hr=%#x)",
+                        (unsigned)hr);
+                if (rtpso)
+                    ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+            }
+
+            if (col_a)
+                ID3D12StateObject_Release(&col_a->ID3D12StateObject_iface);
+            if (col_b)
+                ID3D12StateObject_Release(&col_b->ID3D12StateObject_iface);
+            ID3D12StateObject_Release(&col_s->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 6. AddToStateObject parent helper call: parent RTPSO with ALLOW_STATE_OBJECT_ADDITIONS provides helpers,
+     *    child RTPSO adds shaders calling parent's helpers. */
+    {
+        D3D12_DXIL_LIBRARY_DESC lib_base = { { rt_link_base_rgs_dxil, sizeof(rt_link_base_rgs_dxil) }, 0, NULL };
+        D3D12_DXIL_LIBRARY_DESC lib_helpers = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 0, NULL };
+        D3D12_STATE_SUBOBJECT p_subs[5] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_base },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_helpers },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+        };
+        D3D12_STATE_OBJECT_DESC p_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 5, p_subs };
+        struct d3d12_rt_state_object *parent = NULL, *child = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &p_desc, NULL, &parent);
+        CHECK(hr == S_OK && parent && parent->helper_functions_count == 4,
+                "BD-497 parent RTPSO with ALLOW_STATE_OBJECT_ADDITIONS must retain 4 helpers (hr=%#x count=%zu)",
+                (unsigned)hr, parent ? parent->helper_functions_count : 0);
+
+        if (parent)
+        {
+            D3D12_EXPORT_DESC c_exps[2] = {
+                { u"is0", NULL, D3D12_EXPORT_FLAG_NONE },
+                { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE },
+            };
+            D3D12_DXIL_LIBRARY_DESC lib_callers = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 2, c_exps };
+            D3D12_HIT_GROUP_DESC hg = { u"hg_child", D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE, NULL, u"cs0", u"is0" };
+            D3D12_STATE_SUBOBJECT ch_subs[3] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_callers },
+                { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg },
+            };
+            D3D12_STATE_OBJECT_DESC ch_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 3, ch_subs };
+
+            hr = d3d12_rt_state_object_add(device, &ch_desc, parent, &child);
+            CHECK(hr == S_OK && child != NULL,
+                    "BD-497 AddToStateObject child calling parent helpers must succeed (hr=%#x)",
+                    (unsigned)hr);
+            if (child)
+            {
+                ID3D12StateObjectProperties *p_props = NULL, *c_props = NULL;
+                if (ID3D12StateObject_QueryInterface(&parent->ID3D12StateObject_iface,
+                        &IID_ID3D12StateObjectProperties, (void **)&p_props) == S_OK &&
+                        ID3D12StateObject_QueryInterface(&child->ID3D12StateObject_iface,
+                        &IID_ID3D12StateObjectProperties, (void **)&c_props) == S_OK)
+                {
+                    void *id_parent_rgs = ID3D12StateObjectProperties_GetShaderIdentifier(p_props, u"rgs_base");
+                    void *id_child_rgs = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"rgs_base");
+                    void *id_child_hg = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"hg_child");
+                    CHECK(id_parent_rgs != NULL && id_parent_rgs == id_child_rgs,
+                            "BD-497 AddToStateObject must preserve parent rgs_base identifier (%p vs %p)",
+                            id_parent_rgs, id_child_rgs);
+                    CHECK(id_child_hg != NULL,
+                            "BD-497 AddToStateObject child hg_child identifier must resolve");
+                }
+                if (p_props)
+                    ID3D12StateObjectProperties_Release(p_props);
+                if (c_props)
+                    ID3D12StateObjectProperties_Release(c_props);
+                ID3D12StateObject_Release(&child->ID3D12StateObject_iface);
+            }
+            ID3D12StateObject_Release(&parent->ID3D12StateObject_iface);
+        }
+    }
+
+    destroy_mock_device(device);
+}
+
 int main(void)
 {
     test_null_guards();
@@ -1487,6 +1866,7 @@ int main(void)
     test_uncompiled_hitgroup_deferral_and_destruction_notifier();
     test_collection_shader_config_optional_pipeline_config_and_rename();
     test_dxil_library_exports_overloads_mangling_and_helpers();
+    test_cross_library_function_linking();
 
     if (failures)
     {
@@ -1494,6 +1874,6 @@ int main(void)
         return 1;
     }
 
-    printf("rt_so_test: PASS (BD-496 NULL guards, optional configs, deferral, multi-rename, hit-group closure, compiled find_entry).\n");
+    printf("rt_so_test: PASS (BD-496/BD-497 NULL guards, optional configs, deferral, multi-rename, hit-group closure, compiled find_entry, cross-library DXIL function linking).\n");
     return 0;
 }

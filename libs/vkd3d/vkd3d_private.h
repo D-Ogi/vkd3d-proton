@@ -7416,6 +7416,23 @@ struct d3d12_rt_state_object_variant
 
 struct d3d12_rt_state_object_pipeline_data;
 
+struct d3d12_rt_dxil_blob
+{
+    LONG refcount;
+    void *code;
+    size_t size;
+    vkd3d_shader_hash_t hash;
+};
+
+struct d3d12_rt_helper_function
+{
+    struct d3d12_rt_dxil_blob *blob;
+    char *real_name;
+    WCHAR *mangled_export;
+    WCHAR *plain_export;
+    bool reexport;
+};
+
 struct d3d12_rt_state_object
 {
     d3d12_state_object_iface ID3D12StateObject_iface;
@@ -7433,6 +7450,11 @@ struct d3d12_rt_state_object
 
     struct vkd3d_shader_library_entry_point *entry_points;
     size_t entry_points_count;
+
+    struct d3d12_rt_dxil_blob **helper_blobs;
+    size_t helper_blobs_count;
+    struct d3d12_rt_helper_function *helper_functions;
+    size_t helper_functions_count;
 
     struct d3d12_rt_state_object_variant *pipelines;
     size_t pipelines_size;
