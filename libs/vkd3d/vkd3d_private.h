@@ -7430,7 +7430,8 @@ struct d3d12_rt_helper_function
     char *real_name;
     WCHAR *mangled_export;
     WCHAR *plain_export;
-    bool reexport;
+    /* 0 = publicly exported/re-exported; > 0 = private scope for deferred entries of an imported collection. */
+    unsigned int helper_scope_id;
 };
 
 struct d3d12_rt_state_object
@@ -7455,6 +7456,8 @@ struct d3d12_rt_state_object
     size_t helper_blobs_count;
     struct d3d12_rt_helper_function *helper_functions;
     size_t helper_functions_count;
+    unsigned int *helper_scope_parents;
+    size_t helper_scope_count;
 
     struct d3d12_rt_state_object_variant *pipelines;
     size_t pipelines_size;

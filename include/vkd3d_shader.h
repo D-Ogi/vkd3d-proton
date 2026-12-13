@@ -1200,6 +1200,7 @@ struct vkd3d_shader_library_entry_point
     /* Used only for interfacing with dxil-spirv. */
     char *real_entry_point;
     char *debug_entry_point;
+    unsigned int helper_scope_id;
 
     struct vkd3d_shader_node_input_data *node_input;
     struct vkd3d_shader_node_output_data *node_outputs;

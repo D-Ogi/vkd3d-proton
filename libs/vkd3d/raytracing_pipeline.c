@@ -220,6 +220,9 @@ static void d3d12_state_object_cleanup(struct d3d12_rt_state_object *object)
     object->helper_blobs_count = 0;
     object->helper_functions = NULL;
     object->helper_functions_count = 0;
+    vkd3d_free(object->helper_scope_parents);
+    object->helper_scope_parents = NULL;
+    object->helper_scope_count = 0;
 
     for (i = 0; i < object->collections_count; i++)
         d3d12_state_object_dec_ref(object->collections[i]);
@@ -635,6 +638,11 @@ struct d3d12_rt_state_object_pipeline_data
     struct d3d12_rt_helper_function *helper_functions;
     size_t helper_functions_size;
     size_t helper_functions_count;
+
+    /* Parent pointer table for private deferred-collection helper scopes (index 0 = public root). */
+    unsigned int *helper_scope_parents;
+    size_t helper_scope_size;
+    size_t helper_scope_count;
 };
 
 static void d3d12_state_object_pipeline_data_cleanup_modules(struct d3d12_rt_state_object_pipeline_data *data,
@@ -769,6 +777,9 @@ static void d3d12_state_object_pipeline_data_cleanup(struct d3d12_rt_state_objec
     data->helper_blobs_size = data->helper_blobs_count = 0;
     data->helper_functions = NULL;
     data->helper_functions_size = data->helper_functions_count = 0;
+    vkd3d_free(data->helper_scope_parents);
+    data->helper_scope_parents = NULL;
+    data->helper_scope_size = data->helper_scope_count = 0;
 }
 
 static bool d3d12_rt_optional_export_equal(const WCHAR *a, const WCHAR *b)
@@ -834,13 +845,48 @@ static struct d3d12_rt_dxil_blob *d3d12_state_object_pipeline_data_intern_helper
     return blob;
 }
 
+static HRESULT d3d12_state_object_pipeline_data_alloc_helper_scopes(
+        struct d3d12_rt_state_object_pipeline_data *data,
+        const struct d3d12_rt_state_object *collection,
+        unsigned int *out_base_scope)
+{
+    size_t sub_count = collection->helper_scope_count > 1 ? collection->helper_scope_count : 1;
+    unsigned int base_scope;
+    size_t k;
+
+    if (data->helper_scope_count == 0)
+    {
+        if (!vkd3d_array_reserve((void **)&data->helper_scope_parents, &data->helper_scope_size,
+                1, sizeof(*data->helper_scope_parents)))
+            return E_OUTOFMEMORY;
+        data->helper_scope_parents[0] = 0;
+        data->helper_scope_count = 1;
+    }
+
+    if (!vkd3d_array_reserve((void **)&data->helper_scope_parents, &data->helper_scope_size,
+            data->helper_scope_count + sub_count, sizeof(*data->helper_scope_parents)))
+        return E_OUTOFMEMORY;
+
+    base_scope = (unsigned int)data->helper_scope_count;
+    data->helper_scope_parents[base_scope] = 0;
+    for (k = 1; k < sub_count; k++)
+    {
+        unsigned int parent_in_coll = collection->helper_scope_parents[k];
+        data->helper_scope_parents[base_scope + k] =
+                parent_in_coll < sub_count ? base_scope + parent_in_coll : base_scope;
+    }
+    data->helper_scope_count += sub_count;
+    *out_base_scope = base_scope;
+    return S_OK;
+}
+
 static HRESULT d3d12_state_object_pipeline_data_add_helper_function(
         struct d3d12_rt_state_object_pipeline_data *data,
         struct d3d12_rt_dxil_blob *blob,
         const char *real_name,
         const WCHAR *mangled_export,
         const WCHAR *plain_export,
-        bool reexport)
+        unsigned int helper_scope_id)
 {
     struct d3d12_rt_dxil_blob *interned;
     struct d3d12_rt_helper_function hf;
@@ -852,19 +898,17 @@ static HRESULT d3d12_state_object_pipeline_data_add_helper_function(
     if (!(interned = d3d12_state_object_pipeline_data_intern_helper_blob(data, blob, NULL, 0)))
         return E_OUTOFMEMORY;
 
-    /* Deduplicate identical helper registrations (e.g. diamond MakeSharedCollection graphs). */
+    /* Deduplicate identical helper registrations within the same visibility scope
+     * (e.g. diamond MakeSharedCollection graphs). */
     for (i = 0; i < data->helper_functions_count; i++)
     {
         struct d3d12_rt_helper_function *cur = &data->helper_functions[i];
-        if (d3d12_rt_dxil_blobs_equal(cur->blob, interned) &&
+        if (cur->helper_scope_id == helper_scope_id &&
+                d3d12_rt_dxil_blobs_equal(cur->blob, interned) &&
                 strcmp(cur->real_name, real_name) == 0 &&
                 d3d12_rt_optional_export_equal(cur->mangled_export, mangled_export) &&
                 d3d12_rt_optional_export_equal(cur->plain_export, plain_export))
-        {
-            if (reexport)
-                cur->reexport = true;
             return S_OK;
-        }
     }
 
     if (!vkd3d_array_reserve((void **)&data->helper_functions, &data->helper_functions_size,
@@ -889,7 +933,7 @@ static HRESULT d3d12_state_object_pipeline_data_add_helper_function(
 
     d3d12_rt_dxil_blob_inc_ref(interned);
     hf.blob = interned;
-    hf.reexport = reexport;
+    hf.helper_scope_id = helper_scope_id;
     data->helper_functions[data->helper_functions_count++] = hf;
     return S_OK;
 }
@@ -899,11 +943,14 @@ static void d3d12_state_object_retain_helpers(struct d3d12_rt_state_object *obje
 {
     d3d12_rt_free_helpers(object->helper_blobs, object->helper_blobs_count,
             object->helper_functions, object->helper_functions_count);
+    vkd3d_free(object->helper_scope_parents);
 
     object->helper_blobs = data->helper_blobs;
     object->helper_blobs_count = data->helper_blobs_count;
     object->helper_functions = data->helper_functions;
     object->helper_functions_count = data->helper_functions_count;
+    object->helper_scope_parents = data->helper_scope_parents;
+    object->helper_scope_count = data->helper_scope_count;
 
     data->helper_blobs = NULL;
     data->helper_blobs_size = 0;
@@ -911,6 +958,9 @@ static void d3d12_state_object_retain_helpers(struct d3d12_rt_state_object *obje
     data->helper_functions = NULL;
     data->helper_functions_size = 0;
     data->helper_functions_count = 0;
+    data->helper_scope_parents = NULL;
+    data->helper_scope_size = 0;
+    data->helper_scope_count = 0;
 }
 
 static void *dup_memory(const void *data, size_t size)
@@ -1121,7 +1171,8 @@ static HRESULT d3d12_state_object_append_deferred_entry_point(
         const struct d3d12_rt_state_object_pipeline_data *deferred,
         struct d3d12_rt_state_object_pipeline_data *data,
         const struct vkd3d_shader_library_entry_point *entry,
-        const D3D12_EXPORT_DESC *export_desc)
+        const D3D12_EXPORT_DESC *export_desc,
+        unsigned int deferred_base_scope)
 {
     struct vkd3d_shader_library_entry_point *dup_entry;
 
@@ -1138,6 +1189,7 @@ static HRESULT d3d12_state_object_append_deferred_entry_point(
     dup_entry = &data->entry_points[data->entry_points_count];
     *dup_entry = *entry;
     dup_entry->identifier = data->dxil_libraries_count;
+    dup_entry->helper_scope_id = deferred_base_scope + entry->helper_scope_id;
 
     /* Reset these values so that they get compiled properly. They might have been clobbered
      * while attempting to compile the old COLLECTION. */
@@ -1238,7 +1290,8 @@ static HRESULT d3d12_state_object_add_collection_deferred(
         struct d3d12_rt_state_object_pipeline_data *deferred,
         struct d3d12_rt_state_object *compiled,
         struct d3d12_rt_state_object_pipeline_data *data,
-        const D3D12_EXPORT_DESC *exports, unsigned int num_exports)
+        const D3D12_EXPORT_DESC *exports, unsigned int num_exports,
+        unsigned int deferred_base_scope)
 {
     size_t initial_hit_groups_count = data->hit_groups_count;
     size_t i, j, k;
@@ -1312,7 +1365,8 @@ static HRESULT d3d12_state_object_add_collection_deferred(
 
         if (!num_exports)
         {
-            if (FAILED(hr = d3d12_state_object_append_deferred_entry_point(deferred, data, entry, NULL)))
+            if (FAILED(hr = d3d12_state_object_append_deferred_entry_point(deferred, data, entry, NULL,
+                    deferred_base_scope)))
                 return hr;
         }
         else
@@ -1325,7 +1379,8 @@ static HRESULT d3d12_state_object_add_collection_deferred(
                         exports[j].ExportToRename ? exports[j].ExportToRename : exports[j].Name, entry))
                     continue;
 
-                if (FAILED(hr = d3d12_state_object_append_deferred_entry_point(deferred, data, entry, &exports[j])))
+                if (FAILED(hr = d3d12_state_object_append_deferred_entry_point(deferred, data, entry, &exports[j],
+                        deferred_base_scope)))
                     return hr;
 
                 if (!exports[j].ExportToRename || vkd3d_export_equal(exports[j].Name, entry))
@@ -1344,7 +1399,8 @@ static HRESULT d3d12_state_object_add_collection_deferred(
                             vkd3d_export_equal(hit_group->AnyHitShaderImport, entry) ||
                             vkd3d_export_equal(hit_group->IntersectionShaderImport, entry))
                     {
-                        if (FAILED(hr = d3d12_state_object_append_deferred_entry_point(deferred, data, entry, NULL)))
+                        if (FAILED(hr = d3d12_state_object_append_deferred_entry_point(deferred, data, entry, NULL,
+                                deferred_base_scope)))
                             return hr;
                         break;
                     }
@@ -1473,9 +1529,10 @@ static HRESULT d3d12_state_object_add_collection_deferred(
 static HRESULT d3d12_state_object_import_collection_helpers(
         struct d3d12_rt_state_object *collection,
         struct d3d12_rt_state_object_pipeline_data *data,
-        const D3D12_EXPORT_DESC *exports, unsigned int num_exports)
+        const D3D12_EXPORT_DESC *exports, unsigned int num_exports,
+        unsigned int deferred_base_scope)
 {
-    bool has_deferred = collection->deferred_data != NULL;
+    bool has_deferred = deferred_base_scope != 0;
     size_t i, j;
     HRESULT hr;
 
@@ -1487,10 +1544,17 @@ static HRESULT d3d12_state_object_import_collection_helpers(
         for (i = 0; i < collection->helper_functions_count; i++)
         {
             const struct d3d12_rt_helper_function *h = &collection->helper_functions[i];
-            if (!h->reexport && !has_deferred)
+            unsigned int dst_scope;
+
+            if (h->helper_scope_id == 0)
+                dst_scope = 0;
+            else if (has_deferred)
+                dst_scope = deferred_base_scope + h->helper_scope_id;
+            else
                 continue;
+
             if (FAILED(hr = d3d12_state_object_pipeline_data_add_helper_function(data, h->blob,
-                    h->real_name, h->mangled_export, h->plain_export, h->reexport)))
+                    h->real_name, h->mangled_export, h->plain_export, dst_scope)))
                 return hr;
         }
         return S_OK;
@@ -1501,7 +1565,7 @@ static HRESULT d3d12_state_object_import_collection_helpers(
         const struct d3d12_rt_helper_function *h = &collection->helper_functions[i];
         bool exported_under_original = false;
 
-        if (h->reexport)
+        if (h->helper_scope_id == 0)
         {
             for (j = 0; j < num_exports; j++)
             {
@@ -1546,19 +1610,27 @@ static HRESULT d3d12_state_object_import_collection_helpers(
                 }
 
                 hr = d3d12_state_object_pipeline_data_add_helper_function(data, h->blob,
-                        h->real_name, new_mangled, new_plain, true);
+                        h->real_name, new_mangled, new_plain, 0);
                 vkd3d_free(remangled);
                 if (FAILED(hr))
                     return hr;
             }
-        }
 
-        /* Carry over unexported sibling helpers from filtered deferred collections so deferred shaders
-         * still link cleanly, without re-exporting unexported names downstream. */
-        if (has_deferred && !exported_under_original)
+            /* Carry over unexported/renamed sibling helpers from filtered deferred collections under
+             * this collection's private scope so its deferred shaders still link cleanly without
+             * leaking to outer shaders or colliding with sibling collections/libraries. */
+            if (has_deferred && !exported_under_original)
+            {
+                if (FAILED(hr = d3d12_state_object_pipeline_data_add_helper_function(data, h->blob,
+                        h->real_name, h->mangled_export, h->plain_export, deferred_base_scope)))
+                    return hr;
+            }
+        }
+        else if (has_deferred)
         {
             if (FAILED(hr = d3d12_state_object_pipeline_data_add_helper_function(data, h->blob,
-                    h->real_name, h->mangled_export, h->plain_export, false)))
+                    h->real_name, h->mangled_export, h->plain_export,
+                    deferred_base_scope + h->helper_scope_id)))
                 return hr;
         }
     }
@@ -1571,9 +1643,18 @@ static HRESULT d3d12_state_object_add_collection(
         struct d3d12_rt_state_object_pipeline_data *data,
         const D3D12_EXPORT_DESC *exports, unsigned int num_exports)
 {
+    unsigned int deferred_base_scope = 0;
     HRESULT hr;
 
-    if (FAILED(hr = d3d12_state_object_import_collection_helpers(collection, data, exports, num_exports)))
+    if (collection->deferred_data)
+    {
+        if (FAILED(hr = d3d12_state_object_pipeline_data_alloc_helper_scopes(data, collection,
+                &deferred_base_scope)))
+            return hr;
+    }
+
+    if (FAILED(hr = d3d12_state_object_import_collection_helpers(collection, data, exports, num_exports,
+            deferred_base_scope)))
         return hr;
 
     if (collection->deferred_data)
@@ -1592,10 +1673,11 @@ static HRESULT d3d12_state_object_add_collection(
             if (FAILED(hr = d3d12_state_object_add_collection_library(collection, data, exports, num_exports)))
                 return hr;
             return d3d12_state_object_add_collection_deferred(collection->deferred_data, collection,
-                    data, exports, num_exports);
+                    data, exports, num_exports, deferred_base_scope);
         }
 
-        return d3d12_state_object_add_collection_deferred(collection->deferred_data, NULL, data, exports, num_exports);
+        return d3d12_state_object_add_collection_deferred(collection->deferred_data, NULL, data,
+                exports, num_exports, deferred_base_scope);
     }
     else
         return d3d12_state_object_add_collection_library(collection, data, exports, num_exports);
@@ -1778,7 +1860,7 @@ static HRESULT d3d12_state_object_parse_subobject(struct d3d12_rt_state_object *
                     hr = d3d12_state_object_pipeline_data_add_helper_function(data, blob,
                             parsed_funcs[j].real_name,
                             parsed_funcs[j].mangled_export,
-                            parsed_funcs[j].plain_export, true);
+                            parsed_funcs[j].plain_export, 0);
                     if (FAILED(hr))
                     {
                         vkd3d_shader_dxil_free_library_functions(parsed_funcs, parsed_funcs_count);
@@ -2724,11 +2806,79 @@ static HRESULT d3d12_state_object_pipeline_data_find_global_state_objects(
     return S_OK;
 }
 
+static bool d3d12_rt_helper_shadows(const struct d3d12_rt_helper_function *inner,
+        const struct d3d12_rt_helper_function *outer)
+{
+    if (inner->mangled_export && outer->mangled_export)
+        return vkd3d_export_strequal(inner->mangled_export, outer->mangled_export);
+    if (inner->plain_export && outer->plain_export)
+        return vkd3d_export_strequal(inner->plain_export, outer->plain_export);
+    return false;
+}
+
+static size_t d3d12_state_object_select_scoped_helpers(
+        const struct d3d12_rt_state_object_pipeline_data *data,
+        const struct vkd3d_shader_external_function *all_ext_funcs,
+        size_t all_ext_funcs_count,
+        unsigned int entry_scope_id,
+        struct vkd3d_shader_external_function *out_ext_funcs,
+        size_t *scratch_indices)
+{
+    unsigned int scope = entry_scope_id;
+    size_t out_count = 0;
+
+    if (!all_ext_funcs_count)
+        return 0;
+
+    for (;;)
+    {
+        size_t inner_end = out_count;
+        size_t k, m;
+
+        for (k = 0; k < all_ext_funcs_count; k++)
+        {
+            const struct d3d12_rt_helper_function *hf = &data->helper_functions[k];
+            bool shadowed = false;
+
+            if (hf->helper_scope_id != scope)
+                continue;
+
+            for (m = 0; m < inner_end; m++)
+            {
+                if (d3d12_rt_helper_shadows(&data->helper_functions[scratch_indices[m]], hf))
+                {
+                    shadowed = true;
+                    break;
+                }
+            }
+
+            if (!shadowed)
+            {
+                scratch_indices[out_count] = k;
+                out_ext_funcs[out_count] = all_ext_funcs[k];
+                out_count++;
+            }
+        }
+
+        if (scope == 0)
+            break;
+
+        if (scope < data->helper_scope_count)
+            scope = data->helper_scope_parents[scope];
+        else
+            scope = 0;
+    }
+
+    return out_count;
+}
+
 static HRESULT d3d12_state_object_compile_pipeline_variant_inner(struct d3d12_rt_state_object *object,
         unsigned pipeline_variant_index,
         struct d3d12_rt_state_object_pipeline_data *data,
         const struct vkd3d_shader_external_function *ext_funcs,
-        size_t ext_funcs_count)
+        size_t ext_funcs_count,
+        struct vkd3d_shader_external_function *scoped_ext_funcs,
+        size_t *scoped_indices)
 {
     struct vkd3d_nv_shader_extn nv_shader_extn = d3d12_device_get_nv_shader_extn(object->device);
     const struct vkd3d_vk_device_procs *vk_procs = &object->device->vk_procs;
@@ -3056,10 +3206,16 @@ static HRESULT d3d12_state_object_compile_pipeline_variant_inner(struct d3d12_rt
                 object->device->descriptor_qa_global_info,
                 dxil.code, dxil.size);
 
-        if ((compile_ret = vkd3d_shader_compile_dxil_export_ex(&dxil, entry->real_entry_point, entry->debug_entry_point,
-                ext_funcs, ext_funcs_count,
-                &spirv, NULL,
-                &shader_interface_info, &shader_interface_local_info, &compile_args)) != VKD3D_OK)
+        {
+            size_t entry_ext_count = d3d12_state_object_select_scoped_helpers(data,
+                    ext_funcs, ext_funcs_count, entry->helper_scope_id,
+                    scoped_ext_funcs, scoped_indices);
+            compile_ret = vkd3d_shader_compile_dxil_export_ex(&dxil, entry->real_entry_point, entry->debug_entry_point,
+                    entry_ext_count ? scoped_ext_funcs : NULL, entry_ext_count,
+                    &spirv, NULL,
+                    &shader_interface_info, &shader_interface_local_info, &compile_args);
+        }
+        if (compile_ret != VKD3D_OK)
         {
             vkd3d_free(local_bindings);
 
@@ -3556,8 +3712,10 @@ static HRESULT d3d12_state_object_compile_pipeline_variant(struct d3d12_rt_state
         unsigned pipeline_variant_index,
         struct d3d12_rt_state_object_pipeline_data *data)
 {
+    struct vkd3d_shader_external_function *scoped_ext_funcs = NULL;
     struct vkd3d_shader_external_function *ext_funcs = NULL;
     struct vkd3d_shader_code *ext_dxil_codes = NULL;
+    size_t *scoped_indices = NULL;
     char **ext_strings = NULL;
     size_t ext_strings_count = 0;
     size_t ext_funcs_count = data->helper_functions_count;
@@ -3567,6 +3725,8 @@ static HRESULT d3d12_state_object_compile_pipeline_variant(struct d3d12_rt_state
     if (ext_funcs_count)
     {
         if (!(ext_funcs = vkd3d_calloc(ext_funcs_count, sizeof(*ext_funcs))) ||
+                !(scoped_ext_funcs = vkd3d_calloc(ext_funcs_count, sizeof(*scoped_ext_funcs))) ||
+                !(scoped_indices = vkd3d_calloc(ext_funcs_count, sizeof(*scoped_indices))) ||
                 !(ext_dxil_codes = vkd3d_calloc(ext_funcs_count, sizeof(*ext_dxil_codes))) ||
                 !(ext_strings = vkd3d_calloc(ext_funcs_count * 2, sizeof(*ext_strings))))
         {
@@ -3609,13 +3769,15 @@ static HRESULT d3d12_state_object_compile_pipeline_variant(struct d3d12_rt_state
     }
 
     hr = d3d12_state_object_compile_pipeline_variant_inner(object, pipeline_variant_index, data,
-            ext_funcs, ext_funcs_count);
+            ext_funcs, ext_funcs_count, scoped_ext_funcs, scoped_indices);
 
 cleanup:
     for (i = 0; i < ext_strings_count; i++)
         vkd3d_free(ext_strings[i]);
     vkd3d_free(ext_strings);
     vkd3d_free(ext_dxil_codes);
+    vkd3d_free(scoped_indices);
+    vkd3d_free(scoped_ext_funcs);
     vkd3d_free(ext_funcs);
     return hr;
 }

@@ -1856,6 +1856,145 @@ static void test_cross_library_function_linking(void)
         }
     }
 
+    /* 7. Regression (MUST-FIX #3a): same-RTPSO outer DXIL_LIBRARY shader must NOT see a filtered-out
+     *    deferred collection's private carried-over helper. */
+    {
+        D3D12_EXPORT_DESC c_caller_exp = { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_EXPORT_DESC c_helper_exp = { u"ComputeRayOrigin1", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_DXIL_LIBRARY_DESC lib_c_caller = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 1, &c_caller_exp };
+        D3D12_DXIL_LIBRARY_DESC lib_c_helper = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 1, &c_helper_exp };
+        D3D12_STATE_SUBOBJECT c_subs[3] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_c_caller },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_c_helper },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+        };
+        D3D12_STATE_OBJECT_DESC c_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 3, c_subs };
+        struct d3d12_rt_state_object *col_c = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &c_desc, NULL, &col_c);
+        CHECK(hr == S_OK && col_c && col_c->deferred_data,
+                "BD-497 scope-isolation deferred collection C must defer (hr=%#x)", (unsigned)hr);
+
+        if (col_c)
+        {
+            D3D12_EXPORT_DESC ec_filter = { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE };
+            D3D12_EXISTING_COLLECTION_DESC ec_c = { &col_c->ID3D12StateObject_iface, 1, &ec_filter };
+            D3D12_EXPORT_DESC outer_exp = { u"cs0_outer", u"cs0", D3D12_EXPORT_FLAG_NONE };
+            D3D12_DXIL_LIBRARY_DESC lib_outer = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 1, &outer_exp };
+            D3D12_HIT_GROUP_DESC hg_c = { u"hg_c", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"cs0", NULL };
+            D3D12_HIT_GROUP_DESC hg_outer = { u"hg_outer", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"cs0_outer", NULL };
+            D3D12_STATE_SUBOBJECT rt_subs[6] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_c },
+                { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_outer },
+                { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_c },
+                { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_outer },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+            };
+            D3D12_STATE_OBJECT_DESC rt_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 6, rt_subs };
+            struct d3d12_rt_state_object *rtpso = NULL;
+
+            mock_reset();
+            hr = d3d12_rt_state_object_create(device, &rt_desc, NULL, &rtpso);
+            CHECK(hr == E_INVALIDARG && !rtpso,
+                    "BD-497 outer DXIL_LIBRARY shader must NOT link against filtered-out deferred collection helper (hr=%#x)",
+                    (unsigned)hr);
+            if (rtpso)
+                ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+
+            /* 8. Regression (MUST-FIX #3b): sibling DXIL_LIBRARY defining its OWN distinct ComputeRayOrigin1
+             *    (ComputeRayOrigin0 renamed -> ComputeRayOrigin1) alongside filtered/renamed deferred collection C
+             *    (ComputeRayOrigin1 renamed -> ComputeRayOriginA) must compile with ZERO false ambiguity,
+             *    including across nested deferral (col_c -> deferred col_mid -> RTPSO). */
+            {
+                D3D12_EXPORT_DESC mid_exps[2] = {
+                    { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE },
+                    { u"ComputeRayOriginA", u"ComputeRayOrigin1", D3D12_EXPORT_FLAG_NONE },
+                };
+                D3D12_EXISTING_COLLECTION_DESC ec_c_rename = { &col_c->ID3D12StateObject_iface, 2, mid_exps };
+                D3D12_STATE_SUBOBJECT mid_subs[2] = {
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_c_rename },
+                    { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                };
+                D3D12_STATE_OBJECT_DESC mid_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 2, mid_subs };
+                struct d3d12_rt_state_object *col_mid = NULL;
+
+                mock_reset();
+                hr = d3d12_rt_state_object_create(device, &mid_desc, NULL, &col_mid);
+                CHECK(hr == S_OK && col_mid && col_mid->deferred_data,
+                        "BD-497 nested deferred collection col_mid must defer with preserved scope table (hr=%#x)",
+                        (unsigned)hr);
+
+                if (col_mid)
+                {
+                    D3D12_EXISTING_COLLECTION_DESC ec_mid = { &col_mid->ID3D12StateObject_iface, 0, NULL };
+                    D3D12_EXPORT_DESC sib_helper_exp = { u"ComputeRayOrigin1", u"ComputeRayOrigin0", D3D12_EXPORT_FLAG_NONE };
+                    D3D12_DXIL_LIBRARY_DESC lib_sib_helper = {
+                        { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 1, &sib_helper_exp
+                    };
+                    D3D12_EXPORT_DESC sib_caller_exps[2] = {
+                        { u"cs0_outer", u"cs0", D3D12_EXPORT_FLAG_NONE },
+                        { u"cs_renamed", NULL, D3D12_EXPORT_FLAG_NONE },
+                    };
+                    D3D12_DXIL_LIBRARY_DESC lib_sib_callers = {
+                        { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 2, sib_caller_exps
+                    };
+                    D3D12_HIT_GROUP_DESC hg_ren = { u"hg_ren", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"cs_renamed", NULL };
+                    D3D12_STATE_SUBOBJECT rt2_subs[8] = {
+                        { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_mid },
+                        { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_sib_helper },
+                        { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_sib_callers },
+                        { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_c },
+                        { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_outer },
+                        { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_ren },
+                        { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                        { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+                    };
+                    D3D12_STATE_OBJECT_DESC rt2_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 8, rt2_subs };
+                    struct d3d12_rt_state_object *rtpso2 = NULL;
+
+                    mock_reset();
+                    hr = d3d12_rt_state_object_create(device, &rt2_desc, NULL, &rtpso2);
+                    CHECK(hr == S_OK && rtpso2 != NULL,
+                            "BD-497 sibling helper with same name as filtered/renamed deferred helper must have zero false ambiguity (hr=%#x)",
+                            (unsigned)hr);
+                    if (rtpso2)
+                        ID3D12StateObject_Release(&rtpso2->ID3D12StateObject_iface);
+
+                    ID3D12StateObject_Release(&col_mid->ID3D12StateObject_iface);
+                }
+            }
+
+            ID3D12StateObject_Release(&col_c->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 9. Regression (SHOULD-FIX #2): vkd3d_shader_dxil_remangle_name guards. */
+    {
+        WCHAR *remangled = NULL;
+        bool ok;
+
+        ok = vkd3d_shader_dxil_remangle_name("\x01?NsCalc@NS@@YAMM@Z", "\x01?AlreadyMangled@@YAMM@Z", &remangled);
+        CHECK(ok && remangled == NULL,
+                "BD-497 remangle must return NULL (fallback) when new_name is already mangled");
+        vkd3d_free(remangled);
+
+        ok = vkd3d_shader_dxil_remangle_name("\x01?NsCalc@NS@@YAMM@Z",
+                "S0::S1::S2::S3::S4::S5::S6::S7::S8::S9::S10::S11::S12::S13::S14::S15::"
+                "S16::S17::S18::S19::S20::S21::S22::S23::S24::S25::S26::S27::S28::S29::S30::S31::Fn",
+                &remangled);
+        CHECK(ok && remangled == NULL,
+                "BD-497 remangle must return NULL (fallback) on >32 namespace segments without truncating");
+        vkd3d_free(remangled);
+
+        ok = vkd3d_shader_dxil_remangle_name("\x01?NsCalc@NS@@YAMM@Z", "NS2::RenamedCalc", &remangled);
+        CHECK(ok && remangled != NULL && wcscmp(remangled, u"\x01?RenamedCalc@NS2@@YAMM@Z") == 0,
+                "BD-497 remangle must reverse-mangle NS2::RenamedCalc cleanly");
+        vkd3d_free(remangled);
+    }
+
     destroy_mock_device(device);
 }
 

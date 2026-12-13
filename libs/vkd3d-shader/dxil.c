@@ -2556,6 +2556,7 @@ static bool vkd3d_dxil_build_entry(struct vkd3d_shader_library_entry_point *entr
     entry->pipeline_variant_index = UINT32_MAX;
     entry->stage_index = UINT32_MAX;
     entry->export_index = UINT32_MAX;
+    entry->helper_scope_id = 0;
     return true;
 }
 
@@ -2749,7 +2750,7 @@ bool vkd3d_shader_dxil_remangle_name(const char *orig_mangled, const char *new_n
 
     *out_name = NULL;
 
-    if (!orig_mangled || !new_name || !*new_name)
+    if (!orig_mangled || !new_name || !*new_name || vkd3d_dxil_is_mangled_name(new_name))
         return true;
 
     q = strchr(orig_mangled, '?');
@@ -2781,12 +2782,14 @@ bool vkd3d_shader_dxil_remangle_name(const char *orig_mangled, const char *new_n
 
     /* Split optional "Outer::Inner::Func" into segments; emit in reverse MSVC order "Func@Inner@Outer@". */
     seg = new_name;
-    while (*seg && seg_count < ARRAY_SIZE(seg_starts))
+    while (*seg)
     {
         const char *sep = strstr(seg, "::");
         size_t len = sep ? (size_t)(sep - seg) : strlen(seg);
         if (len)
         {
+            if (seg_count >= ARRAY_SIZE(seg_starts))
+                return true;
             seg_starts[seg_count] = seg;
             seg_lens[seg_count] = len;
             qual_len += len + 1;
