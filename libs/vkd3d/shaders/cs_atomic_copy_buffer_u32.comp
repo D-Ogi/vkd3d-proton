@@ -1,0 +1,25 @@
+#version 450
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, buffer_reference, buffer_reference_align = 4)
+buffer atomic_u32_buffer_t {
+    uint val;
+};
+
+layout(push_constant)
+uniform u_info_t {
+    atomic_u32_buffer_t dst;
+    atomic_u32_buffer_t src;
+};
+
+void main() {
+    uint value = atomicLoad(src.val, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquire | gl_SemanticsMakeVisible);
+    atomicExchange(dst.val, value, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+            gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+}

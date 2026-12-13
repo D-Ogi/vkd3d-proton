@@ -5217,6 +5217,172 @@ VkPipelineStageFlags2 vk_queue_shader_stages(struct d3d12_device *device, VkQueu
     return queue_shader_stages;
 }
 
+static VkQueueFlags d3d12_command_list_effective_queue_flags(const struct d3d12_command_list *list)
+{
+    if (list->cmd.iteration_count && list->cmd.iterations[list->cmd.iteration_count - 1].fallback)
+        return list->allocator->fallback_pool.vk_queue_flags;
+    return list->vk_queue_flags;
+}
+
+VkPipelineStageFlags2 vkd3d_sanitize_barrier_stages_for_queue(VkPipelineStageFlags2 stages, VkQueueFlags queue_flags)
+{
+    const VkPipelineStageFlags2 host_bit = stages & VK_PIPELINE_STAGE_2_HOST_BIT;
+    const VkPipelineStageFlags2 non_host_before = stages & ~VK_PIPELINE_STAGE_2_HOST_BIT;
+    VkPipelineStageFlags2 allowed;
+
+    if (!stages)
+        return 0;
+
+    if ((queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+        return stages;
+
+    allowed = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+            VK_PIPELINE_STAGE_2_HOST_BIT |
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+    if (queue_flags & (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+    {
+        allowed |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                VK_PIPELINE_STAGE_2_COPY_BIT;
+    }
+
+    if (queue_flags & VK_QUEUE_COMPUTE_BIT)
+    {
+        allowed |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_CLEAR_BIT |
+                VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+                VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT |
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR |
+                VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+    }
+
+    if (queue_flags & VK_QUEUE_GRAPHICS_BIT)
+    {
+        allowed |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
+                VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+                VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT |
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+                VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+                VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
+                VK_PIPELINE_STAGE_2_BLIT_BIT |
+                VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+                VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    }
+
+    stages &= allowed;
+    if (non_host_before && !(stages & ~VK_PIPELINE_STAGE_2_HOST_BIT))
+        stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | host_bit;
+
+    return stages;
+}
+
+VkAccessFlags2 vkd3d_sanitize_barrier_access_for_queue(VkAccessFlags2 access, VkQueueFlags queue_flags)
+{
+    VkAccessFlags2 allowed, disallowed;
+
+    if (!access)
+        return 0;
+
+    if ((queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+        return access;
+
+    allowed = VK_ACCESS_2_MEMORY_READ_BIT |
+            VK_ACCESS_2_MEMORY_WRITE_BIT |
+            VK_ACCESS_2_HOST_READ_BIT |
+            VK_ACCESS_2_HOST_WRITE_BIT;
+
+    if (queue_flags & (VK_QUEUE_TRANSFER_BIT | VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT))
+    {
+        allowed |= VK_ACCESS_2_TRANSFER_READ_BIT |
+                VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    }
+
+    if (queue_flags & VK_QUEUE_COMPUTE_BIT)
+    {
+        allowed |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                VK_ACCESS_2_UNIFORM_READ_BIT |
+                VK_ACCESS_2_SHADER_READ_BIT |
+                VK_ACCESS_2_SHADER_WRITE_BIT |
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+                VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
+                VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |
+                VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
+                VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+    }
+
+    if (queue_flags & VK_QUEUE_GRAPHICS_BIT)
+    {
+        allowed |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                VK_ACCESS_2_INDEX_READ_BIT |
+                VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                VK_ACCESS_2_UNIFORM_READ_BIT |
+                VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+                VK_ACCESS_2_SHADER_READ_BIT |
+                VK_ACCESS_2_SHADER_WRITE_BIT |
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+                VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
+                VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
+                VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+                VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT |
+                VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |
+                VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+                VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+    }
+
+    disallowed = access & ~allowed;
+    access &= allowed;
+    if (disallowed)
+    {
+        const VkAccessFlags2 write_bits =
+                VK_ACCESS_2_SHADER_WRITE_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+                VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
+                VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT |
+                VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+
+        if (disallowed & write_bits)
+            access |= VK_ACCESS_2_MEMORY_WRITE_BIT;
+        if (disallowed & ~write_bits)
+            access |= VK_ACCESS_2_MEMORY_READ_BIT;
+    }
+
+    return access;
+}
+
 static void d3d12_command_list_discard_attachment(struct d3d12_command_list *list,
         struct d3d12_resource *resource, const VkImageSubresourceRange *subresources);
 
@@ -22049,17 +22215,208 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
     d3d12_command_list_end_view_draw(list, &scope);
 }
 
+static void d3d12_command_list_atomic_copy_buffer(struct d3d12_command_list *list,
+        ID3D12Resource *dst_buffer, UINT64 dst_offset,
+        ID3D12Resource *src_buffer, UINT64 src_offset,
+        UINT dependent_resource_count, ID3D12Resource * const *dependent_resources,
+        const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges,
+        bool is_u64)
+{
+    const VkDeviceSize element_size = is_u64 ? sizeof(uint64_t) : sizeof(uint32_t);
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    struct vkd3d_atomic_copy_buffer_info pipeline_info;
+    struct vkd3d_atomic_copy_buffer_args copy_args;
+    struct d3d12_resource *dst_resource, *src_resource;
+    struct vkd3d_scratch_allocation predicate_scratch;
+    bool predicated_indirect = false;
+    VkMemoryBarrier2 vk_barrier;
+    VkDependencyInfo dep_info;
+    unsigned int i;
+    HRESULT hr;
+
+    (void)dependent_sub_resource_ranges;
+
+    if (!dst_buffer || !src_buffer)
+    {
+        WARN("NULL buffer in %s (dst %p, src %p).\n",
+                is_u64 ? "AtomicCopyBufferUINT64" : "AtomicCopyBufferUINT", dst_buffer, src_buffer);
+        return;
+    }
+
+    dst_resource = impl_from_ID3D12Resource(dst_buffer);
+    src_resource = impl_from_ID3D12Resource(src_buffer);
+    if (!d3d12_resource_is_buffer(dst_resource) || !d3d12_resource_is_buffer(src_resource))
+    {
+        WARN("Non-buffer resource in %s (dst %p, src %p).\n",
+                is_u64 ? "AtomicCopyBufferUINT64" : "AtomicCopyBufferUINT", dst_buffer, src_buffer);
+        return;
+    }
+
+    if ((dst_offset & (element_size - 1)) || (src_offset & (element_size - 1)))
+    {
+        WARN("Unaligned offsets in %s: dst_offset %#"PRIx64", src_offset %#"PRIx64".\n",
+                is_u64 ? "AtomicCopyBufferUINT64" : "AtomicCopyBufferUINT", dst_offset, src_offset);
+        return;
+    }
+
+    if (dst_offset > dst_resource->desc.Width || element_size > dst_resource->desc.Width - dst_offset ||
+            src_offset > src_resource->desc.Width || element_size > src_resource->desc.Width - src_offset)
+    {
+        WARN("Out-of-bounds offsets in %s: dst_offset %#"PRIx64" (width %#"PRIx64"), "
+                "src_offset %#"PRIx64" (width %#"PRIx64").\n",
+                is_u64 ? "AtomicCopyBufferUINT64" : "AtomicCopyBufferUINT",
+                dst_offset, dst_resource->desc.Width, src_offset, src_resource->desc.Width);
+        return;
+    }
+
+    d3d12_command_list_check_render_pass_validation(list,
+            is_u64 ? "AtomicCopyBufferUINT64 called within a render pass.\n" :
+                     "AtomicCopyBufferUINT called within a render pass.\n",
+            true);
+    d3d12_command_list_check_end_of_command_list_cleanup(list);
+    d3d12_command_list_flush_dgc_batch(list);
+    d3d12_command_list_flush_rtas_batch(list);
+    d3d12_command_list_end_current_render_pass(list, true);
+    if (list->deferred_clear_count)
+        d3d12_command_list_flush_clears(list, NULL, NULL);
+    d3d12_command_list_end_transfer_batch(list, false);
+    d3d12_command_list_flush_subresource_updates(list);
+
+    list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
+
+    d3d12_command_list_track_resource_usage(list, dst_resource, true);
+    d3d12_command_list_track_resource_usage(list, src_resource, true);
+    if (dependent_resource_count && dependent_resources)
+    {
+        for (i = 0; i < dependent_resource_count; i++)
+        {
+            if (dependent_resources[i])
+                d3d12_command_list_track_resource_usage(list,
+                        impl_from_ID3D12Resource(dependent_resources[i]), true);
+        }
+    }
+
+    if (list->type == D3D12_COMMAND_LIST_TYPE_COPY)
+        d3d12_command_list_copy_queue_fallback(list);
+
+    hr = vkd3d_meta_get_atomic_copy_buffer_pipeline(&list->device->meta_ops, is_u64, &pipeline_info);
+
+    if (SUCCEEDED(hr) && list->predication.fallback_enabled)
+    {
+        union vkd3d_predicate_command_direct_args direct_args;
+
+        direct_args.dispatch.x = 1;
+        direct_args.dispatch.y = 1;
+        direct_args.dispatch.z = 1;
+        if (!d3d12_command_list_emit_predicated_command(list,
+                VKD3D_PREDICATE_COMMAND_DISPATCH, 0, &direct_args, &predicate_scratch))
+            return;
+        predicated_indirect = true;
+    }
+
+    /* Pre-copy barrier: ensure all prior dependent/GPU/host writes are globally visible
+     * (including L2 writeback/invalidate) before the atomic load/store executes. */
+    memset(&vk_barrier, 0, sizeof(vk_barrier));
+    vk_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+    vk_barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+    vk_barrier.dstStageMask = (SUCCEEDED(hr) ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_COPY_BIT) |
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+    vk_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
+            VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT;
+
+    memset(&dep_info, 0, sizeof(dep_info));
+    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep_info.memoryBarrierCount = 1;
+    dep_info.pMemoryBarriers = &vk_barrier;
+
+    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+    d3d12_command_list_reset_transfer_waw_tracking(list);
+    list->transfer_batch.read_after_write_hazard_stages = 0;
+    list->transfer_batch.write_after_read_hazard_stages = 0;
+
+    if (SUCCEEDED(hr))
+    {
+        d3d12_command_list_invalidate_current_pipeline(list, true);
+
+        copy_args.dst_va = dst_resource->res.va + dst_offset;
+        copy_args.src_va = src_resource->res.va + src_offset;
+
+        VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer,
+                VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_info.vk_pipeline));
+        d3d12_command_list_meta_push_data(list, list->cmd.vk_command_buffer,
+                pipeline_info.vk_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                sizeof(copy_args), &copy_args);
+
+        if (predicated_indirect)
+            VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer,
+                    predicate_scratch.buffer, predicate_scratch.offset));
+        else
+            VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, 1, 1, 1));
+
+        d3d12_command_list_mark_copy_buffer_write(list, dst_resource->res.vk_buffer,
+                dst_offset + dst_resource->mem.offset, element_size,
+                !!(dst_resource->flags & VKD3D_RESOURCE_RESERVED));
+
+        /* Post-copy barrier: flush the atomic write out of L2 immediately so concurrent
+         * CPU and cross-queue observers see it without waiting for submission end. */
+        vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        vk_barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+        vk_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
+                VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT;
+
+        VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+    }
+    else
+    {
+        VkCopyBufferInfo2 copy_info;
+        VkBufferCopy2 buffer_copy;
+
+        buffer_copy.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+        buffer_copy.pNext = NULL;
+        buffer_copy.srcOffset = src_offset + src_resource->mem.offset;
+        buffer_copy.dstOffset = dst_offset + dst_resource->mem.offset;
+        buffer_copy.size = element_size;
+
+        copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
+        copy_info.pNext = NULL;
+        copy_info.srcBuffer = src_resource->res.vk_buffer;
+        copy_info.dstBuffer = dst_resource->res.vk_buffer;
+        copy_info.regionCount = 1;
+        copy_info.pRegions = &buffer_copy;
+
+        d3d12_command_list_mark_copy_buffer_write(list, copy_info.dstBuffer,
+                buffer_copy.dstOffset, buffer_copy.size,
+                !!(dst_resource->flags & VKD3D_RESOURCE_RESERVED));
+        VK_CALL(vkCmdCopyBuffer2(list->cmd.vk_command_buffer, &copy_info));
+
+        vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        vk_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+        vk_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
+                VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT;
+
+        VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+    }
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT(d3d12_command_list_iface *iface,
         ID3D12Resource *dst_buffer, UINT64 dst_offset,
         ID3D12Resource *src_buffer, UINT64 src_offset,
         UINT dependent_resource_count, ID3D12Resource * const *dependent_resources,
         const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges)
 {
-    FIXME("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+
+    TRACE("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
             "src_offset %#"PRIx64", dependent_resource_count %u, "
-            "dependent_resources %p, dependent_sub_resource_ranges %p stub!\n",
+            "dependent_resources %p, dependent_sub_resource_ranges %p.\n",
             iface, dst_buffer, dst_offset, src_buffer, src_offset,
             dependent_resource_count, dependent_resources, dependent_sub_resource_ranges);
+
+    d3d12_command_list_atomic_copy_buffer(list, dst_buffer, dst_offset, src_buffer, src_offset,
+            dependent_resource_count, dependent_resources, dependent_sub_resource_ranges, false);
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT64(d3d12_command_list_iface *iface,
@@ -22068,11 +22425,16 @@ static void STDMETHODCALLTYPE d3d12_command_list_AtomicCopyBufferUINT64(d3d12_co
         UINT dependent_resource_count, ID3D12Resource * const *dependent_resources,
         const D3D12_SUBRESOURCE_RANGE_UINT64 *dependent_sub_resource_ranges)
 {
-    FIXME("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+
+    TRACE("iface %p, dst_resource %p, dst_offset %#"PRIx64", src_resource %p, "
             "src_offset %#"PRIx64", dependent_resource_count %u, "
-            "dependent_resources %p, dependent_sub_resource_ranges %p stub!\n",
+            "dependent_resources %p, dependent_sub_resource_ranges %p.\n",
             iface, dst_buffer, dst_offset, src_buffer, src_offset,
             dependent_resource_count, dependent_resources, dependent_sub_resource_ranges);
+
+    d3d12_command_list_atomic_copy_buffer(list, dst_buffer, dst_offset, src_buffer, src_offset,
+            dependent_resource_count, dependent_resources, dependent_sub_resource_ranges, true);
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_OMSetDepthBounds(d3d12_command_list_iface *iface,
@@ -25637,7 +25999,12 @@ static VkPipelineStageFlags2 vk_sanitize_stage_flags_for_access(struct d3d12_com
         }                                   \
     } while (0)
 
-    VkPipelineStageFlags2 queue_shader_stages = vk_queue_shader_stages(list->device, list->vk_queue_flags);
+    VkQueueFlags queue_flags = d3d12_command_list_effective_queue_flags(list);
+    VkPipelineStageFlags2 queue_shader_stages = vk_queue_shader_stages(list->device, queue_flags);
+    VkPipelineStageFlags2 transfer_stages = VK_PIPELINE_STAGE_2_COPY_BIT |
+            ((queue_flags & VK_QUEUE_COMPUTE_BIT) ? VK_PIPELINE_STAGE_2_CLEAR_BIT : 0) |
+            ((queue_flags & VK_QUEUE_GRAPHICS_BIT) ?
+                (VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT) : 0);
 
     const VkAccessFlags2 all_shader_access = VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
             VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |  VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
@@ -25700,8 +26067,7 @@ static VkPipelineStageFlags2 vk_sanitize_stage_flags_for_access(struct d3d12_com
             VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT);
 
     HANDLE_ACCESS(VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
-            VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT);
+            transfer_stages);
 
     HANDLE_ACCESS(VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
             VK_PIPELINE_STAGE_2_HOST_BIT);
@@ -25743,6 +26109,7 @@ static VkPipelineStageFlags2 vk_sanitize_stage_flags_for_access(struct d3d12_com
 static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_command_list *list,
         struct d3d12_command_list_barrier_batch *batch, const D3D12_GLOBAL_BARRIER *barrier)
 {
+    VkQueueFlags queue_flags = d3d12_command_list_effective_queue_flags(list);
     VkPipelineStageFlags2 src_stages, dst_stages;
     VkAccessFlags2 src_access, dst_access;
 
@@ -25791,8 +26158,28 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
         dst_access |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
     }
 
+    /* Full SYNC_ALL / ACCESS_COMMON global barriers must also force L2 writeback/invalidate
+     * for mid-submission CPU/GPU and cross-queue visibility. */
+    if ((barrier->SyncBefore & D3D12_BARRIER_SYNC_ALL) &&
+            barrier->AccessBefore == D3D12_BARRIER_ACCESS_COMMON)
+    {
+        src_stages |= VK_PIPELINE_STAGE_2_HOST_BIT;
+        src_access |= VK_ACCESS_2_HOST_WRITE_BIT;
+    }
+    if ((barrier->SyncAfter & D3D12_BARRIER_SYNC_ALL) &&
+            barrier->AccessAfter == D3D12_BARRIER_ACCESS_COMMON)
+    {
+        dst_stages |= VK_PIPELINE_STAGE_2_HOST_BIT;
+        dst_access |= VK_ACCESS_2_HOST_READ_BIT;
+    }
+
     src_stages = vk_sanitize_stage_flags_for_access(list, src_stages, src_access);
     dst_stages = vk_sanitize_stage_flags_for_access(list, dst_stages, dst_access);
+
+    src_stages = vkd3d_sanitize_barrier_stages_for_queue(src_stages, queue_flags);
+    dst_stages = vkd3d_sanitize_barrier_stages_for_queue(dst_stages, queue_flags);
+    src_access = vkd3d_sanitize_barrier_access_for_queue(src_access, queue_flags);
+    dst_access = vkd3d_sanitize_barrier_access_for_queue(dst_access, queue_flags);
 
     if (d3d12_barrier_invalidates_indirect_arguments(barrier->SyncAfter, barrier->AccessAfter))
     {

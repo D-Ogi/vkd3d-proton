@@ -1980,6 +1980,108 @@ HRESULT vkd3d_meta_get_multi_trace_rays_indirect_pipeline(struct vkd3d_meta_ops 
     return hr;
 }
 
+void vkd3d_meta_get_atomic_copy_buffer_spirv(bool is_u64, const uint32_t **code, size_t *size)
+{
+    if (is_u64)
+    {
+        *code = cs_atomic_copy_buffer_u64;
+        *size = sizeof(cs_atomic_copy_buffer_u64);
+    }
+    else
+    {
+        *code = cs_atomic_copy_buffer_u32;
+        *size = sizeof(cs_atomic_copy_buffer_u32);
+    }
+}
+
+static void vkd3d_atomic_copy_ops_cleanup(struct vkd3d_atomic_copy_ops *ops,
+        struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+
+    VK_CALL(vkDestroyPipeline(device->vk_device, ops->vk_pipeline_u64, NULL));
+    VK_CALL(vkDestroyPipeline(device->vk_device, ops->vk_pipeline_u32, NULL));
+    VK_CALL(vkDestroyPipelineLayout(device->vk_device, ops->vk_pipeline_layout, NULL));
+    pthread_mutex_destroy(&ops->mutex);
+}
+
+static HRESULT vkd3d_atomic_copy_ops_init(struct vkd3d_atomic_copy_ops *ops,
+        struct d3d12_device *device)
+{
+    VkPushConstantRange push_constant_range;
+    VkResult vr;
+    int rc;
+
+    STATIC_ASSERT(sizeof(struct vkd3d_atomic_copy_buffer_args) == 16);
+
+    memset(ops, 0, sizeof(*ops));
+    if ((rc = pthread_mutex_init(&ops->mutex, NULL)))
+        return hresult_from_errno(rc);
+
+    push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    push_constant_range.offset = 0;
+    push_constant_range.size = sizeof(struct vkd3d_atomic_copy_buffer_args);
+
+    if ((vr = vkd3d_meta_create_pipeline_layout(device, 0, NULL,
+            &push_constant_range, &ops->vk_pipeline_layout)) < 0)
+    {
+        pthread_mutex_destroy(&ops->mutex);
+        return hresult_from_vk_result(vr);
+    }
+
+    return S_OK;
+}
+
+HRESULT vkd3d_meta_get_atomic_copy_buffer_pipeline(struct vkd3d_meta_ops *meta_ops,
+        bool is_u64, struct vkd3d_atomic_copy_buffer_info *info)
+{
+    struct vkd3d_atomic_copy_ops *ops = &meta_ops->atomic_copy;
+    struct d3d12_device *device = meta_ops->device;
+    VkPipeline *target_pipeline;
+    const uint32_t *code;
+    HRESULT hr = S_OK;
+    size_t code_size;
+    VkResult vr;
+    int rc;
+
+    if (!device->device_info.vulkan_1_2_features.vulkanMemoryModel ||
+            !device->device_info.vulkan_1_2_features.vulkanMemoryModelDeviceScope)
+    {
+        ERR("Vulkan memory model device scope is required for atomic buffer copy.\n");
+        return E_NOTIMPL;
+    }
+
+    if (is_u64 && (!device->device_info.features2.features.shaderInt64 ||
+            !device->device_info.vulkan_1_2_features.shaderBufferInt64Atomics))
+    {
+        ERR("64-bit buffer atomics are required for AtomicCopyBufferUINT64.\n");
+        return E_NOTIMPL;
+    }
+
+    if ((rc = pthread_mutex_lock(&ops->mutex)))
+    {
+        ERR("Failed to lock mutex, error %d.\n", rc);
+        return hresult_from_errno(rc);
+    }
+
+    target_pipeline = is_u64 ? &ops->vk_pipeline_u64 : &ops->vk_pipeline_u32;
+    if (!*target_pipeline)
+    {
+        vkd3d_meta_get_atomic_copy_buffer_spirv(is_u64, &code, &code_size);
+        if ((vr = vkd3d_meta_create_compute_pipeline(device, code_size, code,
+                ops->vk_pipeline_layout, NULL, true, NULL, target_pipeline)) < 0)
+        {
+            *target_pipeline = VK_NULL_HANDLE;
+            hr = hresult_from_vk_result(vr);
+        }
+    }
+
+    info->vk_pipeline = *target_pipeline;
+    info->vk_pipeline_layout = ops->vk_pipeline_layout;
+    pthread_mutex_unlock(&ops->mutex);
+    return hr;
+}
+
 static HRESULT vkd3d_execute_indirect_ops_init(struct vkd3d_execute_indirect_ops *meta_indirect_ops,
         struct d3d12_device *device)
 {
@@ -2691,6 +2793,9 @@ HRESULT vkd3d_meta_ops_init(struct vkd3d_meta_ops *meta_ops, struct d3d12_device
     if (FAILED(hr = vkd3d_multi_dispatch_indirect_ops_init(&meta_ops->multi_dispatch_indirect, device)))
         goto fail_multi_dispatch_indirect_ops;
 
+    if (FAILED(hr = vkd3d_atomic_copy_ops_init(&meta_ops->atomic_copy, device)))
+        goto fail_atomic_copy_ops;
+
     if (FAILED(hr = vkd3d_dstorage_ops_init(&meta_ops->dstorage, device)))
         goto fail_dstorage_ops;
 
@@ -2713,6 +2818,8 @@ fail_sampler_feedback_legacy:
 fail_sampler_feedback_heap:
     vkd3d_dstorage_ops_cleanup(&meta_ops->dstorage, device);
 fail_dstorage_ops:
+    vkd3d_atomic_copy_ops_cleanup(&meta_ops->atomic_copy, device);
+fail_atomic_copy_ops:
     vkd3d_multi_dispatch_indirect_ops_cleanup(&meta_ops->multi_dispatch_indirect, device);
 fail_multi_dispatch_indirect_ops:
     vkd3d_execute_indirect_ops_cleanup(&meta_ops->execute_indirect, device);
@@ -2750,6 +2857,7 @@ HRESULT vkd3d_meta_ops_cleanup(struct vkd3d_meta_ops *meta_ops, struct d3d12_dev
     vkd3d_sampler_feedback_ops_cleanup(&meta_ops->sampler_feedback_heap, device);
     vkd3d_sampler_feedback_ops_cleanup(&meta_ops->sampler_feedback_legacy, device);
     vkd3d_dstorage_ops_cleanup(&meta_ops->dstorage, device);
+    vkd3d_atomic_copy_ops_cleanup(&meta_ops->atomic_copy, device);
     vkd3d_multi_dispatch_indirect_ops_cleanup(&meta_ops->multi_dispatch_indirect, device);
     vkd3d_execute_indirect_ops_cleanup(&meta_ops->execute_indirect, device);
     vkd3d_predicate_ops_cleanup(&meta_ops->predicate, device);

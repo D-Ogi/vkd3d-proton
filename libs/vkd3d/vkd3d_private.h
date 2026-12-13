@@ -5720,6 +5720,26 @@ struct vkd3d_multi_dispatch_indirect_ops
     VkPipeline vk_multi_trace_rays_indirect_pipeline;
 };
 
+struct vkd3d_atomic_copy_buffer_args
+{
+    VkDeviceAddress dst_va;
+    VkDeviceAddress src_va;
+};
+
+struct vkd3d_atomic_copy_buffer_info
+{
+    VkPipelineLayout vk_pipeline_layout;
+    VkPipeline vk_pipeline;
+};
+
+struct vkd3d_atomic_copy_ops
+{
+    pthread_mutex_t mutex;
+    VkPipelineLayout vk_pipeline_layout;
+    VkPipeline vk_pipeline_u32;
+    VkPipeline vk_pipeline_u64;
+};
+
 struct vkd3d_execute_indirect_args
 {
     VkDeviceAddress template_va;
@@ -6166,6 +6186,7 @@ struct vkd3d_meta_ops
     struct vkd3d_predicate_ops predicate;
     struct vkd3d_execute_indirect_ops execute_indirect;
     struct vkd3d_multi_dispatch_indirect_ops multi_dispatch_indirect;
+    struct vkd3d_atomic_copy_ops atomic_copy;
     struct vkd3d_dstorage_ops dstorage;
     struct vkd3d_sampler_feedback_resolve_ops sampler_feedback_heap;
     struct vkd3d_sampler_feedback_resolve_ops sampler_feedback_legacy;
@@ -6215,6 +6236,9 @@ void vkd3d_meta_get_multi_dispatch_indirect_pipeline(struct vkd3d_meta_ops *meta
         struct vkd3d_multi_dispatch_indirect_info *info);
 HRESULT vkd3d_meta_get_multi_trace_rays_indirect_pipeline(struct vkd3d_meta_ops *meta_ops,
         struct vkd3d_multi_dispatch_indirect_info *info);
+void vkd3d_meta_get_atomic_copy_buffer_spirv(bool is_u64, const uint32_t **code, size_t *size);
+HRESULT vkd3d_meta_get_atomic_copy_buffer_pipeline(struct vkd3d_meta_ops *meta_ops,
+        bool is_u64, struct vkd3d_atomic_copy_buffer_info *info);
 
 static inline uint32_t vkd3d_meta_get_multi_dispatch_indirect_workgroup_size(void)
 {
@@ -7046,6 +7070,8 @@ uint64_t d3d12_device_get_descriptor_heap_gpu_va(struct d3d12_device *device, D3
 void d3d12_device_return_descriptor_heap_gpu_va(struct d3d12_device *device, uint64_t va);
 
 VkPipelineStageFlags2 vk_queue_shader_stages(struct d3d12_device *device, VkQueueFlags vk_queue_flags);
+VkPipelineStageFlags2 vkd3d_sanitize_barrier_stages_for_queue(VkPipelineStageFlags2 stages, VkQueueFlags queue_flags);
+VkAccessFlags2 vkd3d_sanitize_barrier_access_for_queue(VkAccessFlags2 access, VkQueueFlags queue_flags);
 
 static inline bool d3d12_device_uses_descriptor_buffers(const struct d3d12_device *device)
 {
