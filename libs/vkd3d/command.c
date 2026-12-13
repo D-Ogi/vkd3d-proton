@@ -3890,6 +3890,8 @@ static uint32_t d3d12_query_heap_type_to_type_index(D3D12_QUERY_HEAP_TYPE heap_t
             return VKD3D_QUERY_TYPE_INDEX_OCCLUSION;
         case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
             return VKD3D_QUERY_TYPE_INDEX_PIPELINE_STATISTICS;
+        case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
+            return VKD3D_QUERY_TYPE_INDEX_PIPELINE_STATISTICS1;
         case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
             return VKD3D_QUERY_TYPE_INDEX_TRANSFORM_FEEDBACK;
         default:
@@ -6124,6 +6126,9 @@ static size_t get_query_heap_stride(D3D12_QUERY_HEAP_TYPE heap_type)
 {
     if (heap_type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS)
         return sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+
+    if (heap_type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1)
+        return sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1);
 
     if (heap_type == D3D12_QUERY_HEAP_TYPE_SO_STATISTICS)
         return sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
@@ -20767,6 +20772,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginQuery(d3d12_command_list_i
         if (!d3d12_command_list_reset_query(list, query_heap->vk_query_pool, index))
             VK_CALL(vkCmdResetQueryPool(list->cmd.vk_command_buffer, query_heap->vk_query_pool, index, 1));
 
+        if (query_heap->vk_mesh_prims_query_pool)
+        {
+            if (!d3d12_command_list_reset_query(list, query_heap->vk_mesh_prims_query_pool, index))
+                VK_CALL(vkCmdResetQueryPool(list->cmd.vk_command_buffer,
+                        query_heap->vk_mesh_prims_query_pool, index, 1));
+        }
+
         if (d3d12_query_type_is_indexed(type))
         {
             unsigned int stream_index = type - D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0;
@@ -20774,7 +20786,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginQuery(d3d12_command_list_i
                     query_heap->vk_query_pool, index, flags, stream_index));
         }
         else
+        {
             VK_CALL(vkCmdBeginQuery(list->cmd.vk_command_buffer, query_heap->vk_query_pool, index, flags));
+            if (query_heap->vk_mesh_prims_query_pool)
+                VK_CALL(vkCmdBeginQuery(list->cmd.vk_command_buffer,
+                        query_heap->vk_mesh_prims_query_pool, index, flags));
+        }
 
         list->cmd.active_non_inline_running_queries++;
     }
@@ -20809,7 +20826,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_EndQuery(d3d12_command_list_ifa
                     query_heap->vk_query_pool, index, stream_index));
         }
         else
+        {
+            if (query_heap->vk_mesh_prims_query_pool)
+                VK_CALL(vkCmdEndQuery(list->cmd.vk_command_buffer,
+                        query_heap->vk_mesh_prims_query_pool, index));
             VK_CALL(vkCmdEndQuery(list->cmd.vk_command_buffer, query_heap->vk_query_pool, index));
+        }
 
         list->cmd.active_non_inline_running_queries--;
     }
@@ -20943,15 +20965,53 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveQueryData(d3d12_command_
     }
     else
     {
+        const VkDeviceSize dst_offset = buffer->mem.offset + aligned_dst_buffer_offset;
+
         d3d12_command_list_end_current_render_pass(list, true);
 
         d3d12_command_list_read_query_range(list, query_heap->vk_query_pool, start_index, query_count);
+        if (query_heap->vk_mesh_prims_query_pool)
+            d3d12_command_list_read_query_range(list, query_heap->vk_mesh_prims_query_pool, start_index, query_count);
+
         d3d12_command_list_mark_copy_buffer_write(list, buffer->res.vk_buffer,
-                buffer->mem.offset + aligned_dst_buffer_offset, sizeof(uint64_t),
+                dst_offset, stride * query_count,
                 !!(buffer->flags & VKD3D_RESOURCE_RESERVED));
+
+        if (query_heap->desc.Type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1 &&
+                !query_heap->vk_mesh_prims_query_pool && !(dst_offset & 3))
+        {
+            VkMemoryBarrier2 vk_barrier;
+            VkDependencyInfo dep_info;
+
+            VK_CALL(vkCmdFillBuffer(list->cmd.vk_command_buffer, buffer->res.vk_buffer,
+                    dst_offset, stride * query_count, 0));
+
+            memset(&vk_barrier, 0, sizeof(vk_barrier));
+            vk_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+            vk_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+            vk_barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+            memset(&dep_info, 0, sizeof(dep_info));
+            dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_info.memoryBarrierCount = 1;
+            dep_info.pMemoryBarriers = &vk_barrier;
+
+            VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+        }
+
         VK_CALL(vkCmdCopyQueryPoolResults(list->cmd.vk_command_buffer, query_heap->vk_query_pool,
-                start_index, query_count, buffer->res.vk_buffer, buffer->mem.offset + aligned_dst_buffer_offset,
+                start_index, query_count, buffer->res.vk_buffer, dst_offset,
                 stride, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+
+        if (query_heap->vk_mesh_prims_query_pool)
+        {
+            const VkDeviceSize mesh_prims_offset = offsetof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1, MSPrimitives);
+            VK_CALL(vkCmdCopyQueryPoolResults(list->cmd.vk_command_buffer, query_heap->vk_mesh_prims_query_pool,
+                    start_index, query_count, buffer->res.vk_buffer, dst_offset + mesh_prims_offset,
+                    stride, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        }
     }
 
     VKD3D_BREADCRUMB_TAG("QueryResolve [Type, StartIndex, QueryCount, DstOffset, QueryHeapCookie, DstBuffer]");
@@ -28885,6 +28945,8 @@ static void d3d12_command_queue_init_query_heap(struct d3d12_device *device, VkC
     unsigned int i;
 
     VK_CALL(vkCmdResetQueryPool(vk_cmd_buffer, heap->vk_query_pool, 0, heap->desc.Count));
+    if (heap->vk_mesh_prims_query_pool)
+        VK_CALL(vkCmdResetQueryPool(vk_cmd_buffer, heap->vk_mesh_prims_query_pool, 0, heap->desc.Count));
 
     for (i = 0; i < heap->desc.Count; i++)
     {
@@ -28893,8 +28955,14 @@ static void d3d12_command_queue_init_query_heap(struct d3d12_device *device, VkC
             case D3D12_QUERY_HEAP_TYPE_OCCLUSION:
             case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
             case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
+            case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
                 VK_CALL(vkCmdBeginQuery(vk_cmd_buffer, heap->vk_query_pool, i, 0));
                 VK_CALL(vkCmdEndQuery(vk_cmd_buffer, heap->vk_query_pool, i));
+                if (heap->vk_mesh_prims_query_pool)
+                {
+                    VK_CALL(vkCmdBeginQuery(vk_cmd_buffer, heap->vk_mesh_prims_query_pool, i, 0));
+                    VK_CALL(vkCmdEndQuery(vk_cmd_buffer, heap->vk_mesh_prims_query_pool, i));
+                }
                 break;
 
             case D3D12_QUERY_HEAP_TYPE_TIMESTAMP:

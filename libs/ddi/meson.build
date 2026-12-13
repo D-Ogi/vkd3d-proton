@@ -101,3 +101,11 @@ amdgpu_wddm_vkd3d_atomic_copy_test = executable('amdgpu_wddm_vkd3d_atomic_copy_t
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-atomic-copy', amdgpu_wddm_vkd3d_atomic_copy_test, timeout : 30)
+
+# BD-501 PIPELINE_STATISTICS1 and meshShaderQueries paired query heap tests; no GPU.
+amdgpu_wddm_vkd3d_pipeline_stats1_test = executable('amdgpu_wddm_vkd3d_pipeline_stats1_test',
+  'pipeline_stats1_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-pipeline-stats1', amdgpu_wddm_vkd3d_pipeline_stats1_test, timeout : 30)

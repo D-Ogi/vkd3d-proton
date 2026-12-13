@@ -2342,6 +2342,7 @@ static void vkd3d_trace_physical_device_features(const struct vkd3d_physical_dev
     TRACE("    taskShader: %#x\n", info->mesh_shader_features.taskShader);
     TRACE("    multiviewMeshShader: %#x\n", info->mesh_shader_features.multiviewMeshShader);
     TRACE("    primitiveFragmentShadingRateMeshShader: %#x\n", info->mesh_shader_features.primitiveFragmentShadingRateMeshShader);
+    TRACE("    meshShaderQueries: %#x\n", info->mesh_shader_features.meshShaderQueries);
 
     TRACE("  VkPhysicalDeviceLineRasterizationFeaturesEXT:\n");
     TRACE("    rectangularLines: %u\n", info->line_rasterization_features.rectangularLines);
@@ -2738,6 +2739,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
 
     if (!physical_device_info->fragment_shading_rate_features.primitiveFragmentShadingRate)
         physical_device_info->mesh_shader_features.primitiveFragmentShadingRateMeshShader = VK_FALSE;
+    if (!physical_device_info->mesh_shader_features.meshShader)
+        physical_device_info->mesh_shader_features.meshShaderQueries = VK_FALSE;
 
     descriptor_buffer = &physical_device_info->descriptor_buffer_features;
     descriptor_buffer->descriptorBufferCaptureReplay = VK_FALSE;
@@ -3891,18 +3894,19 @@ static HRESULT d3d12_device_create_query_pool(struct d3d12_device *device, uint3
         case VKD3D_QUERY_TYPE_INDEX_PIPELINE_STATISTICS:
             pool_info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
             pool_info.queryCount = 128;
-            pool_info.pipelineStatistics =
-                    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
-                    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
-                    VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
-                    VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
-                    VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT |
-                    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
-                    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
-                    VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
-                    VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT |
-                    VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT |
-                    VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+            pool_info.pipelineStatistics = vkd3d_pipeline_statistics_flags(false);
+            break;
+
+        case VKD3D_QUERY_TYPE_INDEX_PIPELINE_STATISTICS1:
+            pool_info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+            pool_info.queryCount = 128;
+            pool_info.pipelineStatistics = vkd3d_pipeline_statistics_flags(
+                    device->device_info.mesh_shader_features.meshShaderQueries);
+            break;
+
+        case VKD3D_QUERY_TYPE_INDEX_MESH_PRIMITIVES_GENERATED:
+            pool_info.queryType = VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT;
+            pool_info.queryCount = 128;
             break;
 
         case VKD3D_QUERY_TYPE_INDEX_TRANSFORM_FEEDBACK:

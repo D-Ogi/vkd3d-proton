@@ -933,6 +933,10 @@ void vkd3d_descriptor_debug_register_query_heap_cookie(struct vkd3d_descriptor_q
             type_desc = "PIPELINE_STATISTICS";
             break;
 
+        case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
+            type_desc = "PIPELINE_STATISTICS1";
+            break;
+
         case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
             type_desc = "SO_STATISTICS";
             break;

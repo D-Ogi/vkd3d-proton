@@ -11425,6 +11425,11 @@ static void d3d12_query_heap_set_name(struct d3d12_query_heap *heap, const char 
     {
         vkd3d_set_vk_object_name(heap->device, (uint64_t)heap->vk_query_pool,
                 VK_OBJECT_TYPE_QUERY_POOL, name);
+        if (heap->vk_mesh_prims_query_pool)
+        {
+            vkd3d_set_vk_object_name(heap->device, (uint64_t)heap->vk_mesh_prims_query_pool,
+                    VK_OBJECT_TYPE_QUERY_POOL, name);
+        }
     }
     else /*if (heap->vk_buffer)*/
     {
@@ -11494,6 +11499,8 @@ static ULONG STDMETHODCALLTYPE d3d12_query_heap_Release(ID3D12QueryHeap *iface)
         vkd3d_private_store_destroy(&heap->private_store);
 
         VK_CALL(vkDestroyQueryPool(device->vk_device, heap->vk_query_pool, NULL));
+        if (heap->vk_mesh_prims_query_pool)
+            VK_CALL(vkDestroyQueryPool(device->vk_device, heap->vk_mesh_prims_query_pool, NULL));
         VK_CALL(vkDestroyBuffer(device->vk_device, heap->vk_buffer, NULL));
         vkd3d_free_device_memory(device, &heap->device_allocation);
         vkd3d_descriptor_debug_unregister_cookie(device->descriptor_qa_global_info, heap->cookie);
@@ -11578,12 +11585,28 @@ HRESULT d3d12_query_heap_resolve_cpu(struct d3d12_query_heap *heap, D3D12_QUERY_
     if (index + count > heap->desc.Count)
         return E_INVALIDARG;
 
+    if (!count)
+        return S_OK;
+
     if (!d3d12_query_heap_type_is_inline(heap->desc.Type))
     {
+        if (heap->desc.Type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1)
+            memset(data, 0, query_size * count);
+
         /* If the query is backed by query pool as-is, then we just read that. */
         vr = VK_CALL(vkGetQueryPoolResults(heap->device->vk_device,
             heap->vk_query_pool, index, count, query_size * count, data, query_size,
             VK_QUERY_RESULT_64_BIT));
+
+        if (vr == VK_SUCCESS && heap->vk_mesh_prims_query_pool)
+        {
+            const size_t mesh_prims_offset = offsetof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1, MSPrimitives);
+            vr = VK_CALL(vkGetQueryPoolResults(heap->device->vk_device,
+                heap->vk_mesh_prims_query_pool, index, count,
+                query_size * count - mesh_prims_offset,
+                void_ptr_offset(data, mesh_prims_offset), query_size,
+                VK_QUERY_RESULT_64_BIT));
+        }
 
         /* If the GPU is not done, spec says that returned values are undefined,
          * so be defensive and memset it. */
@@ -11657,17 +11680,13 @@ HRESULT d3d12_query_heap_create(struct d3d12_device *device, const D3D12_QUERY_H
 
             case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
                 pool_info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
-                pool_info.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT
-                        | VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+                pool_info.pipelineStatistics = vkd3d_pipeline_statistics_flags(false);
+                break;
+
+            case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
+                pool_info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+                pool_info.pipelineStatistics = vkd3d_pipeline_statistics_flags(
+                        device->device_info.mesh_shader_features.meshShaderQueries);
                 break;
 
             default:
@@ -11681,6 +11700,22 @@ HRESULT d3d12_query_heap_create(struct d3d12_device *device, const D3D12_QUERY_H
             WARN("Failed to create Vulkan query pool, vr %d.\n", vr);
             vkd3d_free(object);
             return hresult_from_vk_result(vr);
+        }
+
+        if (desc->Type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1 &&
+                device->device_info.mesh_shader_features.meshShaderQueries)
+        {
+            pool_info.queryType = VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT;
+            pool_info.pipelineStatistics = 0;
+
+            if ((vr = VK_CALL(vkCreateQueryPool(device->vk_device, &pool_info, NULL,
+                    &object->vk_mesh_prims_query_pool))) < 0)
+            {
+                WARN("Failed to create Vulkan mesh primitives query pool, vr %d.\n", vr);
+                VK_CALL(vkDestroyQueryPool(device->vk_device, object->vk_query_pool, NULL));
+                vkd3d_free(object);
+                return hresult_from_vk_result(vr);
+            }
         }
     }
     else

@@ -1959,6 +1959,7 @@ struct d3d12_query_heap
 
     D3D12_QUERY_HEAP_DESC desc;
     VkQueryPool vk_query_pool;
+    VkQueryPool vk_mesh_prims_query_pool;
     struct vkd3d_device_memory_allocation device_allocation;
     VkBuffer vk_buffer;
     VkDeviceAddress va;
@@ -1987,6 +1988,30 @@ static inline struct d3d12_query_heap *impl_from_ID3D12QueryHeap(ID3D12QueryHeap
     return CONTAINING_RECORD(iface, struct d3d12_query_heap, ID3D12QueryHeap_iface);
 }
 
+static inline VkQueryPipelineStatisticFlags vkd3d_pipeline_statistics_flags(bool include_mesh_shader)
+{
+    VkQueryPipelineStatisticFlags flags =
+            VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+
+    if (include_mesh_shader)
+    {
+        flags |= VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT |
+                VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT;
+    }
+
+    return flags;
+}
+
 static inline size_t d3d12_query_heap_type_get_data_size(D3D12_QUERY_HEAP_TYPE heap_type)
 {
     switch (heap_type)
@@ -1997,6 +2022,8 @@ static inline size_t d3d12_query_heap_type_get_data_size(D3D12_QUERY_HEAP_TYPE h
             return sizeof(uint64_t);
         case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS:
             return sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+        case D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1:
+            return sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1);
         case D3D12_QUERY_HEAP_TYPE_SO_STATISTICS:
             return sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
         default:
@@ -3142,7 +3169,9 @@ struct vkd3d_scratch_buffer
 #define VKD3D_QUERY_TYPE_INDEX_RT_SERIALIZE_SIZE (4u)
 #define VKD3D_QUERY_TYPE_INDEX_RT_CURRENT_SIZE (5u)
 #define VKD3D_QUERY_TYPE_INDEX_RT_SERIALIZE_SIZE_BOTTOM_LEVEL_POINTERS (6u)
-#define VKD3D_VIRTUAL_QUERY_TYPE_COUNT (7u)
+#define VKD3D_QUERY_TYPE_INDEX_PIPELINE_STATISTICS1 (7u)
+#define VKD3D_QUERY_TYPE_INDEX_MESH_PRIMITIVES_GENERATED (8u)
+#define VKD3D_VIRTUAL_QUERY_TYPE_COUNT (9u)
 #define VKD3D_VIRTUAL_QUERY_POOL_COUNT (128u)
 
 struct vkd3d_query_pool
