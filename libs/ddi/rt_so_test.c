@@ -2609,6 +2609,55 @@ static void test_add_to_state_object_reimport_collection(void)
                     ID3D12StateObject_Release(&child_overlap->ID3D12StateObject_iface);
                 }
 
+                /* Identity rename { RayGen, RayGen } must deduplicate against { RayGen, NULL },
+                 * whereas distinct renames { RayGenAliasB, RayGen } and { RayGenAliasC, RayGen } must NOT. */
+                {
+                    D3D12_EXPORT_DESC id_ren[1] = { { u"RayGen", u"RayGen", D3D12_EXPORT_FLAG_NONE } };
+                    D3D12_EXPORT_DESC dist_ren[2] = {
+                        { u"RayGenAliasB", u"RayGen", D3D12_EXPORT_FLAG_NONE },
+                        { u"RayGenAliasC", u"RayGen", D3D12_EXPORT_FLAG_NONE },
+                    };
+                    D3D12_EXISTING_COLLECTION_DESC ec_id_ren = { &col->ID3D12StateObject_iface, 1, id_ren };
+                    D3D12_EXISTING_COLLECTION_DESC ec_dist_ren = { &col->ID3D12StateObject_iface, 2, dist_ren };
+                    D3D12_STATE_SUBOBJECT d_id_subs[2] = {
+                        { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                        { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_id_ren },
+                    };
+                    D3D12_STATE_SUBOBJECT d_dist_subs[2] = {
+                        { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                        { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_dist_ren },
+                    };
+                    D3D12_STATE_OBJECT_DESC d_id_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 2, d_id_subs };
+                    D3D12_STATE_OBJECT_DESC d_dist_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 2, d_dist_subs };
+                    struct d3d12_rt_state_object *child_id = NULL, *child_dist = NULL;
+
+                    hr = d3d12_rt_state_object_add(device, &d_id_desc, parent, &child_id);
+                    CHECK(hr == S_OK && child_id && child_id->exports_count == 1 && g_mock.last_library_count == 1,
+                            "BD-497 identity rename {RayGen, RayGen} must deduplicate cleanly (hr=%#x exports=%zu libs=%u)",
+                            (unsigned)hr, child_id ? child_id->exports_count : 0, g_mock.last_library_count);
+                    if (child_id)
+                        ID3D12StateObject_Release(&child_id->ID3D12StateObject_iface);
+
+                    hr = d3d12_rt_state_object_add(device, &d_dist_desc, parent, &child_dist);
+                    CHECK(hr == S_OK && child_dist && child_dist->exports_count == 3,
+                            "BD-497 distinct renames {RayGenAliasB, RayGen} and {RayGenAliasC, RayGen} must both export (hr=%#x exports=%zu)",
+                            (unsigned)hr, child_dist ? child_dist->exports_count : 0);
+                    if (child_dist)
+                    {
+                        ID3D12StateObjectProperties *c_props = NULL;
+                        if (ID3D12StateObject_QueryInterface(&child_dist->ID3D12StateObject_iface,
+                                &IID_ID3D12StateObjectProperties, (void **)&c_props) == S_OK && c_props)
+                        {
+                            CHECK(ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"RayGen") != NULL &&
+                                    ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"RayGenAliasB") != NULL &&
+                                    ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"RayGenAliasC") != NULL,
+                                    "BD-497 parent RayGen and both distinct aliases must resolve");
+                            ID3D12StateObjectProperties_Release(c_props);
+                        }
+                        ID3D12StateObject_Release(&child_dist->ID3D12StateObject_iface);
+                    }
+                }
+
                 /* Widening: parent imported subset { RayGen }, AddToStateObject imports full collection (NumExports=0). */
                 {
                     D3D12_EXISTING_COLLECTION_DESC ec_full = { &col->ID3D12StateObject_iface, 0, NULL };

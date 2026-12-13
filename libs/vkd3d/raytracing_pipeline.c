@@ -1011,11 +1011,19 @@ static void d3d12_state_object_retain_helpers(struct d3d12_rt_state_object *obje
     data->helper_scope_count = 0;
 }
 
+static bool d3d12_rt_export_is_unrenamed(const D3D12_EXPORT_DESC *exp)
+{
+    return !exp->ExportToRename ||
+            (exp->Name && vkd3d_export_strequal(exp->Name, exp->ExportToRename));
+}
+
 static bool d3d12_rt_export_desc_equal(const D3D12_EXPORT_DESC *a, const D3D12_EXPORT_DESC *b)
 {
-    return a->Flags == b->Flags &&
-            d3d12_rt_optional_export_equal(a->Name, b->Name) &&
-            d3d12_rt_optional_export_equal(a->ExportToRename, b->ExportToRename);
+    if (a->Flags != b->Flags || !d3d12_rt_optional_export_equal(a->Name, b->Name))
+        return false;
+    if (d3d12_rt_export_is_unrenamed(a) && d3d12_rt_export_is_unrenamed(b))
+        return true;
+    return d3d12_rt_optional_export_equal(a->ExportToRename, b->ExportToRename);
 }
 
 static bool d3d12_rt_imported_collection_covers_export(
@@ -1025,7 +1033,7 @@ static bool d3d12_rt_imported_collection_covers_export(
     unsigned int k;
 
     if (rec->num_exports == 0)
-        return exp->ExportToRename == NULL;
+        return d3d12_rt_export_is_unrenamed(exp);
 
     for (k = 0; k < rec->num_exports; k++)
     {
@@ -1113,7 +1121,7 @@ static bool d3d12_state_object_pipeline_data_prior_subset_covers_name(
             continue;
         for (k = 0; k < rec->num_exports; k++)
         {
-            if (rec->exports[k].ExportToRename)
+            if (!d3d12_rt_export_is_unrenamed(&rec->exports[k]))
                 continue;
             if ((plain_name && vkd3d_export_strequal(rec->exports[k].Name, plain_name)) ||
                     (mangled_name && vkd3d_export_strequal(rec->exports[k].Name, mangled_name)))
@@ -1200,7 +1208,8 @@ static HRESULT d3d12_state_object_pipeline_data_record_imported_collection(
         for (i = 0; i < collection->imported_collections_count; i++)
         {
             const struct d3d12_rt_imported_collection *sub = &collection->imported_collections[i];
-            if (!links_library && !sub->collection->deferred_data && sub->collection->pipelines_count > 0)
+            if (!links_library && (sub->collection->exports_count > 0 ||
+                    (!sub->collection->deferred_data && sub->collection->pipelines_count > 0)))
                 continue;
             if (d3d12_state_object_pipeline_data_collection_is_covered(data,
                     sub->collection, sub->exports, sub->num_exports))
