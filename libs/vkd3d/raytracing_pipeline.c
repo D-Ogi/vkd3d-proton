@@ -168,6 +168,28 @@ static void d3d12_rt_free_helpers(struct d3d12_rt_dxil_blob **blobs, size_t blob
 
 static void d3d12_state_object_cleanup(struct d3d12_rt_state_object *object);
 
+static void d3d12_state_object_inc_ref(struct d3d12_rt_state_object *state_object);
+static void d3d12_state_object_dec_ref(struct d3d12_rt_state_object *state_object);
+
+static void d3d12_rt_free_imported_collections(struct d3d12_rt_imported_collection *items, size_t count)
+{
+    size_t i;
+    unsigned int j;
+
+    for (i = 0; i < count; i++)
+    {
+        for (j = 0; j < items[i].num_exports; j++)
+        {
+            vkd3d_free((void *)items[i].exports[j].Name);
+            vkd3d_free((void *)items[i].exports[j].ExportToRename);
+        }
+        vkd3d_free(items[i].exports);
+        if (items[i].collection)
+            d3d12_state_object_dec_ref(items[i].collection);
+    }
+    vkd3d_free(items);
+}
+
 static void d3d12_state_object_inc_ref(struct d3d12_rt_state_object *state_object)
 {
     InterlockedIncrement(&state_object->internal_refcount);
@@ -223,6 +245,10 @@ static void d3d12_state_object_cleanup(struct d3d12_rt_state_object *object)
     vkd3d_free(object->helper_scope_parents);
     object->helper_scope_parents = NULL;
     object->helper_scope_count = 0;
+
+    d3d12_rt_free_imported_collections(object->imported_collections, object->imported_collections_count);
+    object->imported_collections = NULL;
+    object->imported_collections_count = 0;
 
     for (i = 0; i < object->collections_count; i++)
         d3d12_state_object_dec_ref(object->collections[i]);
@@ -554,6 +580,7 @@ struct d3d12_state_object_collection
     struct d3d12_rt_state_object *object;
     unsigned int num_exports;
     const D3D12_EXPORT_DESC *exports;
+    bool deduplicate_existing_exports;
 };
 
 struct d3d12_rt_state_object_pipeline_data
@@ -643,6 +670,18 @@ struct d3d12_rt_state_object_pipeline_data
     unsigned int *helper_scope_parents;
     size_t helper_scope_size;
     size_t helper_scope_count;
+
+    /* BD-497: Compiled non-global entry points inherited from linked collections, with stage_index
+     * already offset into this object's pipeline library. */
+    struct vkd3d_shader_library_entry_point *inherited_entry_points;
+    size_t inherited_entry_points_size;
+    size_t inherited_entry_points_count;
+
+    /* BD-497: Imported collection records (direct and transitive full imports) for deduplicating
+     * identical EXISTING_COLLECTION subobjects, notably across AddToStateObject(). */
+    struct d3d12_rt_imported_collection *imported_collections;
+    size_t imported_collections_size;
+    size_t imported_collections_count;
 };
 
 static void d3d12_state_object_pipeline_data_cleanup_modules(struct d3d12_rt_state_object_pipeline_data *data,
@@ -717,6 +756,11 @@ static void d3d12_state_object_pipeline_data_cleanup_compile_temporaries(struct 
 
     vkd3d_free(data->spec_info_buffer);
     data->spec_info_buffer = NULL;
+
+    vkd3d_shader_dxil_free_library_entry_points(data->inherited_entry_points, data->inherited_entry_points_count);
+    data->inherited_entry_points = NULL;
+    data->inherited_entry_points_size = 0;
+    data->inherited_entry_points_count = 0;
 }
 
 static void d3d12_state_object_pipeline_data_cleanup(struct d3d12_rt_state_object_pipeline_data *data,
@@ -780,6 +824,10 @@ static void d3d12_state_object_pipeline_data_cleanup(struct d3d12_rt_state_objec
     vkd3d_free(data->helper_scope_parents);
     data->helper_scope_parents = NULL;
     data->helper_scope_size = data->helper_scope_count = 0;
+
+    d3d12_rt_free_imported_collections(data->imported_collections, data->imported_collections_count);
+    data->imported_collections = NULL;
+    data->imported_collections_size = data->imported_collections_count = 0;
 }
 
 static bool d3d12_rt_optional_export_equal(const WCHAR *a, const WCHAR *b)
@@ -963,6 +1011,222 @@ static void d3d12_state_object_retain_helpers(struct d3d12_rt_state_object *obje
     data->helper_scope_count = 0;
 }
 
+static bool d3d12_rt_export_desc_equal(const D3D12_EXPORT_DESC *a, const D3D12_EXPORT_DESC *b)
+{
+    return a->Flags == b->Flags &&
+            d3d12_rt_optional_export_equal(a->Name, b->Name) &&
+            d3d12_rt_optional_export_equal(a->ExportToRename, b->ExportToRename);
+}
+
+static bool d3d12_rt_imported_collection_covers_export(
+        const struct d3d12_rt_imported_collection *rec,
+        const D3D12_EXPORT_DESC *exp)
+{
+    unsigned int k;
+
+    if (rec->num_exports == 0)
+        return exp->ExportToRename == NULL;
+
+    for (k = 0; k < rec->num_exports; k++)
+    {
+        if (d3d12_rt_export_desc_equal(&rec->exports[k], exp))
+            return true;
+    }
+
+    return false;
+}
+
+static bool d3d12_state_object_pipeline_data_export_is_covered(
+        const struct d3d12_rt_state_object_pipeline_data *data,
+        const struct d3d12_rt_state_object *collection,
+        const D3D12_EXPORT_DESC *exp)
+{
+    size_t i;
+
+    for (i = 0; i < data->imported_collections_count; i++)
+    {
+        if (data->imported_collections[i].collection == collection &&
+                d3d12_rt_imported_collection_covers_export(&data->imported_collections[i], exp))
+            return true;
+    }
+
+    return false;
+}
+
+static bool d3d12_state_object_pipeline_data_collection_is_covered(
+        const struct d3d12_rt_state_object_pipeline_data *data,
+        const struct d3d12_rt_state_object *collection,
+        const D3D12_EXPORT_DESC *exports, unsigned int num_exports)
+{
+    size_t i;
+    unsigned int j;
+
+    if (num_exports == 0)
+    {
+        for (i = 0; i < data->imported_collections_count; i++)
+        {
+            if (data->imported_collections[i].collection == collection &&
+                    data->imported_collections[i].num_exports == 0)
+                return true;
+        }
+        return false;
+    }
+
+    for (j = 0; j < num_exports; j++)
+    {
+        if (!d3d12_state_object_pipeline_data_export_is_covered(data, collection, &exports[j]))
+            return false;
+    }
+
+    return true;
+}
+
+static bool d3d12_state_object_pipeline_data_has_prior_subset(
+        const struct d3d12_rt_state_object_pipeline_data *data,
+        const struct d3d12_rt_state_object *collection)
+{
+    size_t i;
+
+    for (i = 0; i < data->imported_collections_count; i++)
+    {
+        if (data->imported_collections[i].collection == collection &&
+                data->imported_collections[i].num_exports > 0)
+            return true;
+    }
+
+    return false;
+}
+
+static bool d3d12_state_object_pipeline_data_prior_subset_covers_name(
+        const struct d3d12_rt_state_object_pipeline_data *data,
+        size_t prior_count,
+        const struct d3d12_rt_state_object *collection,
+        const WCHAR *plain_name, const WCHAR *mangled_name)
+{
+    size_t i;
+    unsigned int k;
+
+    for (i = 0; i < prior_count; i++)
+    {
+        const struct d3d12_rt_imported_collection *rec = &data->imported_collections[i];
+        if (rec->collection != collection || rec->num_exports == 0)
+            continue;
+        for (k = 0; k < rec->num_exports; k++)
+        {
+            if (rec->exports[k].ExportToRename)
+                continue;
+            if ((plain_name && vkd3d_export_strequal(rec->exports[k].Name, plain_name)) ||
+                    (mangled_name && vkd3d_export_strequal(rec->exports[k].Name, mangled_name)))
+                return true;
+        }
+    }
+
+    return false;
+}
+
+static HRESULT d3d12_state_object_pipeline_data_append_imported_collection(
+        struct d3d12_rt_state_object_pipeline_data *data,
+        struct d3d12_rt_state_object *collection,
+        const D3D12_EXPORT_DESC *exports, unsigned int num_exports,
+        const D3D12_EXPORT_DESC **out_stored_exports)
+{
+    D3D12_EXPORT_DESC *dup_exports = NULL;
+    unsigned int j;
+
+    if (out_stored_exports)
+        *out_stored_exports = NULL;
+
+    if (num_exports)
+    {
+        if (!(dup_exports = vkd3d_calloc(num_exports, sizeof(*dup_exports))))
+            return E_OUTOFMEMORY;
+
+        for (j = 0; j < num_exports; j++)
+        {
+            dup_exports[j].Flags = exports[j].Flags;
+            if (exports[j].Name && !(dup_exports[j].Name = vkd3d_wstrdup(exports[j].Name)))
+                goto fail;
+            if (exports[j].ExportToRename && !(dup_exports[j].ExportToRename = vkd3d_wstrdup(exports[j].ExportToRename)))
+                goto fail;
+        }
+    }
+
+    if (!vkd3d_array_reserve((void **)&data->imported_collections, &data->imported_collections_size,
+            data->imported_collections_count + 1, sizeof(*data->imported_collections)))
+        goto fail;
+
+    d3d12_state_object_inc_ref(collection);
+    data->imported_collections[data->imported_collections_count].collection = collection;
+    data->imported_collections[data->imported_collections_count].exports = dup_exports;
+    data->imported_collections[data->imported_collections_count].num_exports = num_exports;
+    data->imported_collections_count++;
+
+    if (out_stored_exports)
+        *out_stored_exports = dup_exports;
+    return S_OK;
+
+fail:
+    if (dup_exports)
+    {
+        for (j = 0; j < num_exports; j++)
+        {
+            vkd3d_free((void *)dup_exports[j].Name);
+            vkd3d_free((void *)dup_exports[j].ExportToRename);
+        }
+        vkd3d_free(dup_exports);
+    }
+    return E_OUTOFMEMORY;
+}
+
+static HRESULT d3d12_state_object_pipeline_data_record_imported_collection(
+        struct d3d12_rt_state_object_pipeline_data *data,
+        struct d3d12_rt_state_object *collection,
+        const D3D12_EXPORT_DESC *exports, unsigned int num_exports,
+        const D3D12_EXPORT_DESC **out_stored_exports)
+{
+    HRESULT hr;
+    size_t i;
+
+    if (FAILED(hr = d3d12_state_object_pipeline_data_append_imported_collection(data,
+            collection, exports, num_exports, out_stored_exports)))
+        return hr;
+
+    /* A full import (NumExports == 0, including parent in AddToStateObject) transitively carries all
+     * collections whose contents this collection actually contributes to the containing object. */
+    if (num_exports == 0)
+    {
+        bool links_library = !collection->deferred_data || collection->exports_count > 0;
+
+        for (i = 0; i < collection->imported_collections_count; i++)
+        {
+            const struct d3d12_rt_imported_collection *sub = &collection->imported_collections[i];
+            if (!links_library && !sub->collection->deferred_data && sub->collection->pipelines_count > 0)
+                continue;
+            if (d3d12_state_object_pipeline_data_collection_is_covered(data,
+                    sub->collection, sub->exports, sub->num_exports))
+                continue;
+            if (FAILED(hr = d3d12_state_object_pipeline_data_append_imported_collection(data,
+                    sub->collection, sub->exports, sub->num_exports, NULL)))
+                return hr;
+        }
+    }
+
+    return S_OK;
+}
+
+static void d3d12_state_object_retain_imported_collections(struct d3d12_rt_state_object *object,
+        struct d3d12_rt_state_object_pipeline_data *data)
+{
+    d3d12_rt_free_imported_collections(object->imported_collections, object->imported_collections_count);
+
+    object->imported_collections = data->imported_collections;
+    object->imported_collections_count = data->imported_collections_count;
+
+    data->imported_collections = NULL;
+    data->imported_collections_size = 0;
+    data->imported_collections_count = 0;
+}
+
 static void *dup_memory(const void *data, size_t size)
 {
     /* TODO: Should consider a linear allocator here so we can just yoink,
@@ -1074,7 +1338,8 @@ fail:
 static HRESULT d3d12_state_object_add_collection_library(
         struct d3d12_rt_state_object *collection,
         struct d3d12_rt_state_object_pipeline_data *data,
-        const D3D12_EXPORT_DESC *exports, unsigned int num_exports)
+        const D3D12_EXPORT_DESC *exports, unsigned int num_exports,
+        bool deduplicate_existing_exports)
 {
     VKD3D_UNUSED size_t i;
     size_t new_associations;
@@ -1119,6 +1384,7 @@ static HRESULT d3d12_state_object_add_collection_library(
     data->collections[data->collections_count].object = collection;
     data->collections[data->collections_count].num_exports = num_exports;
     data->collections[data->collections_count].exports = exports;
+    data->collections[data->collections_count].deduplicate_existing_exports = deduplicate_existing_exports;
 
     data->collections_count += 1;
     return S_OK;
@@ -1134,9 +1400,10 @@ static bool d3d12_state_object_has_compiled_export(struct d3d12_rt_state_object 
     return compiled && name && d3d12_state_object_get_export_index(compiled, name, &subtype) != UINT32_MAX && !subtype;
 }
 
-/* amdgpu-wddm fork (BD-231): whether an entry point of a partially compiled COLLECTION has to be compiled from source
- * by the containing object. A ray generation, miss or callable shader has to when the collection did not compile it.
- * A hit group stage has to when a hit group that the collection did not compile imports it. */
+/* amdgpu-wddm fork (BD-231/BD-497): whether an entry point of a partially compiled COLLECTION has to be compiled from
+ * source by the containing object. A ray generation, miss or callable shader has to when the collection did not compile
+ * it. A hit group stage has to when a hit group that the collection did not compile imports it, or when the collection
+ * allows external dependencies on local definitions and did not compile that stage into its pipeline library. */
 static bool d3d12_state_object_deferred_entry_is_needed(struct d3d12_rt_state_object *compiled,
         const struct d3d12_rt_state_object_pipeline_data *deferred,
         const struct vkd3d_shader_library_entry_point *entry)
@@ -1152,6 +1419,10 @@ static bool d3d12_state_object_deferred_entry_is_needed(struct d3d12_rt_state_ob
         return !d3d12_state_object_has_compiled_export(compiled, entry->plain_entry_point) &&
                 !d3d12_state_object_has_compiled_export(compiled, entry->mangled_entry_point);
     }
+
+    if ((compiled->flags & D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS) &&
+            (entry->stage_index == UINT32_MAX || entry->pipeline_variant_index == UINT32_MAX))
+        return true;
 
     for (i = 0; i < deferred->hit_groups_count; i++)
     {
@@ -1284,14 +1555,115 @@ static bool d3d12_state_object_deferred_export_kept_unrenamed(
     return false;
 }
 
+static HRESULT d3d12_state_object_retain_deferred_collection(
+        struct d3d12_rt_state_object_pipeline_data *data,
+        struct d3d12_rt_state_object *collection)
+{
+    size_t i;
+
+    for (i = 0; i < data->deferred_collections_count; i++)
+    {
+        if (data->deferred_collections[i] == collection)
+            return S_OK;
+    }
+
+    if (!vkd3d_array_reserve((void **)&data->deferred_collections, &data->deferred_collections_size,
+            data->deferred_collections_count + 1, sizeof(*data->deferred_collections)))
+        return E_OUTOFMEMORY;
+
+    d3d12_state_object_inc_ref(collection);
+    data->deferred_collections[data->deferred_collections_count++] = collection;
+    return S_OK;
+}
+
+static HRESULT d3d12_state_object_import_deferred_associations(
+        const struct d3d12_rt_state_object_pipeline_data *deferred,
+        struct d3d12_rt_state_object_pipeline_data *data,
+        size_t initial_hit_groups_count,
+        const D3D12_EXPORT_DESC *exports, unsigned int num_exports)
+{
+    size_t i, j;
+
+    /* We will inherit all associations. There shouldn't be any problem here since
+     * adding associations do not imply more exports being made, we'll just have associations that lead nowhere.
+     * However, if an association was considered non-explicit in the collection, consider it INHERITED_COLLECTION here.
+     * This way, we ensure that unrelated associations that were made in the COLLECTION don't conflict with
+     * any DEFAULT association in the proper RTPSO. Explicit associations only apply to
+     * specific exports and should not be able to cause conflicts. */
+    for (i = 0; i < deferred->associations_count; i++)
+    {
+        struct d3d12_state_object_association base = deferred->associations[i];
+        struct d3d12_state_object_association *dup;
+        bool is_explicit = base.priority == VKD3D_ASSOCIATION_PRIORITY_EXPLICIT ||
+                base.priority == VKD3D_ASSOCIATION_PRIORITY_DXIL_SUBOBJECT_ASSIGNMENT_EXPLICIT;
+        bool keep_original = true;
+
+        if (!is_explicit)
+            base.priority = VKD3D_ASSOCIATION_PRIORITY_INHERITED_COLLECTION;
+
+        if (is_explicit && base.export && num_exports)
+        {
+            keep_original = d3d12_state_object_deferred_export_kept_unrenamed(
+                    deferred, data, initial_hit_groups_count, exports, num_exports, base.export);
+        }
+
+        if (keep_original)
+        {
+            if (!vkd3d_array_reserve((void **)&data->associations, &data->associations_size,
+                    data->associations_count + 1, sizeof(*data->associations)))
+                return E_OUTOFMEMORY;
+
+            dup = &data->associations[data->associations_count++];
+            *dup = base;
+
+            if ((dup->kind == VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE ||
+                    dup->kind == VKD3D_SHADER_SUBOBJECT_KIND_GLOBAL_ROOT_SIGNATURE) &&
+                    dup->root_signature)
+            {
+                d3d12_root_signature_inc_ref(dup->root_signature);
+            }
+        }
+
+        if (is_explicit && base.export && num_exports)
+        {
+            for (j = 0; j < num_exports; j++)
+            {
+                if (!exports[j].ExportToRename)
+                    continue;
+                if (!d3d12_state_object_deferred_export_matches(deferred, exports[j].ExportToRename, base.export))
+                    continue;
+
+                if (!vkd3d_array_reserve((void **)&data->associations, &data->associations_size,
+                        data->associations_count + 1, sizeof(*data->associations)))
+                    return E_OUTOFMEMORY;
+
+                dup = &data->associations[data->associations_count++];
+                *dup = base;
+                dup->export = exports[j].Name;
+
+                if ((dup->kind == VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE ||
+                        dup->kind == VKD3D_SHADER_SUBOBJECT_KIND_GLOBAL_ROOT_SIGNATURE) &&
+                        dup->root_signature)
+                {
+                    d3d12_root_signature_inc_ref(dup->root_signature);
+                }
+            }
+        }
+    }
+
+    return S_OK;
+}
+
 /* compiled: NULL when the whole COLLECTION was deferred. Otherwise the collection itself, whose compiled exports
  * the caller links as a library (d3d12_state_object_add_collection); only what it did not compile is taken here. */
 static HRESULT d3d12_state_object_add_collection_deferred(
         struct d3d12_rt_state_object_pipeline_data *deferred,
         struct d3d12_rt_state_object *compiled,
+        struct d3d12_rt_state_object *source_collection,
         struct d3d12_rt_state_object_pipeline_data *data,
         const D3D12_EXPORT_DESC *exports, unsigned int num_exports,
-        unsigned int deferred_base_scope)
+        unsigned int deferred_base_scope,
+        size_t prior_subset_imported_count)
 {
     size_t initial_hit_groups_count = data->hit_groups_count;
     size_t i, j, k;
@@ -1309,6 +1681,12 @@ static HRESULT d3d12_state_object_add_collection_deferred(
 
         if (!num_exports)
         {
+            if (prior_subset_imported_count &&
+                    d3d12_state_object_pipeline_data_prior_subset_covers_name(data,
+                            prior_subset_imported_count, source_collection,
+                            deferred->hit_groups[i]->HitGroupExport, NULL))
+                continue;
+
             if (!vkd3d_array_reserve((void **)&data->hit_groups, &data->hit_groups_size,
                     data->hit_groups_count + 1, sizeof(*data->hit_groups)))
                 return E_OUTOFMEMORY;
@@ -1365,6 +1743,13 @@ static HRESULT d3d12_state_object_add_collection_deferred(
 
         if (!num_exports)
         {
+            if (prior_subset_imported_count &&
+                    vkd3d_stage_is_global_group(entry->stage) &&
+                    d3d12_state_object_pipeline_data_prior_subset_covers_name(data,
+                            prior_subset_imported_count, source_collection,
+                            entry->plain_entry_point, entry->mangled_entry_point))
+                continue;
+
             if (FAILED(hr = d3d12_state_object_append_deferred_entry_point(deferred, data, entry, NULL,
                     deferred_base_scope)))
                 return hr;
@@ -1454,72 +1839,9 @@ static HRESULT d3d12_state_object_add_collection_deferred(
         }
     }
 
-    /* We will inherit all associations. There shouldn't be any problem here since
-     * adding associations do not imply more exports being made, we'll just have associations that lead nowhere.
-     * However, if an association was considered non-explicit in the collection, consider it INHERITED_COLLECTION here.
-     * This way, we ensure that unrelated associations that were made in the COLLECTION don't conflict with
-     * any DEFAULT association in the proper RTPSO. Explicit associations only apply to
-     * specific exports and should not be able to cause conflicts. */
-    for (i = 0; i < deferred->associations_count; i++)
-    {
-        struct d3d12_state_object_association base = deferred->associations[i];
-        struct d3d12_state_object_association *dup;
-        bool is_explicit = base.priority == VKD3D_ASSOCIATION_PRIORITY_EXPLICIT ||
-                base.priority == VKD3D_ASSOCIATION_PRIORITY_DXIL_SUBOBJECT_ASSIGNMENT_EXPLICIT;
-        bool keep_original = true;
-
-        if (!is_explicit)
-            base.priority = VKD3D_ASSOCIATION_PRIORITY_INHERITED_COLLECTION;
-
-        if (is_explicit && base.export && num_exports)
-        {
-            keep_original = d3d12_state_object_deferred_export_kept_unrenamed(
-                    deferred, data, initial_hit_groups_count, exports, num_exports, base.export);
-        }
-
-        if (keep_original)
-        {
-            if (!vkd3d_array_reserve((void **)&data->associations, &data->associations_size,
-                    data->associations_count + 1, sizeof(*data->associations)))
-                return E_OUTOFMEMORY;
-
-            dup = &data->associations[data->associations_count++];
-            *dup = base;
-
-            if ((dup->kind == VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE ||
-                    dup->kind == VKD3D_SHADER_SUBOBJECT_KIND_GLOBAL_ROOT_SIGNATURE) &&
-                    dup->root_signature)
-            {
-                d3d12_root_signature_inc_ref(dup->root_signature);
-            }
-        }
-
-        if (is_explicit && base.export && num_exports)
-        {
-            for (j = 0; j < num_exports; j++)
-            {
-                if (!exports[j].ExportToRename)
-                    continue;
-                if (!d3d12_state_object_deferred_export_matches(deferred, exports[j].ExportToRename, base.export))
-                    continue;
-
-                if (!vkd3d_array_reserve((void **)&data->associations, &data->associations_size,
-                        data->associations_count + 1, sizeof(*data->associations)))
-                    return E_OUTOFMEMORY;
-
-                dup = &data->associations[data->associations_count++];
-                *dup = base;
-                dup->export = exports[j].Name;
-
-                if ((dup->kind == VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE ||
-                        dup->kind == VKD3D_SHADER_SUBOBJECT_KIND_GLOBAL_ROOT_SIGNATURE) &&
-                        dup->root_signature)
-                {
-                    d3d12_root_signature_inc_ref(dup->root_signature);
-                }
-            }
-        }
-    }
+    if (FAILED(hr = d3d12_state_object_import_deferred_associations(deferred, data,
+            initial_hit_groups_count, exports, num_exports)))
+        return hr;
 
     /* The caller retains the source collection for borrowed subobject payloads
      * and library descriptors, including when this data is deferred again. */
@@ -1643,8 +1965,78 @@ static HRESULT d3d12_state_object_add_collection(
         struct d3d12_rt_state_object_pipeline_data *data,
         const D3D12_EXPORT_DESC *exports, unsigned int num_exports)
 {
+    size_t prior_subset_imported_count = 0;
     unsigned int deferred_base_scope = 0;
+    bool prior_subset = false;
     HRESULT hr;
+
+    /* BD-497: D3D12 ignores duplicate identical EXISTING_COLLECTION subobjects (notably when
+     * AddToStateObject re-imports a collection already present in the parent state object). */
+    if (d3d12_state_object_pipeline_data_collection_is_covered(data, collection, exports, num_exports))
+    {
+        RT_TRACE("Skipping duplicate EXISTING_COLLECTION %p already imported with matching exports.\n",
+                (void *)collection);
+        if (collection->deferred_data && collection->deferred_data->associations_count)
+        {
+            if (FAILED(hr = d3d12_state_object_retain_deferred_collection(data, collection)))
+                return hr;
+            if (FAILED(hr = d3d12_state_object_import_deferred_associations(collection->deferred_data,
+                    data, data->hit_groups_count, exports, num_exports)))
+                return hr;
+        }
+        return S_OK;
+    }
+
+    if (num_exports > 0)
+    {
+        unsigned int uncovered = 0, j;
+
+        for (j = 0; j < num_exports; j++)
+        {
+            if (!d3d12_state_object_pipeline_data_export_is_covered(data, collection, &exports[j]))
+                uncovered++;
+        }
+
+        if (uncovered < num_exports)
+        {
+            const D3D12_EXPORT_DESC *stored_exports = NULL;
+            D3D12_EXPORT_DESC *filtered;
+            unsigned int dst = 0;
+
+            if (!(filtered = vkd3d_malloc(uncovered * sizeof(*filtered))))
+                return E_OUTOFMEMORY;
+
+            for (j = 0; j < num_exports; j++)
+            {
+                if (!d3d12_state_object_pipeline_data_export_is_covered(data, collection, &exports[j]))
+                    filtered[dst++] = exports[j];
+            }
+
+            hr = d3d12_state_object_pipeline_data_record_imported_collection(data,
+                    collection, filtered, uncovered, &stored_exports);
+            vkd3d_free(filtered);
+            if (FAILED(hr))
+                return hr;
+
+            exports = stored_exports;
+            num_exports = uncovered;
+        }
+        else if (FAILED(hr = d3d12_state_object_pipeline_data_record_imported_collection(data,
+                collection, exports, num_exports, NULL)))
+        {
+            return hr;
+        }
+    }
+    else
+    {
+        prior_subset = d3d12_state_object_pipeline_data_has_prior_subset(data, collection);
+        if (prior_subset)
+            prior_subset_imported_count = data->imported_collections_count;
+
+        if (FAILED(hr = d3d12_state_object_pipeline_data_record_imported_collection(data,
+                collection, NULL, 0, NULL)))
+            return hr;
+    }
 
     if (collection->deferred_data)
     {
@@ -1659,28 +2051,26 @@ static HRESULT d3d12_state_object_add_collection(
 
     if (collection->deferred_data)
     {
-        if (!vkd3d_array_reserve((void **)&data->deferred_collections, &data->deferred_collections_size,
-                data->deferred_collections_count + 1, sizeof(*data->deferred_collections)))
-            return E_OUTOFMEMORY;
-        d3d12_state_object_inc_ref(collection);
-        data->deferred_collections[data->deferred_collections_count++] = collection;
+        if (FAILED(hr = d3d12_state_object_retain_deferred_collection(data, collection)))
+            return hr;
 
         /* amdgpu-wddm fork (BD-231): a partially compiled COLLECTION. Its compiled exports come from its pipeline
          * library, so their shader identifiers stay the same as in the collection (pipelineLibraryGroupHandles).
          * Only the deferred entry points and hit groups are compiled from source. */
         if (collection->exports_count)
         {
-            if (FAILED(hr = d3d12_state_object_add_collection_library(collection, data, exports, num_exports)))
+            if (FAILED(hr = d3d12_state_object_add_collection_library(collection, data, exports, num_exports,
+                    prior_subset)))
                 return hr;
             return d3d12_state_object_add_collection_deferred(collection->deferred_data, collection,
-                    data, exports, num_exports, deferred_base_scope);
+                    collection, data, exports, num_exports, deferred_base_scope, prior_subset_imported_count);
         }
 
-        return d3d12_state_object_add_collection_deferred(collection->deferred_data, NULL, data,
-                exports, num_exports, deferred_base_scope);
+        return d3d12_state_object_add_collection_deferred(collection->deferred_data, NULL,
+                collection, data, exports, num_exports, deferred_base_scope, prior_subset_imported_count);
     }
     else
-        return d3d12_state_object_add_collection_library(collection, data, exports, num_exports);
+        return d3d12_state_object_add_collection_library(collection, data, exports, num_exports, prior_subset);
 }
 
 static void d3d12_state_object_set_association_data(struct d3d12_state_object_association *association,
@@ -2872,6 +3262,225 @@ static size_t d3d12_state_object_select_scoped_helpers(
     return out_count;
 }
 
+static bool d3d12_state_object_export_name_exists(
+        const struct d3d12_rt_state_object_pipeline_data *data,
+        const WCHAR *plain_name, const WCHAR *mangled_name)
+{
+    size_t i;
+
+    for (i = 0; i < data->exports_count; i++)
+    {
+        if (plain_name && (vkd3d_export_strequal(plain_name, data->exports[i].plain_export) ||
+                vkd3d_export_strequal(plain_name, data->exports[i].mangled_export)))
+            return true;
+        if (mangled_name && (vkd3d_export_strequal(mangled_name, data->exports[i].plain_export) ||
+                vkd3d_export_strequal(mangled_name, data->exports[i].mangled_export)))
+            return true;
+    }
+
+    return false;
+}
+
+static HRESULT d3d12_rt_clone_entry_point(
+        struct vkd3d_shader_library_entry_point *dst,
+        const struct vkd3d_shader_library_entry_point *src,
+        uint32_t pipeline_variant_index, uint32_t stage_index,
+        const D3D12_EXPORT_DESC *export_desc)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->identifier = src->identifier;
+    dst->stage = src->stage;
+    dst->pipeline_variant_index = pipeline_variant_index;
+    dst->stage_index = stage_index;
+    dst->export_index = src->export_index;
+    dst->helper_scope_id = src->helper_scope_id;
+
+    if (src->real_entry_point && !(dst->real_entry_point = vkd3d_strdup(src->real_entry_point)))
+        goto fail;
+    if (src->debug_entry_point && !(dst->debug_entry_point = vkd3d_strdup(src->debug_entry_point)))
+        goto fail;
+
+    if (export_desc && export_desc->ExportToRename)
+    {
+        if (vkd3d_export_is_mangled_w(export_desc->Name))
+        {
+            if (!(dst->mangled_entry_point = vkd3d_wstrdup(export_desc->Name)))
+                goto fail;
+        }
+        else
+        {
+            if (!(dst->plain_entry_point = vkd3d_wstrdup(export_desc->Name)))
+                goto fail;
+        }
+    }
+    else if (export_desc)
+    {
+        bool select_mangled_only = vkd3d_export_is_mangled_w(export_desc->Name);
+        if (!select_mangled_only && src->plain_entry_point &&
+                !(dst->plain_entry_point = vkd3d_wstrdup(src->plain_entry_point)))
+            goto fail;
+        if (src->mangled_entry_point)
+        {
+            if (!(dst->mangled_entry_point = vkd3d_wstrdup(src->mangled_entry_point)))
+                goto fail;
+        }
+        else if (select_mangled_only && !(dst->mangled_entry_point = vkd3d_wstrdup(export_desc->Name)))
+            goto fail;
+    }
+    else
+    {
+        if (src->plain_entry_point && !(dst->plain_entry_point = vkd3d_wstrdup(src->plain_entry_point)))
+            goto fail;
+        if (src->mangled_entry_point && !(dst->mangled_entry_point = vkd3d_wstrdup(src->mangled_entry_point)))
+            goto fail;
+    }
+
+    return S_OK;
+
+fail:
+    vkd3d_free(dst->real_entry_point);
+    vkd3d_free(dst->debug_entry_point);
+    vkd3d_free(dst->plain_entry_point);
+    vkd3d_free(dst->mangled_entry_point);
+    memset(dst, 0, sizeof(*dst));
+    return E_OUTOFMEMORY;
+}
+
+static HRESULT d3d12_state_object_collect_inherited_entry_points(
+        struct d3d12_rt_state_object_pipeline_data *data,
+        const struct d3d12_state_object_collection *collection,
+        uint32_t collection_variant_index,
+        unsigned int dst_variant_index,
+        uint32_t pstage_offset)
+{
+    size_t k;
+    unsigned int j;
+    HRESULT hr;
+
+    for (k = 0; k < collection->object->entry_points_count; k++)
+    {
+        const struct vkd3d_shader_library_entry_point *src = &collection->object->entry_points[k];
+
+        if (src->pipeline_variant_index != collection_variant_index || src->stage_index == UINT32_MAX)
+            continue;
+        if (vkd3d_stage_is_global_group(src->stage))
+            continue;
+
+        if (collection->num_exports == 0)
+        {
+            if (!vkd3d_array_reserve((void **)&data->inherited_entry_points, &data->inherited_entry_points_size,
+                    data->inherited_entry_points_count + 1, sizeof(*data->inherited_entry_points)))
+                return E_OUTOFMEMORY;
+
+            if (FAILED(hr = d3d12_rt_clone_entry_point(
+                    &data->inherited_entry_points[data->inherited_entry_points_count],
+                    src, dst_variant_index, pstage_offset + src->stage_index, NULL)))
+                return hr;
+
+            data->inherited_entry_points_count++;
+        }
+        else
+        {
+            for (j = 0; j < collection->num_exports; j++)
+            {
+                const WCHAR *source_name = collection->exports[j].ExportToRename
+                        ? collection->exports[j].ExportToRename
+                        : collection->exports[j].Name;
+
+                if (!vkd3d_export_equal(source_name, src))
+                    continue;
+
+                if (!vkd3d_array_reserve((void **)&data->inherited_entry_points, &data->inherited_entry_points_size,
+                        data->inherited_entry_points_count + 1, sizeof(*data->inherited_entry_points)))
+                    return E_OUTOFMEMORY;
+
+                if (FAILED(hr = d3d12_rt_clone_entry_point(
+                        &data->inherited_entry_points[data->inherited_entry_points_count],
+                        src, dst_variant_index, pstage_offset + src->stage_index, &collection->exports[j])))
+                    return hr;
+
+                data->inherited_entry_points_count++;
+            }
+        }
+    }
+
+    return S_OK;
+}
+
+static HRESULT d3d12_state_object_retain_compiled_entry_points(
+        struct d3d12_rt_state_object *object,
+        struct d3d12_rt_state_object_pipeline_data *data,
+        bool keep_data_entry_points)
+{
+    bool allow_external = !!(object->flags & D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS);
+    bool allow_additions = !!(object->flags & D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS);
+    struct vkd3d_shader_library_entry_point *entries = NULL;
+    size_t own_count = 0, total_count, i, dst = 0;
+    HRESULT hr;
+
+    if (!allow_external && !allow_additions)
+        return S_OK;
+
+    for (i = 0; i < data->entry_points_count; i++)
+    {
+        const struct vkd3d_shader_library_entry_point *src = &data->entry_points[i];
+        if (src->pipeline_variant_index == UINT32_MAX || src->stage_index == UINT32_MAX)
+            continue;
+        if (!allow_external && vkd3d_stage_is_global_group(src->stage))
+            continue;
+        own_count++;
+    }
+
+    if (!keep_data_entry_points && data->inherited_entry_points_count == 0 &&
+            own_count == data->entry_points_count)
+    {
+        object->entry_points = data->entry_points;
+        object->entry_points_count = data->entry_points_count;
+        data->entry_points = NULL;
+        data->entry_points_count = 0;
+        return S_OK;
+    }
+
+    total_count = own_count + data->inherited_entry_points_count;
+    if (!total_count)
+        return S_OK;
+
+    if (!(entries = vkd3d_calloc(total_count, sizeof(*entries))))
+        return E_OUTOFMEMORY;
+
+    for (i = 0; i < data->entry_points_count; i++)
+    {
+        const struct vkd3d_shader_library_entry_point *src = &data->entry_points[i];
+        if (src->pipeline_variant_index == UINT32_MAX || src->stage_index == UINT32_MAX)
+            continue;
+        if (!allow_external && vkd3d_stage_is_global_group(src->stage))
+            continue;
+
+        if (FAILED(hr = d3d12_rt_clone_entry_point(&entries[dst], src,
+                src->pipeline_variant_index, src->stage_index, NULL)))
+        {
+            vkd3d_shader_dxil_free_library_entry_points(entries, dst);
+            return hr;
+        }
+        dst++;
+    }
+
+    if (data->inherited_entry_points_count)
+    {
+        memcpy(&entries[dst], data->inherited_entry_points,
+                data->inherited_entry_points_count * sizeof(*entries));
+        dst += data->inherited_entry_points_count;
+        vkd3d_free(data->inherited_entry_points);
+        data->inherited_entry_points = NULL;
+        data->inherited_entry_points_size = 0;
+        data->inherited_entry_points_count = 0;
+    }
+
+    object->entry_points = entries;
+    object->entry_points_count = dst;
+    return S_OK;
+}
+
 static HRESULT d3d12_state_object_compile_pipeline_variant_inner(struct d3d12_rt_state_object *object,
         unsigned pipeline_variant_index,
         struct d3d12_rt_state_object_pipeline_data *data,
@@ -3407,6 +4016,12 @@ static HRESULT d3d12_state_object_compile_pipeline_variant_inner(struct d3d12_rt
                 if (input_export->pipeline_variant_index != collection_variant_index)
                     continue;
 
+                if (collection->deduplicate_existing_exports &&
+                        collection->num_exports == 0 &&
+                        d3d12_state_object_export_name_exists(data,
+                                input_export->plain_export, input_export->mangled_export))
+                    continue;
+
                 if (!vkd3d_array_reserve((void **)&data->exports, &data->exports_size,
                         data->exports_count + 1, sizeof(*data->exports)))
                     return E_OUTOFMEMORY;
@@ -3470,6 +4085,15 @@ static HRESULT d3d12_state_object_compile_pipeline_variant_inner(struct d3d12_rt
 
                 data->exports_count += 1;
             }
+        }
+
+        if ((object->flags & (D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS |
+                D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS)) &&
+                collection->object->entry_points_count)
+        {
+            if (FAILED(hr = d3d12_state_object_collect_inherited_entry_points(data, collection,
+                    collection_variant_index, pipeline_variant_index, pstage_offset)))
+                return hr;
         }
 
         vkd3d_array_reserve((void **)&data->vk_libraries, &data->vk_libraries_size,
@@ -3881,6 +4505,7 @@ static HRESULT d3d12_state_object_init(struct d3d12_rt_state_object *object,
     {
         WARN("Deferring compilation of COLLECTION without pipeline config until link time.\n");
         d3d12_state_object_retain_helpers(object, &data);
+        d3d12_state_object_retain_imported_collections(object, &data);
         object->deferred_data = d3d12_state_object_pipeline_data_defer(&data, object->device);
         if (!object->deferred_data)
         {
@@ -3899,13 +4524,12 @@ static HRESULT d3d12_state_object_init(struct d3d12_rt_state_object *object,
         return S_OK;
     }
 
-    /* amdgpu-wddm fork (BD-231): partial compilation needs the group handles of a COLLECTION
-     * (pipelineLibraryGroupHandles; without it the COLLECTION was promoted above). It is not used when the
-     * collection also exports its functions to the containing object (ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS):
-     * that object takes the entry point list below, which the deferred source also needs. */
+    /* amdgpu-wddm fork (BD-231/BD-497): partial compilation needs the group handles of a COLLECTION
+     * (pipelineLibraryGroupHandles; without it the COLLECTION was promoted above). When
+     * ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS is also set, only compiled entry points are
+     * cloned into object->entry_points while data.entry_points stays intact for deferral. */
     data.defer_failed_entries = object->type == D3D12_STATE_OBJECT_TYPE_COLLECTION &&
             (object->flags & D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS) &&
-            !(object->flags & D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS) &&
             device->device_info.pipeline_library_group_handles_features.pipelineLibraryGroupHandles;
 
     /* Figure out how many variants we need. We'll need one pipeline variant
@@ -4007,24 +4631,23 @@ static HRESULT d3d12_state_object_init(struct d3d12_rt_state_object *object,
     data.exports_size = 0;
     data.exports_count = 0;
 
-    /* If parent object can depend on individual shaders, keep the entry point list around. */
-    if (object->flags & D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS)
-    {
-        object->entry_points = data.entry_points;
-        object->entry_points_count = data.entry_points_count;
-        data.entry_points = NULL;
-        data.entry_points_count = 0;
-    }
+    /* If parent object can depend on individual shaders (or grow via AddToStateObject), keep
+     * compiled entry points around. When deferred_data is also retained, clone only compiled entries
+     * so data.entry_points stays intact for deferral and uncompiled entries are never exposed. */
+    if (FAILED(hr = d3d12_state_object_retain_compiled_entry_points(object, &data,
+            data.deferred_entries_count || preserve_deferred_associations)))
+        goto fail;
 
     if (FAILED(hr = vkd3d_private_store_init(&object->private_store)))
         goto fail;
 
-    /* Retain exported helper functions unconditionally for COLLECTIONs (including helper-only collections)
-     * and for ALLOW_STATE_OBJECT_ADDITIONS parent RTPSOs. */
+    /* Retain exported helper functions and imported collection records unconditionally for COLLECTIONs
+     * (including helper-only collections) and for ALLOW_STATE_OBJECT_ADDITIONS parent RTPSOs. */
     if (object->type == D3D12_STATE_OBJECT_TYPE_COLLECTION ||
             (object->flags & D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS))
     {
         d3d12_state_object_retain_helpers(object, &data);
+        d3d12_state_object_retain_imported_collections(object, &data);
     }
 
     if (data.deferred_entries_count || preserve_deferred_associations)
@@ -4064,6 +4687,7 @@ fail:
         WARN("Deferring compilation of COLLECTION due to ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS.\n");
         d3d12_state_object_cleanup(object);
         d3d12_state_object_retain_helpers(object, &data);
+        d3d12_state_object_retain_imported_collections(object, &data);
         object->deferred_data = d3d12_state_object_pipeline_data_defer(&data, object->device);
         if (!object->deferred_data)
         {

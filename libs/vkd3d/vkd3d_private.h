@@ -7434,6 +7434,13 @@ struct d3d12_rt_helper_function
     unsigned int helper_scope_id;
 };
 
+struct d3d12_rt_imported_collection
+{
+    struct d3d12_rt_state_object *collection;
+    D3D12_EXPORT_DESC *exports;
+    unsigned int num_exports;
+};
+
 struct d3d12_rt_state_object
 {
     d3d12_state_object_iface ID3D12StateObject_iface;
@@ -7458,6 +7465,9 @@ struct d3d12_rt_state_object
     size_t helper_functions_count;
     unsigned int *helper_scope_parents;
     size_t helper_scope_count;
+
+    struct d3d12_rt_imported_collection *imported_collections;
+    size_t imported_collections_count;
 
     struct d3d12_rt_state_object_variant *pipelines;
     size_t pipelines_size;

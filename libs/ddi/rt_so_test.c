@@ -532,8 +532,9 @@ static void test_uncompiled_hitgroup_deferral_and_destruction_notifier(void)
     if (col_partial)
         ID3D12StateObject_Release(&col_partial->ID3D12StateObject_iface);
 
-    /* Case B: defer_failed_entries == false (ALLOW_LOCAL | ALLOW_EXTERNAL) -> hits fail: full deferral.
-     * Verify d3d_destruction_notifier_init ran on fail: deferral! */
+    /* Case B: ALLOW_LOCAL | ALLOW_EXTERNAL with pipelineLibraryGroupHandles == VK_TRUE -> partial deferral path.
+     * Case C: pipelineLibraryGroupHandles == VK_FALSE -> hits fail: full deferral path.
+     * Verify d3d_destruction_notifier_init ran on BOTH paths! */
     subs[0].pDesc = &cfg_both;
     hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_full);
     CHECK(hr == S_OK && col_full && col_full->deferred_data != NULL,
@@ -542,16 +543,40 @@ static void test_uncompiled_hitgroup_deferral_and_destruction_notifier(void)
     {
         hr = ID3D12StateObject_QueryInterface(&col_full->ID3D12StateObject_iface,
                 &IID_ID3DDestructionNotifier, (void **)&notifier);
-        CHECK(hr == S_OK && notifier != NULL, "Expected ID3DDestructionNotifier on fail:-deferred collection");
+        CHECK(hr == S_OK && notifier != NULL, "Expected ID3DDestructionNotifier on deferred collection");
         if (notifier)
         {
             hr = ID3DDestructionNotifier_RegisterDestructionCallback(notifier, mock_destruction_cb, NULL, &cb_id);
             CHECK(hr == S_OK, "Expected RegisterDestructionCallback to succeed");
             ID3DDestructionNotifier_Release(notifier);
+            notifier = NULL;
         }
         ID3D12StateObject_Release(&col_full->ID3D12StateObject_iface);
+        col_full = NULL;
         CHECK(g_mock.destruction_cb_calls == 1,
-                "Expected destruction callback to fire once on fail:-deferred collection release, got %u",
+                "Expected destruction callback to fire once on deferred collection release, got %u",
+                g_mock.destruction_cb_calls);
+    }
+
+    device->device_info.pipeline_library_group_handles_features.pipelineLibraryGroupHandles = VK_FALSE;
+    hr = d3d12_rt_state_object_create(device, &desc, NULL, &col_full);
+    CHECK(hr == S_OK && col_full && col_full->deferred_data != NULL,
+            "Uncompiled hit group without pipelineLibraryGroupHandles must hit fail: deferral cleanly");
+    if (col_full)
+    {
+        hr = ID3D12StateObject_QueryInterface(&col_full->ID3D12StateObject_iface,
+                &IID_ID3DDestructionNotifier, (void **)&notifier);
+        CHECK(hr == S_OK && notifier != NULL, "Expected ID3DDestructionNotifier on fail:-deferred collection");
+        if (notifier)
+        {
+            hr = ID3DDestructionNotifier_RegisterDestructionCallback(notifier, mock_destruction_cb, NULL, &cb_id);
+            CHECK(hr == S_OK, "Expected RegisterDestructionCallback to succeed on fail:-deferred collection");
+            ID3DDestructionNotifier_Release(notifier);
+            notifier = NULL;
+        }
+        ID3D12StateObject_Release(&col_full->ID3D12StateObject_iface);
+        CHECK(g_mock.destruction_cb_calls == 2,
+                "Expected destruction callback to fire twice total after fail:-deferred release, got %u",
                 g_mock.destruction_cb_calls);
     }
 
@@ -1998,6 +2023,695 @@ static void test_cross_library_function_linking(void)
     destroy_mock_device(device);
 }
 
+static void test_partial_compile_allow_both_flags(void)
+{
+    D3D12_RAYTRACING_PIPELINE_CONFIG pcfg = { 1 };
+    D3D12_RAYTRACING_SHADER_CONFIG scfg = { 16, 16 };
+    D3D12_STATE_OBJECT_CONFIG cfg_both = {
+        D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS |
+        D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS
+    };
+    struct d3d12_device *device = create_mock_device();
+
+    /* 1. Partially-compiled COLLECTION with BOTH ALLOW_LOCAL and ALLOW_EXTERNAL:
+     *    - rgs_base (global RGS) compiles -> GetShaderIdentifier on collection MUST be non-NULL and match RTPSO.
+     *    - cs0 (CHS, calling local ComputeRayOrigin1) compiles -> exposed via collection->entry_points.
+     *    - ms_ns_renamed (global MS, calling external NS2::RenamedCalc) defers -> NULL on collection, valid on RTPSO.
+     *    - is0 (IS, calling external ComputeCubeHit0) defers -> NOT in collection->entry_points, compiled in RTPSO.
+     *    - Containing RTPSO uses BOTH compiled cs0 AND deferred is0 in external hit groups. */
+    {
+        D3D12_EXPORT_DESC local_helper_exp = { u"ComputeRayOrigin1", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_EXPORT_DESC caller_exps[3] = {
+            { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"is0", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"ms_ns_renamed", NULL, D3D12_EXPORT_FLAG_NONE },
+        };
+        D3D12_DXIL_LIBRARY_DESC lib_base = { { rt_link_base_rgs_dxil, sizeof(rt_link_base_rgs_dxil) }, 0, NULL };
+        D3D12_DXIL_LIBRARY_DESC lib_local_helper = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 1, &local_helper_exp };
+        D3D12_DXIL_LIBRARY_DESC lib_callers = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 3, caller_exps };
+        D3D12_STATE_SUBOBJECT col_subs[6] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &cfg_both },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_base },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_local_helper },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_callers },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+        };
+        D3D12_STATE_OBJECT_DESC col_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 6, col_subs };
+        struct d3d12_rt_state_object *col = NULL, *rtpso = NULL;
+        ID3D12StateObjectProperties *col_props = NULL, *rt_props = NULL;
+        void *id_rgs_col = NULL, *id_ms_col = NULL;
+        size_t i;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &col_desc, NULL, &col);
+        CHECK(hr == S_OK && col && col->exports_count == 1 && col->deferred_data != NULL,
+                "BD-497 ALLOW_LOCAL|ALLOW_EXTERNAL partial collection must compile 1 export and defer rest (hr=%#x exports=%zu deferred=%p)",
+                (unsigned)hr, col ? col->exports_count : 0, col ? (void *)col->deferred_data : NULL);
+
+        if (col)
+        {
+            CHECK(col->entry_points_count == 2,
+                    "BD-497 partial collection must retain only 2 compiled entry points (rgs_base, cs0), got %zu",
+                    col->entry_points_count);
+            for (i = 0; i < col->entry_points_count; i++)
+            {
+                CHECK(col->entry_points[i].pipeline_variant_index != UINT32_MAX &&
+                        col->entry_points[i].stage_index != UINT32_MAX,
+                        "BD-497 collection->entry_points[%zu] must never contain uncompiled entry points", i);
+            }
+
+            if (ID3D12StateObject_QueryInterface(&col->ID3D12StateObject_iface,
+                    &IID_ID3D12StateObjectProperties, (void **)&col_props) == S_OK && col_props)
+            {
+                id_rgs_col = ID3D12StateObjectProperties_GetShaderIdentifier(col_props, u"rgs_base");
+                id_ms_col = ID3D12StateObjectProperties_GetShaderIdentifier(col_props, u"ms_ns_renamed");
+                CHECK(id_rgs_col != NULL, "BD-497 compiled rgs_base must have non-NULL identifier on collection");
+                CHECK(id_ms_col == NULL, "BD-497 deferred ms_ns_renamed must have NULL identifier on collection");
+            }
+
+            {
+                D3D12_EXISTING_COLLECTION_DESC ec_col = { &col->ID3D12StateObject_iface, 0, NULL };
+                D3D12_EXPORT_DESC ext_helpers[2] = {
+                    { u"ComputeCubeHit0", NULL, D3D12_EXPORT_FLAG_NONE },
+                    { u"NS2::RenamedCalc", u"NS::NsCalc", D3D12_EXPORT_FLAG_NONE },
+                };
+                D3D12_DXIL_LIBRARY_DESC lib_ext_helpers = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 2, ext_helpers };
+                D3D12_HIT_GROUP_DESC hg_compiled = { u"hg_ext_compiled_chs", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"cs0", NULL };
+                D3D12_HIT_GROUP_DESC hg_deferred = { u"hg_ext_deferred_is", D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE, NULL, u"cs0", u"is0" };
+                D3D12_STATE_SUBOBJECT rt_subs[6] = {
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_col },
+                    { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_ext_helpers },
+                    { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_compiled },
+                    { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_deferred },
+                    { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                    { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+                };
+                D3D12_STATE_OBJECT_DESC rt_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 6, rt_subs };
+
+                hr = d3d12_rt_state_object_create(device, &rt_desc, NULL, &rtpso);
+                CHECK(hr == S_OK && rtpso != NULL,
+                        "BD-497 RTPSO linking partial ALLOW_LOCAL|ALLOW_EXTERNAL collection must succeed (hr=%#x)",
+                        (unsigned)hr);
+
+                if (rtpso)
+                {
+                    if (ID3D12StateObject_QueryInterface(&rtpso->ID3D12StateObject_iface,
+                            &IID_ID3D12StateObjectProperties, (void **)&rt_props) == S_OK && rt_props)
+                    {
+                        void *id_rgs_rt = ID3D12StateObjectProperties_GetShaderIdentifier(rt_props, u"rgs_base");
+                        void *id_ms_rt = ID3D12StateObjectProperties_GetShaderIdentifier(rt_props, u"ms_ns_renamed");
+                        void *id_hg_c = ID3D12StateObjectProperties_GetShaderIdentifier(rt_props, u"hg_ext_compiled_chs");
+                        void *id_hg_d = ID3D12StateObjectProperties_GetShaderIdentifier(rt_props, u"hg_ext_deferred_is");
+
+                        CHECK(id_rgs_rt != NULL && id_rgs_col != NULL &&
+                                memcmp(id_rgs_col, id_rgs_rt, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES) == 0,
+                                "BD-497 rgs_base identifier must be bit-exact between collection and RTPSO (%p vs %p)",
+                                id_rgs_col, id_rgs_rt);
+                        CHECK(id_ms_rt != NULL, "BD-497 deferred ms_ns_renamed must resolve in RTPSO");
+                        CHECK(id_hg_c != NULL, "BD-497 external hit group using compiled cs0 must resolve in RTPSO");
+                        CHECK(id_hg_d != NULL, "BD-497 external hit group using compiled cs0 + deferred is0 must resolve in RTPSO");
+                        ID3D12StateObjectProperties_Release(rt_props);
+                    }
+                    ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+                }
+            }
+
+            if (col_props)
+                ID3D12StateObjectProperties_Release(col_props);
+            ID3D12StateObject_Release(&col->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 2. All-entries-deferred case (exports_count == 0, entry_points_count == 0, deferred_data != NULL). */
+    {
+        D3D12_EXPORT_DESC caller_exps[2] = {
+            { u"is0", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"ms_ns_renamed", NULL, D3D12_EXPORT_FLAG_NONE },
+        };
+        D3D12_DXIL_LIBRARY_DESC lib_callers = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 2, caller_exps };
+        D3D12_STATE_SUBOBJECT col_subs[4] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &cfg_both },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_callers },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+        };
+        D3D12_STATE_OBJECT_DESC col_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 4, col_subs };
+        struct d3d12_rt_state_object *col = NULL, *rtpso = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &col_desc, NULL, &col);
+        CHECK(hr == S_OK && col && col->exports_count == 0 && col->entry_points_count == 0 &&
+                col->deferred_data != NULL && g_mock.create_rt_pipeline_calls == 0,
+                "BD-497 all-entries-deferred collection must succeed with 0 exports/entry_points and deferred_data (hr=%#x)",
+                (unsigned)hr);
+
+        if (col)
+        {
+            D3D12_EXISTING_COLLECTION_DESC ec_col = { &col->ID3D12StateObject_iface, 0, NULL };
+            D3D12_EXPORT_DESC ext_helpers[2] = {
+                { u"ComputeCubeHit0", NULL, D3D12_EXPORT_FLAG_NONE },
+                { u"NS2::RenamedCalc", u"NS::NsCalc", D3D12_EXPORT_FLAG_NONE },
+            };
+            D3D12_DXIL_LIBRARY_DESC lib_ext_helpers = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 2, ext_helpers };
+            D3D12_HIT_GROUP_DESC hg = { u"hg_all_deferred", D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE, NULL, NULL, u"is0" };
+            D3D12_STATE_SUBOBJECT rt_subs[5] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_col },
+                { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_ext_helpers },
+                { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+            };
+            D3D12_STATE_OBJECT_DESC rt_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 5, rt_subs };
+
+            hr = d3d12_rt_state_object_create(device, &rt_desc, NULL, &rtpso);
+            CHECK(hr == S_OK && rtpso && rtpso->exports_count == 2,
+                    "BD-497 RTPSO from all-entries-deferred collection must succeed with 2 exports (hr=%#x exports=%zu)",
+                    (unsigned)hr, rtpso ? rtpso->exports_count : 0);
+            if (rtpso)
+                ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+            ID3D12StateObject_Release(&col->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 3. Compiled non-global shader (cs0) + deferred non-global shader (is0) with 0 compiled global groups
+     *    (exports_count == 0, entry_points_count == 1, deferred_data != NULL). */
+    {
+        D3D12_EXPORT_DESC local_helper_exp = { u"ComputeRayOrigin1", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_EXPORT_DESC caller_exps[2] = {
+            { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"is0", NULL, D3D12_EXPORT_FLAG_NONE },
+        };
+        D3D12_DXIL_LIBRARY_DESC lib_local_helper = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 1, &local_helper_exp };
+        D3D12_DXIL_LIBRARY_DESC lib_callers = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 2, caller_exps };
+        D3D12_STATE_SUBOBJECT col_subs[5] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &cfg_both },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_local_helper },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_callers },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+        };
+        D3D12_STATE_OBJECT_DESC col_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 5, col_subs };
+        struct d3d12_rt_state_object *col = NULL, *rtpso = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &col_desc, NULL, &col);
+        CHECK(hr == S_OK && col && col->exports_count == 0 && col->entry_points_count == 1 &&
+                col->deferred_data != NULL,
+                "BD-497 non-global partial collection must succeed with 0 exports, 1 compiled entry point, deferred_data (hr=%#x)",
+                (unsigned)hr);
+
+        if (col)
+        {
+            D3D12_EXISTING_COLLECTION_DESC ec_col = { &col->ID3D12StateObject_iface, 0, NULL };
+            D3D12_EXPORT_DESC ext_helper = { u"ComputeCubeHit0", NULL, D3D12_EXPORT_FLAG_NONE };
+            D3D12_DXIL_LIBRARY_DESC lib_ext_helper = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 1, &ext_helper };
+            D3D12_HIT_GROUP_DESC hg = { u"hg_zero_exp_partial", D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE, NULL, u"cs0", u"is0" };
+            D3D12_STATE_SUBOBJECT rt_subs[5] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_col },
+                { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_ext_helper },
+                { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+            };
+            D3D12_STATE_OBJECT_DESC rt_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 5, rt_subs };
+
+            mock_reset();
+            hr = d3d12_rt_state_object_create(device, &rt_desc, NULL, &rtpso);
+            CHECK(hr == S_OK && rtpso && rtpso->exports_count == 1 && g_mock.last_library_count == 0,
+                    "BD-497 RTPSO from 0-export partial collection must recompile cleanly with 0 linked libraries (hr=%#x libs=%u)",
+                    (unsigned)hr, g_mock.last_library_count);
+            if (rtpso)
+                ID3D12StateObject_Release(&rtpso->ID3D12StateObject_iface);
+            ID3D12StateObject_Release(&col->ID3D12StateObject_iface);
+        }
+    }
+
+    destroy_mock_device(device);
+}
+
+static void test_add_to_state_object_reimport_collection(void)
+{
+    D3D12_RAYTRACING_PIPELINE_CONFIG pcfg = { 1 };
+    D3D12_RAYTRACING_SHADER_CONFIG scfg = { 16, 16 };
+    D3D12_STATE_OBJECT_CONFIG add_cfg = { D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS };
+    D3D12_STATE_OBJECT_CONFIG ext_cfg = { D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS };
+    struct d3d12_device *device = create_mock_device();
+
+    /* 1. Helper-only SharedCol imported by parent RTPSO, then re-imported in AddToStateObject alongside ColB
+     *    whose shader calls SharedCol's helper and whose hit group reuses parent's cs0. */
+    {
+        D3D12_DXIL_LIBRARY_DESC lib_helpers = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 0, NULL };
+        D3D12_STATE_SUBOBJECT sh_subs[1] = { { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_helpers } };
+        D3D12_STATE_OBJECT_DESC sh_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 1, sh_subs };
+        struct d3d12_rt_state_object *shared_col = NULL, *parent = NULL, *child = NULL;
+        HRESULT hr;
+
+        hr = d3d12_rt_state_object_create(device, &sh_desc, NULL, &shared_col);
+        CHECK(hr == S_OK && shared_col != NULL, "BD-497 helper SharedCol creation (hr=%#x)", (unsigned)hr);
+
+        if (shared_col)
+        {
+            D3D12_EXISTING_COLLECTION_DESC ec_sh = { &shared_col->ID3D12StateObject_iface, 0, NULL };
+            D3D12_DXIL_LIBRARY_DESC lib_base = { { rt_link_base_rgs_dxil, sizeof(rt_link_base_rgs_dxil) }, 0, NULL };
+            D3D12_EXPORT_DESC cs0_exp = { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE };
+            D3D12_DXIL_LIBRARY_DESC lib_cs0 = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 1, &cs0_exp };
+            D3D12_HIT_GROUP_DESC hg_parent = { u"hg_parent", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"cs0", NULL };
+            D3D12_STATE_SUBOBJECT p_subs[7] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_sh },
+                { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_base },
+                { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_cs0 },
+                { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_parent },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+            };
+            D3D12_STATE_OBJECT_DESC p_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 7, p_subs };
+
+            mock_reset();
+            hr = d3d12_rt_state_object_create(device, &p_desc, NULL, &parent);
+            CHECK(hr == S_OK && parent && parent->exports_count == 2,
+                    "BD-497 parent RTPSO with helper SharedCol must succeed (hr=%#x exports=%zu)",
+                    (unsigned)hr, parent ? parent->exports_count : 0);
+
+            if (parent)
+            {
+                D3D12_EXPORT_DESC is0_exp = { u"is0", NULL, D3D12_EXPORT_FLAG_NONE };
+                D3D12_DXIL_LIBRARY_DESC lib_is0 = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 1, &is0_exp };
+                D3D12_HIT_GROUP_DESC hg_delta = { u"hg_delta", D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE, NULL, u"cs0", u"is0" };
+                D3D12_STATE_SUBOBJECT d_subs[4] = {
+                    { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_sh },
+                    { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_is0 },
+                    { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_delta },
+                };
+                D3D12_STATE_OBJECT_DESC d_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 4, d_subs };
+
+                hr = d3d12_rt_state_object_add(device, &d_desc, parent, &child);
+                CHECK(hr == S_OK && child && child->exports_count == 3 && g_mock.last_library_count == 1,
+                        "BD-497 AddToStateObject re-importing helper SharedCol must succeed with 3 exports and 1 library (hr=%#x exports=%zu libs=%u)",
+                        (unsigned)hr, child ? child->exports_count : 0, g_mock.last_library_count);
+
+                if (child)
+                {
+                    ID3D12StateObjectProperties *p_props = NULL, *c_props = NULL;
+                    if (ID3D12StateObject_QueryInterface(&parent->ID3D12StateObject_iface,
+                            &IID_ID3D12StateObjectProperties, (void **)&p_props) == S_OK &&
+                            ID3D12StateObject_QueryInterface(&child->ID3D12StateObject_iface,
+                            &IID_ID3D12StateObjectProperties, (void **)&c_props) == S_OK)
+                    {
+                        void *p_rgs = ID3D12StateObjectProperties_GetShaderIdentifier(p_props, u"rgs_base");
+                        void *c_rgs = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"rgs_base");
+                        void *p_hg = ID3D12StateObjectProperties_GetShaderIdentifier(p_props, u"hg_parent");
+                        void *c_hg = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"hg_parent");
+                        void *c_new = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"hg_delta");
+                        CHECK(p_rgs && p_rgs == c_rgs, "BD-497 rgs_base identifier must be preserved verbatim");
+                        CHECK(p_hg && p_hg == c_hg, "BD-497 hg_parent identifier must be preserved verbatim");
+                        CHECK(c_new != NULL, "BD-497 new hg_delta (using parent cs0 + SharedCol helper) must resolve");
+                    }
+                    if (p_props) ID3D12StateObjectProperties_Release(p_props);
+                    if (c_props) ID3D12StateObjectProperties_Release(c_props);
+                    ID3D12StateObject_Release(&child->ID3D12StateObject_iface);
+                }
+                ID3D12StateObject_Release(&parent->ID3D12StateObject_iface);
+            }
+            ID3D12StateObject_Release(&shared_col->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 2. Compiled shader-bearing SharedCol (with ALLOW_EXTERNAL) imported by parent, then re-imported in
+     *    AddToStateObject alongside a new shader and a new hit group referencing SharedCol's cs0.
+     *    Must NOT duplicate exports or vk_libraries and MUST preserve parent shader identifiers verbatim. */
+    {
+        D3D12_EXPORT_DESC sh_exps[2] = {
+            { u"RayGen", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"NS::NsMiss", NULL, D3D12_EXPORT_FLAG_NONE },
+        };
+        D3D12_EXPORT_DESC h_exp = { u"ComputeRayOrigin1", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_EXPORT_DESC c_exp = { u"cs0", NULL, D3D12_EXPORT_FLAG_NONE };
+        D3D12_DXIL_LIBRARY_DESC lib_sh = { { rt_so_exports_fixture_code, sizeof(rt_so_exports_fixture_code) }, 2, sh_exps };
+        D3D12_DXIL_LIBRARY_DESC lib_h = { { rt_link_helpers_dxil, sizeof(rt_link_helpers_dxil) }, 1, &h_exp };
+        D3D12_DXIL_LIBRARY_DESC lib_c = { { rt_link_callers_dxil, sizeof(rt_link_callers_dxil) }, 1, &c_exp };
+        D3D12_STATE_SUBOBJECT sh_subs[6] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &ext_cfg },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_sh },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_h },
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_c },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+        };
+        D3D12_STATE_OBJECT_DESC sh_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 6, sh_subs };
+        struct d3d12_rt_state_object *shared_col = NULL, *parent = NULL, *child = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &sh_desc, NULL, &shared_col);
+        CHECK(hr == S_OK && shared_col && !shared_col->deferred_data && shared_col->exports_count == 2,
+                "BD-497 compiled shader-bearing SharedCol must succeed (hr=%#x exports=%zu)",
+                (unsigned)hr, shared_col ? shared_col->exports_count : 0);
+
+        if (shared_col)
+        {
+            D3D12_EXISTING_COLLECTION_DESC ec_sh = { &shared_col->ID3D12StateObject_iface, 0, NULL };
+            D3D12_STATE_SUBOBJECT p_subs[2] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_sh },
+            };
+            D3D12_STATE_OBJECT_DESC p_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 2, p_subs };
+
+            hr = d3d12_rt_state_object_create(device, &p_desc, NULL, &parent);
+            CHECK(hr == S_OK && parent && parent->exports_count == 2,
+                    "BD-497 parent importing compiled SharedCol must succeed with 2 exports (hr=%#x exports=%zu)",
+                    (unsigned)hr, parent ? parent->exports_count : 0);
+
+            if (parent)
+            {
+                D3D12_DXIL_LIBRARY_DESC lib_delta = { { rt_link_base_rgs_dxil, sizeof(rt_link_base_rgs_dxil) }, 0, NULL };
+                D3D12_HIT_GROUP_DESC hg_ext = { u"hg_reuses_shared_cs0", D3D12_HIT_GROUP_TYPE_TRIANGLES, NULL, u"cs0", NULL };
+                D3D12_STATE_SUBOBJECT d_subs[4] = {
+                    { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_sh },
+                    { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_delta },
+                    { D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &hg_ext },
+                };
+                D3D12_STATE_OBJECT_DESC d_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 4, d_subs };
+
+                hr = d3d12_rt_state_object_add(device, &d_desc, parent, &child);
+                CHECK(hr == S_OK && child && child->exports_count == 4 && g_mock.last_library_count == 1,
+                        "BD-497 AddToStateObject re-importing compiled SharedCol must have 4 exports (no dupes) and 1 library (hr=%#x exports=%zu libs=%u)",
+                        (unsigned)hr, child ? child->exports_count : 0, g_mock.last_library_count);
+
+                if (child)
+                {
+                    ID3D12StateObjectProperties *p_props = NULL, *c_props = NULL;
+                    if (ID3D12StateObject_QueryInterface(&parent->ID3D12StateObject_iface,
+                            &IID_ID3D12StateObjectProperties, (void **)&p_props) == S_OK &&
+                            ID3D12StateObject_QueryInterface(&child->ID3D12StateObject_iface,
+                            &IID_ID3D12StateObjectProperties, (void **)&c_props) == S_OK)
+                    {
+                        void *p_rg = ID3D12StateObjectProperties_GetShaderIdentifier(p_props, u"RayGen");
+                        void *c_rg = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"RayGen");
+                        void *p_ms = ID3D12StateObjectProperties_GetShaderIdentifier(p_props, u"NS::NsMiss");
+                        void *c_ms = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"NS::NsMiss");
+                        void *c_base = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"rgs_base");
+                        void *c_hg = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"hg_reuses_shared_cs0");
+                        CHECK(p_rg && p_rg == c_rg, "BD-497 compiled SharedCol RayGen identifier must be preserved verbatim");
+                        CHECK(p_ms && p_ms == c_ms, "BD-497 compiled SharedCol NS::NsMiss identifier must be preserved verbatim");
+                        CHECK(c_base != NULL, "BD-497 new rgs_base must resolve");
+                        CHECK(c_hg != NULL, "BD-497 new hit group referencing SharedCol cs0 must resolve");
+                    }
+                    if (p_props) ID3D12StateObjectProperties_Release(p_props);
+                    if (c_props) ID3D12StateObjectProperties_Release(c_props);
+                    ID3D12StateObject_Release(&child->ID3D12StateObject_iface);
+                }
+                ID3D12StateObject_Release(&parent->ID3D12StateObject_iface);
+            }
+            ID3D12StateObject_Release(&shared_col->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 3. Deferred shader-bearing SharedCol re-imported across chained AddToStateObject (parent -> child1 -> child2):
+     *    Must NOT recompile SharedCol shaders or shadow parent identifiers. */
+    {
+        D3D12_EXPORT_DESC sh_exps[2] = {
+            { u"RayGen", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"NS::NsMiss", NULL, D3D12_EXPORT_FLAG_NONE },
+        };
+        D3D12_DXIL_LIBRARY_DESC lib_sh = { { rt_so_exports_fixture_code, sizeof(rt_so_exports_fixture_code) }, 2, sh_exps };
+        D3D12_STATE_SUBOBJECT sh_subs[2] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_sh },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+        };
+        D3D12_STATE_OBJECT_DESC sh_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 2, sh_subs };
+        struct d3d12_rt_state_object *def_col = NULL, *parent = NULL, *child1 = NULL, *child2 = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &sh_desc, NULL, &def_col);
+        CHECK(hr == S_OK && def_col && def_col->deferred_data != NULL,
+                "BD-497 deferred shader-bearing SharedCol must defer (hr=%#x)", (unsigned)hr);
+
+        if (def_col)
+        {
+            D3D12_EXISTING_COLLECTION_DESC ec_def = { &def_col->ID3D12StateObject_iface, 0, NULL };
+            D3D12_STATE_SUBOBJECT p_subs[3] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_def },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+            };
+            D3D12_STATE_OBJECT_DESC p_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 3, p_subs };
+
+            hr = d3d12_rt_state_object_create(device, &p_desc, NULL, &parent);
+            CHECK(hr == S_OK && parent && parent->exports_count == 2,
+                    "BD-497 parent importing deferred SharedCol must succeed (hr=%#x exports=%zu)",
+                    (unsigned)hr, parent ? parent->exports_count : 0);
+
+            if (parent)
+            {
+                D3D12_EXPORT_DESC c1_exp = { u"rgs_c1", u"rgs_base", D3D12_EXPORT_FLAG_NONE };
+                D3D12_DXIL_LIBRARY_DESC lib_c1 = { { rt_link_base_rgs_dxil, sizeof(rt_link_base_rgs_dxil) }, 1, &c1_exp };
+                D3D12_STATE_SUBOBJECT d1_subs[3] = {
+                    { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_def },
+                    { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_c1 },
+                };
+                D3D12_STATE_OBJECT_DESC d1_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 3, d1_subs };
+
+                hr = d3d12_rt_state_object_add(device, &d1_desc, parent, &child1);
+                CHECK(hr == S_OK && child1 && child1->exports_count == 3 && g_mock.last_library_count == 1,
+                        "BD-497 AddToStateObject child1 re-importing deferred SharedCol must have 3 exports (hr=%#x exports=%zu libs=%u)",
+                        (unsigned)hr, child1 ? child1->exports_count : 0, g_mock.last_library_count);
+
+                if (child1)
+                {
+                    D3D12_EXPORT_DESC c2_exp = { u"rgs_c2", u"rgs_base", D3D12_EXPORT_FLAG_NONE };
+                    D3D12_DXIL_LIBRARY_DESC lib_c2 = { { rt_link_base_rgs_dxil, sizeof(rt_link_base_rgs_dxil) }, 1, &c2_exp };
+                    D3D12_STATE_SUBOBJECT d2_subs[3] = {
+                        { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                        { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_def },
+                        { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_c2 },
+                    };
+                    D3D12_STATE_OBJECT_DESC d2_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 3, d2_subs };
+
+                    hr = d3d12_rt_state_object_add(device, &d2_desc, child1, &child2);
+                    CHECK(hr == S_OK && child2 && child2->exports_count == 4 && g_mock.last_library_count == 1,
+                            "BD-497 chained AddToStateObject child2 re-importing deferred SharedCol must have 4 exports (hr=%#x exports=%zu libs=%u)",
+                            (unsigned)hr, child2 ? child2->exports_count : 0, g_mock.last_library_count);
+
+                    if (child2)
+                    {
+                        ID3D12StateObjectProperties *p_props = NULL, *c2_props = NULL;
+                        if (ID3D12StateObject_QueryInterface(&parent->ID3D12StateObject_iface,
+                                &IID_ID3D12StateObjectProperties, (void **)&p_props) == S_OK &&
+                                ID3D12StateObject_QueryInterface(&child2->ID3D12StateObject_iface,
+                                &IID_ID3D12StateObjectProperties, (void **)&c2_props) == S_OK)
+                        {
+                            void *p_rg = ID3D12StateObjectProperties_GetShaderIdentifier(p_props, u"RayGen");
+                            void *c2_rg = ID3D12StateObjectProperties_GetShaderIdentifier(c2_props, u"RayGen");
+                            CHECK(p_rg && p_rg == c2_rg,
+                                    "BD-497 deferred SharedCol RayGen identifier must stay invariant across chained AddToStateObject (%p vs %p)",
+                                    p_rg, c2_rg);
+                            CHECK(ID3D12StateObjectProperties_GetShaderIdentifier(c2_props, u"rgs_c1") != NULL,
+                                    "BD-497 rgs_c1 must resolve in child2");
+                            CHECK(ID3D12StateObjectProperties_GetShaderIdentifier(c2_props, u"rgs_c2") != NULL,
+                                    "BD-497 rgs_c2 must resolve in child2");
+                        }
+                        if (p_props) ID3D12StateObjectProperties_Release(p_props);
+                        if (c2_props) ID3D12StateObjectProperties_Release(c2_props);
+                        ID3D12StateObject_Release(&child2->ID3D12StateObject_iface);
+                    }
+                    ID3D12StateObject_Release(&child1->ID3D12StateObject_iface);
+                }
+                ID3D12StateObject_Release(&parent->ID3D12StateObject_iface);
+            }
+            ID3D12StateObject_Release(&def_col->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 4. Subset pExports exact match and partial overlap in AddToStateObject. */
+    {
+        D3D12_EXPORT_DESC sh_exps[2] = {
+            { u"RayGen", NULL, D3D12_EXPORT_FLAG_NONE },
+            { u"NS::NsMiss", NULL, D3D12_EXPORT_FLAG_NONE },
+        };
+        D3D12_DXIL_LIBRARY_DESC lib_sh = { { rt_so_exports_fixture_code, sizeof(rt_so_exports_fixture_code) }, 2, sh_exps };
+        D3D12_STATE_SUBOBJECT sh_subs[3] = {
+            { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_sh },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+            { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+        };
+        D3D12_STATE_OBJECT_DESC sh_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 3, sh_subs };
+        struct d3d12_rt_state_object *col = NULL, *parent = NULL, *child_same = NULL, *child_overlap = NULL;
+        HRESULT hr;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &sh_desc, NULL, &col);
+        CHECK(hr == S_OK && col != NULL, "BD-497 subset SharedCol creation (hr=%#x)", (unsigned)hr);
+
+        if (col)
+        {
+            D3D12_EXPORT_DESC sub1[1] = { { u"RayGen", NULL, D3D12_EXPORT_FLAG_NONE } };
+            D3D12_EXISTING_COLLECTION_DESC ec_sub1 = { &col->ID3D12StateObject_iface, 1, sub1 };
+            D3D12_EXISTING_COLLECTION_DESC ec_sub2 = { &col->ID3D12StateObject_iface, 2, sh_exps };
+            D3D12_STATE_SUBOBJECT p_subs[2] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_sub1 },
+            };
+            D3D12_STATE_OBJECT_DESC p_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 2, p_subs };
+
+            hr = d3d12_rt_state_object_create(device, &p_desc, NULL, &parent);
+            CHECK(hr == S_OK && parent && parent->exports_count == 1,
+                    "BD-497 parent with subset export must have 1 export (hr=%#x)", (unsigned)hr);
+
+            if (parent)
+            {
+                D3D12_STATE_SUBOBJECT d_same_subs[2] = {
+                    { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_sub1 },
+                };
+                D3D12_STATE_OBJECT_DESC d_same_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 2, d_same_subs };
+                D3D12_STATE_SUBOBJECT d_ov_subs[2] = {
+                    { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_sub2 },
+                };
+                D3D12_STATE_OBJECT_DESC d_ov_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 2, d_ov_subs };
+
+                hr = d3d12_rt_state_object_add(device, &d_same_desc, parent, &child_same);
+                CHECK(hr == S_OK && child_same && child_same->exports_count == 1 && g_mock.last_library_count == 1,
+                        "BD-497 AddToStateObject with identical subset pExports must have 1 export and 1 library (hr=%#x exports=%zu libs=%u)",
+                        (unsigned)hr, child_same ? child_same->exports_count : 0, g_mock.last_library_count);
+                if (child_same)
+                    ID3D12StateObject_Release(&child_same->ID3D12StateObject_iface);
+
+                hr = d3d12_rt_state_object_add(device, &d_ov_desc, parent, &child_overlap);
+                CHECK(hr == S_OK && child_overlap && child_overlap->exports_count == 2,
+                        "BD-497 AddToStateObject with overlapping subset pExports must emit 2 unique exports (hr=%#x exports=%zu)",
+                        (unsigned)hr, child_overlap ? child_overlap->exports_count : 0);
+                if (child_overlap)
+                {
+                    ID3D12StateObjectProperties *p_props = NULL, *c_props = NULL;
+                    if (ID3D12StateObject_QueryInterface(&parent->ID3D12StateObject_iface,
+                            &IID_ID3D12StateObjectProperties, (void **)&p_props) == S_OK &&
+                            ID3D12StateObject_QueryInterface(&child_overlap->ID3D12StateObject_iface,
+                            &IID_ID3D12StateObjectProperties, (void **)&c_props) == S_OK)
+                    {
+                        void *p_rg = ID3D12StateObjectProperties_GetShaderIdentifier(p_props, u"RayGen");
+                        void *c_rg = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"RayGen");
+                        void *c_ms = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"NS::NsMiss");
+                        CHECK(p_rg && p_rg == c_rg, "BD-497 overlapping subset must preserve parent RayGen identifier");
+                        CHECK(c_ms != NULL, "BD-497 overlapping subset must add NS::NsMiss");
+                    }
+                    if (p_props) ID3D12StateObjectProperties_Release(p_props);
+                    if (c_props) ID3D12StateObjectProperties_Release(c_props);
+                    ID3D12StateObject_Release(&child_overlap->ID3D12StateObject_iface);
+                }
+
+                /* Widening: parent imported subset { RayGen }, AddToStateObject imports full collection (NumExports=0). */
+                {
+                    D3D12_EXISTING_COLLECTION_DESC ec_full = { &col->ID3D12StateObject_iface, 0, NULL };
+                    D3D12_STATE_SUBOBJECT d_wide_subs[2] = {
+                        { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                        { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_full },
+                    };
+                    D3D12_STATE_OBJECT_DESC d_wide_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 2, d_wide_subs };
+                    struct d3d12_rt_state_object *child_wide = NULL;
+
+                    hr = d3d12_rt_state_object_add(device, &d_wide_desc, parent, &child_wide);
+                    CHECK(hr == S_OK && child_wide && child_wide->exports_count == 2,
+                            "BD-497 AddToStateObject widening subset to NumExports=0 must emit 2 unique exports (hr=%#x exports=%zu)",
+                            (unsigned)hr, child_wide ? child_wide->exports_count : 0);
+                    if (child_wide)
+                    {
+                        ID3D12StateObjectProperties *p_props = NULL, *c_props = NULL;
+                        if (ID3D12StateObject_QueryInterface(&parent->ID3D12StateObject_iface,
+                                &IID_ID3D12StateObjectProperties, (void **)&p_props) == S_OK &&
+                                ID3D12StateObject_QueryInterface(&child_wide->ID3D12StateObject_iface,
+                                &IID_ID3D12StateObjectProperties, (void **)&c_props) == S_OK)
+                        {
+                            void *p_rg = ID3D12StateObjectProperties_GetShaderIdentifier(p_props, u"RayGen");
+                            void *c_rg = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"RayGen");
+                            void *c_ms = ID3D12StateObjectProperties_GetShaderIdentifier(c_props, u"NS::NsMiss");
+                            CHECK(p_rg && p_rg == c_rg, "BD-497 widening must preserve parent RayGen identifier");
+                            CHECK(c_ms != NULL, "BD-497 widening must add NS::NsMiss");
+                        }
+                        if (p_props) ID3D12StateObjectProperties_Release(p_props);
+                        if (c_props) ID3D12StateObjectProperties_Release(c_props);
+                        ID3D12StateObject_Release(&child_wide->ID3D12StateObject_iface);
+                    }
+                }
+                ID3D12StateObject_Release(&parent->ID3D12StateObject_iface);
+            }
+            ID3D12StateObject_Release(&col->ID3D12StateObject_iface);
+        }
+    }
+
+    /* 5. Associations-only SharedCol (GLOBAL_ROOT_SIGNATURE with ALLOW_EXTERNAL) re-imported in AddToStateObject. */
+    {
+        struct d3d12_root_signature global_rs;
+        D3D12_GLOBAL_ROOT_SIGNATURE grs_desc;
+        D3D12_STATE_SUBOBJECT assoc_subs[2];
+        D3D12_STATE_OBJECT_DESC assoc_desc = { D3D12_STATE_OBJECT_TYPE_COLLECTION, 2, assoc_subs };
+        struct d3d12_rt_state_object *assoc_col = NULL, *parent = NULL, *child = NULL;
+        HRESULT hr;
+
+        init_mock_rs(&global_rs, device, 0x7777u, NULL, 0, NULL, 0, NULL, 0);
+        grs_desc.pGlobalRootSignature = &global_rs.ID3D12RootSignature_iface;
+        assoc_subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+        assoc_subs[0].pDesc = &ext_cfg;
+        assoc_subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        assoc_subs[1].pDesc = &grs_desc;
+
+        mock_reset();
+        hr = d3d12_rt_state_object_create(device, &assoc_desc, NULL, &assoc_col);
+        CHECK(hr == S_OK && assoc_col && assoc_col->deferred_data != NULL,
+                "BD-497 associations-only SharedCol creation (hr=%#x)", (unsigned)hr);
+
+        if (assoc_col)
+        {
+            D3D12_EXISTING_COLLECTION_DESC ec_assoc = { &assoc_col->ID3D12StateObject_iface, 0, NULL };
+            D3D12_DXIL_LIBRARY_DESC lib_base = { { rt_link_base_rgs_dxil, sizeof(rt_link_base_rgs_dxil) }, 0, NULL };
+            D3D12_STATE_SUBOBJECT p_subs[5] = {
+                { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_assoc },
+                { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_base },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &scfg },
+                { D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pcfg },
+            };
+            D3D12_STATE_OBJECT_DESC p_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 5, p_subs };
+
+            hr = d3d12_rt_state_object_create(device, &p_desc, NULL, &parent);
+            CHECK(hr == S_OK && parent && parent->exports_count == 1,
+                    "BD-497 parent with associations-only SharedCol must succeed (hr=%#x)", (unsigned)hr);
+
+            if (parent)
+            {
+                D3D12_EXPORT_DESC d_exp = { u"rgs_assoc_delta", u"rgs_base", D3D12_EXPORT_FLAG_NONE };
+                D3D12_DXIL_LIBRARY_DESC lib_d = { { rt_link_base_rgs_dxil, sizeof(rt_link_base_rgs_dxil) }, 1, &d_exp };
+                D3D12_STATE_SUBOBJECT d_subs[3] = {
+                    { D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG, &add_cfg },
+                    { D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &ec_assoc },
+                    { D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &lib_d },
+                };
+                D3D12_STATE_OBJECT_DESC d_desc = { D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 3, d_subs };
+
+                hr = d3d12_rt_state_object_add(device, &d_desc, parent, &child);
+                CHECK(hr == S_OK && child && child->exports_count == 2 && g_mock.last_library_count == 1,
+                        "BD-497 AddToStateObject re-importing associations-only SharedCol must succeed (hr=%#x exports=%zu libs=%u)",
+                        (unsigned)hr, child ? child->exports_count : 0, g_mock.last_library_count);
+                if (child)
+                    ID3D12StateObject_Release(&child->ID3D12StateObject_iface);
+                ID3D12StateObject_Release(&parent->ID3D12StateObject_iface);
+            }
+            ID3D12StateObject_Release(&assoc_col->ID3D12StateObject_iface);
+        }
+    }
+
+    destroy_mock_device(device);
+}
+
 int main(void)
 {
     test_null_guards();
@@ -2006,6 +2720,8 @@ int main(void)
     test_collection_shader_config_optional_pipeline_config_and_rename();
     test_dxil_library_exports_overloads_mangling_and_helpers();
     test_cross_library_function_linking();
+    test_partial_compile_allow_both_flags();
+    test_add_to_state_object_reimport_collection();
 
     if (failures)
     {
@@ -2013,6 +2729,6 @@ int main(void)
         return 1;
     }
 
-    printf("rt_so_test: PASS (BD-496/BD-497 NULL guards, optional configs, deferral, multi-rename, hit-group closure, compiled find_entry, cross-library DXIL function linking).\n");
+    printf("rt_so_test: PASS (BD-496/BD-497 NULL guards, optional configs, deferral, multi-rename, hit-group closure, compiled find_entry, cross-library DXIL function linking, partial compile ALLOW_LOCAL|ALLOW_EXTERNAL, AddToStateObject duplicate collection dedup).\n");
     return 0;
 }
