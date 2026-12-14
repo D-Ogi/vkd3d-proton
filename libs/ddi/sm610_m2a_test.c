@@ -197,6 +197,29 @@ static void test_sm610_caps_derivation(void)
             "UAVOfDepthStencil hr=%#x sup=%d inter=%d",
             (unsigned)hr, uav_ds.UAVOfDepthStencilSupported, uav_ds.D32S8Interleaved);
 
+    /* NULL device / feature_data / caps pointers must return E_INVALIDARG cleanly. */
+    {
+        int dummy_caps = 0;
+
+        CHECK(d3d12_device_check_feature_support(NULL, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)) == E_INVALIDARG,
+                "NULL device in CheckFeatureSupport");
+        CHECK(d3d12_device_check_feature_support(device, D3D12_FEATURE_SHADER_MODEL, NULL, sizeof(sm)) == E_INVALIDARG,
+                "NULL feature_data for SHADER_MODEL");
+        CHECK(d3d12_device_check_feature_support(device, D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS, NULL, sizeof(vgs)) == E_INVALIDARG,
+                "NULL feature_data for VARIABLE_GROUPSHARED_LIMITS");
+        CHECK(d3d12_device_check_feature_support(device, D3D12_FEATURE_DEBUG_BREAK, NULL, sizeof(dbg)) == E_INVALIDARG,
+                "NULL feature_data for DEBUG_BREAK");
+        CHECK(d3d12_device_check_feature_support(device, D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, NULL, sizeof(linalg)) == E_INVALIDARG,
+                "NULL feature_data for LINEAR_ALGEBRA_SUPPORT");
+        CHECK(d3d12_device_check_feature_support(device, D3D12_FEATURE_UAV_OF_DEPTH_STENCIL, NULL, sizeof(uav_ds)) == E_INVALIDARG,
+                "NULL feature_data for UAV_OF_DEPTH_STENCIL");
+        CHECK(vkd3d_adapter_caps_check_feature_support(NULL, D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)) == E_INVALIDARG,
+                "NULL caps in vkd3d_adapter_caps_check_feature_support");
+        CHECK(vkd3d_adapter_caps_check_feature_support((struct vkd3d_adapter_caps *)&dummy_caps,
+                D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS, NULL, sizeof(vgs)) == E_INVALIDARG,
+                "NULL feature_data in vkd3d_adapter_caps_check_feature_support");
+    }
+
     /* Invalid payload sizes must return E_INVALIDARG. */
     CHECK(d3d12_device_check_feature_support(device, D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS, &vgs, 4) == E_INVALIDARG,
             "bad size for VARIABLE_GROUPSHARED_LIMITS");
@@ -233,8 +256,25 @@ static void test_sm610_caps_derivation(void)
             "SM 6.9 var groupshared must be zero");
     CHECK(d3d12_device_get_max_group_shared_memory_bytes(device, VK_SHADER_STAGE_COMPUTE_BIT) == 32768u,
             "SM 6.9 CS limit must clamp to 32768");
+    CHECK(d3d12_device_get_max_group_shared_memory_bytes(device, VK_SHADER_STAGE_TASK_BIT_EXT) == 32768u,
+            "SM 6.9 AS limit must clamp to 32768");
     CHECK(d3d12_device_get_max_group_shared_memory_bytes(device, VK_SHADER_STAGE_MESH_BIT_EXT) == 28672u,
             "SM 6.9 MS limit must clamp to 28672");
+
+    /* Case 3b: Unaligned LDS hardware limits must truncate down to 4-byte alignment (& ~3u). */
+    init_mock_sm69_device(device, true, false, true, 65539u, 65537u, 28675u);
+    init_all_sm610_caps(device);
+    CHECK(device->d3d12_caps.variable_groupshared_limits.MaxGroupSharedMemoryPerGroupCS == 65536u &&
+            device->d3d12_caps.variable_groupshared_limits.MaxGroupSharedMemoryPerGroupAS == 65536u &&
+            device->d3d12_caps.variable_groupshared_limits.MaxGroupSharedMemoryPerGroupMS == 28672u,
+            "unaligned LDS truncation CS=%u AS=%u MS=%u",
+            device->d3d12_caps.variable_groupshared_limits.MaxGroupSharedMemoryPerGroupCS,
+            device->d3d12_caps.variable_groupshared_limits.MaxGroupSharedMemoryPerGroupAS,
+            device->d3d12_caps.variable_groupshared_limits.MaxGroupSharedMemoryPerGroupMS);
+    CHECK(d3d12_device_get_max_group_shared_memory_bytes(device, VK_SHADER_STAGE_COMPUTE_BIT) == 65536u &&
+            d3d12_device_get_max_group_shared_memory_bytes(device, VK_SHADER_STAGE_TASK_BIT_EXT) == 65536u &&
+            d3d12_device_get_max_group_shared_memory_bytes(device, VK_SHADER_STAGE_MESH_BIT_EXT) == 28672u,
+            "unaligned get_max_group_shared_memory_bytes truncation");
 
     /* Case 4: SM 6.10 GPU without mesh shaders -> CS populated, AS/MS zero. */
     init_mock_sm69_device(device, true, false, false, 65536u, 65536u, 28672u);
@@ -331,6 +371,181 @@ static void test_debug_break_flag_helpers(void)
             &behavior), "SO conflicting debug break flags must fail");
 }
 
+static VkResult VKAPI_CALL mock_vkCreatePipelineLayout(VkDevice device,
+        const VkPipelineLayoutCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator,
+        VkPipelineLayout *pPipelineLayout)
+{
+    static uintptr_t next_layout = 0x100u;
+    (void)device;
+    (void)pCreateInfo;
+    (void)pAllocator;
+    *pPipelineLayout = (VkPipelineLayout)(next_layout++);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_vkDestroyPipelineLayout(VkDevice device, VkPipelineLayout layout,
+        const VkAllocationCallbacks *pAllocator)
+{
+    (void)device;
+    (void)layout;
+    (void)pAllocator;
+}
+
+static VkResult VKAPI_CALL mock_vkCreateDescriptorSetLayout(VkDevice device,
+        const VkDescriptorSetLayoutCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator,
+        VkDescriptorSetLayout *pSetLayout)
+{
+    static uintptr_t next_dsl = 0x200u;
+    (void)device;
+    (void)pCreateInfo;
+    (void)pAllocator;
+    *pSetLayout = (VkDescriptorSetLayout)(next_dsl++);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_vkDestroyDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout layout,
+        const VkAllocationCallbacks *pAllocator)
+{
+    (void)device;
+    (void)layout;
+    (void)pAllocator;
+}
+
+static VkResult VKAPI_CALL mock_vkCreateRayTracingPipelinesKHR(VkDevice device,
+        VkDeferredOperationKHR deferredOp, VkPipelineCache cache,
+        uint32_t createInfoCount, const VkRayTracingPipelineCreateInfoKHR *pCreateInfos,
+        const VkAllocationCallbacks *pAllocator, VkPipeline *pPipelines)
+{
+    static uintptr_t next_pipeline = 0x300u;
+    uint32_t i;
+    (void)device;
+    (void)deferredOp;
+    (void)cache;
+    (void)pCreateInfos;
+    (void)pAllocator;
+    for (i = 0; i < createInfoCount; i++)
+        pPipelines[i] = (VkPipeline)(next_pipeline++);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_vkDestroyPipeline(VkDevice device, VkPipeline pipeline,
+        const VkAllocationCallbacks *pAllocator)
+{
+    (void)device;
+    (void)pipeline;
+    (void)pAllocator;
+}
+
+static void test_conflicting_debug_break_rejections(void)
+{
+    D3D12_STATE_OBJECT_CONFIG cfg_single_conflict;
+    D3D12_STATE_OBJECT_CONFIG cfg_part1, cfg_part2;
+    D3D12_STATE_OBJECT_CONFIG cfg_valid_local;
+    D3D12_STATE_SUBOBJECT subs[2];
+    D3D12_STATE_OBJECT_DESC so_desc;
+    struct d3d12_rt_state_object *rt_obj = NULL;
+    struct d3d12_partial_graphics_library part;
+    struct d3d12_partial_graphics_library *parts[1];
+    struct d3d12_pipeline_state part_source;
+    struct d3d12_pipeline_state *linked_pso = NULL;
+    struct d3d12_pipeline_state_desc pso_desc;
+    struct d3d12_device *device;
+    int dummy_rs = 0;
+    HRESULT hr;
+
+    device = vkd3d_calloc(1, sizeof(*device));
+    CHECK(device != NULL, "alloc device");
+    if (!device)
+        return;
+
+    init_mock_sm69_device(device, true, false, true, 65536u, 65536u, 28672u);
+    device->refcount = 1;
+    device->vk_device = (VkDevice)(uintptr_t)0xCAFEu;
+    device->device_info.properties2.properties.limits.maxPushConstantsSize = 256;
+    device->device_info.properties2.properties.limits.maxBoundDescriptorSets = 8;
+    device->vk_info.device_limits.maxPushConstantsSize = 256;
+    device->vk_info.device_limits.maxBoundDescriptorSets = 8;
+    device->device_info.push_descriptor_properties.maxPushDescriptors = 32;
+    device->device_info.ray_tracing_pipeline_properties.maxRayRecursionDepth = 31;
+    device->device_info.ray_tracing_pipeline_properties.shaderGroupHandleSize = 32;
+    device->device_info.pipeline_library_group_handles_features.pipelineLibraryGroupHandles = VK_TRUE;
+    device->vk_procs.vkCreatePipelineLayout = mock_vkCreatePipelineLayout;
+    device->vk_procs.vkDestroyPipelineLayout = mock_vkDestroyPipelineLayout;
+    device->vk_procs.vkCreateDescriptorSetLayout = mock_vkCreateDescriptorSetLayout;
+    device->vk_procs.vkDestroyDescriptorSetLayout = mock_vkDestroyDescriptorSetLayout;
+    device->vk_procs.vkCreateRayTracingPipelinesKHR = mock_vkCreateRayTracingPipelinesKHR;
+    device->vk_procs.vkDestroyPipeline = mock_vkDestroyPipeline;
+
+    /* 1a. ALLOW_LOCAL collection with conflicting DebugBreak flags in one subobject must fail (never defer to S_OK). */
+    cfg_single_conflict.Flags = D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS |
+            D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_ALWAYS_BREAK |
+            D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_FORCE_NOP;
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+    subs[0].pDesc = &cfg_single_conflict;
+    so_desc.Type = D3D12_STATE_OBJECT_TYPE_COLLECTION;
+    so_desc.NumSubobjects = 1;
+    so_desc.pSubobjects = subs;
+
+    rt_obj = NULL;
+    hr = d3d12_rt_state_object_create(device, &so_desc, NULL, &rt_obj);
+    CHECK(hr == E_INVALIDARG && !rt_obj,
+            "ALLOW_LOCAL collection with conflicting DebugBreak flags must fail E_INVALIDARG, got hr=%#x obj=%p",
+            (unsigned)hr, (void *)rt_obj);
+    if (rt_obj)
+        ID3D12StateObject_Release(&rt_obj->ID3D12StateObject_iface);
+
+    /* 1b. ALLOW_LOCAL collection with ALWAYS_BREAK in subobject 0 and FORCE_NOP in subobject 1 must fail. */
+    cfg_part1.Flags = D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS |
+            D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_ALWAYS_BREAK;
+    cfg_part2.Flags = D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_FORCE_NOP;
+    subs[0].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+    subs[0].pDesc = &cfg_part1;
+    subs[1].Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+    subs[1].pDesc = &cfg_part2;
+    so_desc.NumSubobjects = 2;
+
+    rt_obj = NULL;
+    hr = d3d12_rt_state_object_create(device, &so_desc, NULL, &rt_obj);
+    CHECK(hr == E_INVALIDARG && !rt_obj,
+            "ALLOW_LOCAL collection with split conflicting DebugBreak flags must fail E_INVALIDARG, got hr=%#x obj=%p",
+            (unsigned)hr, (void *)rt_obj);
+    if (rt_obj)
+        ID3D12StateObject_Release(&rt_obj->ID3D12StateObject_iface);
+
+    /* 1c. ALLOW_LOCAL collection with a single valid DebugBreak flag must succeed cleanly. */
+    cfg_valid_local.Flags = D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS |
+            D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_ALWAYS_BREAK;
+    subs[0].pDesc = &cfg_valid_local;
+    so_desc.NumSubobjects = 1;
+
+    rt_obj = NULL;
+    hr = d3d12_rt_state_object_create(device, &so_desc, NULL, &rt_obj);
+    CHECK(hr == S_OK && rt_obj != NULL,
+            "ALLOW_LOCAL collection with ALWAYS_BREAK must succeed, got hr=%#x", (unsigned)hr);
+    if (rt_obj)
+        ID3D12StateObject_Release(&rt_obj->ID3D12StateObject_iface);
+
+    /* 2. Linked PGP pipeline with conflicting DebugBreak flags must fail E_INVALIDARG before allocation. */
+    memset(&part_source, 0, sizeof(part_source));
+    part_source.device = device;
+    memset(&part, 0, sizeof(part));
+    part.source = &part_source;
+    parts[0] = &part;
+
+    memset(&pso_desc, 0, sizeof(pso_desc));
+    pso_desc.root_signature = (ID3D12RootSignature *)&dummy_rs;
+    pso_desc.flags = D3D12_PIPELINE_STATE_FLAG_DEBUG_BREAK_ALWAYS_BREAK |
+            D3D12_PIPELINE_STATE_FLAG_DEBUG_BREAK_FORCE_NOP;
+
+    linked_pso = NULL;
+    hr = d3d12_partial_graphics_pipeline_create(device, &pso_desc, parts, 1, false, &linked_pso);
+    CHECK(hr == E_INVALIDARG && !linked_pso,
+            "Linked PGP pipeline with conflicting DebugBreak flags must return E_INVALIDARG, got hr=%#x",
+            (unsigned)hr);
+
+    vkd3d_free(device);
+}
+
 static bool spirv_contains_string_op(const struct vkd3d_shader_code *spirv, SpvOp target_op,
         unsigned int string_word_offset, const char *needle)
 {
@@ -418,7 +633,6 @@ static void test_dxil_debug_break_and_groupshared(void)
     (void)cs_var_groupshared_misaligned_dxil;
     (void)cs_var_groupshared_bad_type_dxil;
     (void)cs_var_groupshared_overflow_dxil;
-    (void)lib_rt_hit_pos_cluster_dxil;
     (void)lib_hitobject_pos_cluster_dxil;
     (void)cs_linalg_refuse_dxil;
 
@@ -540,6 +754,55 @@ static void test_dxil_debug_break_and_groupshared(void)
         }
         vkd3d_shader_free_shader_code(&spirv);
     }
+
+    /* 4. RT library export (ClosestHitMain / AnyHitMain) via vkd3d_shader_compile_dxil_export:
+     *    covers SpvCapabilityRayTracingPositionFetchKHR extraction and per-stage meta gating. */
+    {
+        static const char *const rt_exports[2] = { "ClosestHitMain", "AnyHitMain" };
+        static const VkShaderStageFlagBits rt_stages[2] = {
+            VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+            VK_SHADER_STAGE_ANY_HIT_BIT_KHR,
+        };
+        struct vkd3d_shader_interface_local_info local_info;
+        unsigned int i;
+
+        memset(&local_info, 0, sizeof(local_info));
+        init_compile_env(&iface, bindings, &args);
+        iface.stage = VK_SHADER_STAGE_ALL;
+        dxbc.code = lib_rt_hit_pos_cluster_dxil;
+        dxbc.size = sizeof(lib_rt_hit_pos_cluster_dxil);
+
+        for (i = 0; i < 2; i++)
+        {
+            memset(&spirv, 0, sizeof(spirv));
+            ret = vkd3d_shader_compile_dxil_export(&dxbc, rt_exports[i], rt_exports[i],
+                    &spirv, NULL, &iface, &local_info, &args);
+            CHECK(ret == VKD3D_OK && spirv.code && spirv.size,
+                    "RT export %s compile failed (%d)", rt_exports[i], ret);
+            if (ret == VKD3D_OK)
+            {
+                CHECK(spirv_contains_string_op(&spirv, SpvOpExtension, 1, "SPV_KHR_ray_tracing_position_fetch"),
+                        "RT export %s must emit SPV_KHR_ray_tracing_position_fetch", rt_exports[i]);
+                CHECK((spirv.meta.flags & VKD3D_SHADER_META_FLAG_USES_RAY_TRACING_POSITION_FETCH) != 0,
+                        "RT export %s must set USES_RAY_TRACING_POSITION_FETCH", rt_exports[i]);
+
+                device = vkd3d_calloc(1, sizeof(*device));
+                if (device)
+                {
+                    init_mock_sm69_device(device, true, false, true, 65536u, 65536u, 28672u);
+                    init_all_sm610_caps(device);
+                    CHECK(d3d12_device_validate_shader_meta_for_stage(device, rt_stages[i], &spirv.meta),
+                            "RT export %s meta must pass with rayTracingPositionFetch=TRUE", rt_exports[i]);
+
+                    device->device_info.ray_tracing_position_fetch_features.rayTracingPositionFetch = VK_FALSE;
+                    CHECK(!d3d12_device_validate_shader_meta_for_stage(device, rt_stages[i], &spirv.meta),
+                            "RT export %s meta must fail with rayTracingPositionFetch=FALSE", rt_exports[i]);
+                    vkd3d_free(device);
+                }
+                vkd3d_shader_free_shader_code(&spirv);
+            }
+        }
+    }
 }
 
 int main(void)
@@ -548,6 +811,7 @@ int main(void)
     test_sm610_caps_derivation();
     test_blas_position_fetch_flag();
     test_debug_break_flag_helpers();
+    test_conflicting_debug_break_rejections();
     test_dxil_debug_break_and_groupshared();
 
     if (failures)

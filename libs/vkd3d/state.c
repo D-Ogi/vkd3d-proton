@@ -8581,6 +8581,7 @@ HRESULT d3d12_partial_graphics_pipeline_create(struct d3d12_device *device,
         bool optimize, struct d3d12_pipeline_state **out)
 {
     struct d3d12_cached_pipeline_state empty_cache = {0};
+    enum vkd3d_shader_debug_break_behavior debug_break_behavior;
     const struct vkd3d_vk_device_procs *vk_procs;
     struct d3d12_pipeline_state *state;
     unsigned int i, j, k;
@@ -8592,11 +8593,17 @@ HRESULT d3d12_partial_graphics_pipeline_create(struct d3d12_device *device,
     if (!device || !desc || !desc->root_signature || !parts || !count || count > 4 ||
             desc->cs.BytecodeLength || desc->cached_pso.blob.CachedBlobSizeInBytes)
         return E_INVALIDARG;
+    if (!vkd3d_debug_break_behavior_from_pso_flags(desc->flags, &debug_break_behavior))
+    {
+        WARN("Conflicting debug break pipeline state flags %#x.\n", desc->flags);
+        return E_INVALIDARG;
+    }
     for (i = 0; i < count; ++i)
         if (!parts[i] || !parts[i]->source || parts[i]->source->device != device)
             return E_INVALIDARG;
     if (!(state = vkd3d_calloc(1, sizeof(*state))))
         return E_OUTOFMEMORY;
+    state->debug_break_behavior = debug_break_behavior;
     if (rwlock_init(&state->lock))
     {
         vkd3d_free(state);

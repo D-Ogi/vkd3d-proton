@@ -2019,6 +2019,11 @@ static HRESULT d3d12_wg_state_object_parse_subobjects(
 
         switch (data->subobjects[i].kind)
         {
+            case VKD3D_SHADER_SUBOBJECT_KIND_STATE_OBJECT_CONFIG:
+                obj.Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+                obj.pDesc = &data->subobjects[i].data.object_config;
+                break;
+
             case VKD3D_SHADER_SUBOBJECT_KIND_GLOBAL_ROOT_SIGNATURE:
             case VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE:
                 /* No DXBC header here, just raw root signature binary. */
@@ -4110,8 +4115,8 @@ static HRESULT d3d12_wg_state_object_convert_entry_point(
     struct vkd3d_shader_descriptor_binding push_ubo_binding;
     struct vkd3d_shader_compile_arguments compile_args;
     struct vkd3d_shader_code dxil, spirv;
-
     HRESULT hr;
+    int ret;
 
     memset(&compile_args, 0, sizeof(compile_args));
     compile_args.target_extensions = object->device->vk_info.shader_extensions;
@@ -4246,13 +4251,13 @@ static HRESULT d3d12_wg_state_object_convert_entry_point(
     dxil.code = data->dxil_libraries[entry->identifier]->DXILLibrary.pShaderBytecode;
     dxil.size = data->dxil_libraries[entry->identifier]->DXILLibrary.BytecodeLength;
 
-    if (vkd3d_shader_compile_dxil_export(&dxil, entry->real_entry_point, entry->debug_entry_point,
+    if ((ret = vkd3d_shader_compile_dxil_export(&dxil, entry->real_entry_point, entry->debug_entry_point,
             &spirv, NULL,
-            &shader_interface_info, &shader_interface_local_info, &compile_args) != VKD3D_OK)
+            &shader_interface_info, &shader_interface_local_info, &compile_args)) != VKD3D_OK)
     {
-        ERR("Failed to convert DXIL export: %s (%s)\n",
-                entry->real_entry_point, entry->debug_entry_point);
-        return E_OUTOFMEMORY;
+        ERR("Failed to convert DXIL export: %s (%s), ret %d\n",
+                entry->real_entry_point, entry->debug_entry_point, ret);
+        return hresult_from_vkd3d_result(ret);
     }
 
     if (!d3d12_device_validate_shader_meta_for_stage(object->device, VK_SHADER_STAGE_COMPUTE_BIT, &spirv.meta))

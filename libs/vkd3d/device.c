@@ -4989,6 +4989,9 @@ static bool d3d12_barrier_layout_is_supported(D3D12_COMMAND_LIST_TYPE type, D3D1
 HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
         D3D12_FEATURE feature, void *feature_data, UINT feature_data_size)
 {
+    if (!device || !feature_data)
+        return E_INVALIDARG;
+
     switch (feature)
     {
         case D3D12_FEATURE_D3D12_OPTIONS:
@@ -12599,7 +12602,7 @@ HRESULT vkd3d_adapter_caps_check_feature_support(struct vkd3d_adapter_caps *caps
     TRACE("caps %p, feature %#x, feature_data %p, feature_data_size %u.\n",
             caps, feature, feature_data, feature_data_size);
 
-    if (!caps)
+    if (!caps || !feature_data)
         return E_INVALIDARG;
     if (!vkd3d_adapter_caps_answers(feature))
     {

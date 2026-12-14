@@ -2162,17 +2162,19 @@ static HRESULT d3d12_state_object_parse_subobject(struct d3d12_rt_state_object *
                     D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_FORCE_NOP;
             const D3D12_STATE_OBJECT_CONFIG *object_config = obj->pDesc;
             enum vkd3d_shader_debug_break_behavior debug_break_behavior;
-            object->flags |= object_config->Flags;
-            if (object->flags & ~supported_flags)
+            uint32_t new_flags = object->flags | object_config->Flags;
+
+            if (new_flags & ~supported_flags)
             {
-                FIXME("Object config flag #%x is not supported.\n", object->flags);
+                FIXME("Object config flag #%x is not supported.\n", new_flags);
                 return E_INVALIDARG;
             }
-            if (!vkd3d_debug_break_behavior_from_state_object_flags(object->flags, &debug_break_behavior))
+            if (!vkd3d_debug_break_behavior_from_state_object_flags(new_flags, &debug_break_behavior))
             {
-                WARN("Conflicting debug break flags %#x in state object config.\n", object->flags);
+                WARN("Conflicting debug break flags %#x in state object config.\n", new_flags);
                 return E_INVALIDARG;
             }
+            object->flags = new_flags;
 
             /* Need to ignore these flags on RTPSOs to avoid us doing funny things. */
             if (object->type == D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE)
@@ -3904,10 +3906,16 @@ static HRESULT d3d12_state_object_compile_pipeline_variant_inner(struct d3d12_rt
 
         vkd3d_free(local_bindings);
         if (!d3d12_device_validate_shader_meta_for_stage(object->device, stage->stage, &spirv.meta))
+        {
+            vkd3d_shader_free_shader_code(&spirv);
             return E_INVALIDARG;
+        }
 
         if (FAILED(hr = d3d12_pipeline_state_create_shader_module(object->device, &stage->module, &spirv, stage->stage)))
+        {
+            vkd3d_shader_free_shader_code(&spirv);
             return hr;
+        }
 
         if (spirv.meta.flags & VKD3D_SHADER_META_FLAG_USES_SUBGROUP_OPERATIONS)
         {
@@ -4515,7 +4523,10 @@ static HRESULT d3d12_state_object_init(struct d3d12_rt_state_object *object,
     memset(&data, 0, sizeof(data));
 
     if (FAILED(hr = d3d12_state_object_parse_subobjects(object, desc, parent, &data)))
+    {
+        config_conflict = true;
         goto fail;
+    }
 
     if (FAILED(hr = d3d12_state_object_pipeline_data_find_global_state_objects(object, &data,
             &defer_collection, &config_conflict)))
