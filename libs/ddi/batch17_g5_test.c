@@ -105,8 +105,8 @@ static struct
         VkBuffer buffer;
         VkDeviceSize offset;
         VkDeviceSize size;
-        uint32_t values[8];
-    } wbi_ops[16];
+        uint32_t values[VKD3D_MAX_WBI_BATCH_SIZE];
+    } wbi_ops[VKD3D_MAX_WBI_BATCH_SIZE + 8];
 } g_mock;
 
 static void mock_reset(void)
@@ -919,6 +919,18 @@ static void test_deferred_clear_flushes(void)
             g_mock.last_begin_rendering_seq < g_mock.last_barrier_seq,
             "Global NULL UAV barrier must flush all deferred clears before barrier");
 
+    /* Negative control: UAV barrier on a buffer must NOT flush an unrelated texture deferred clear. */
+    {
+        struct d3d12_resource uav_buf;
+        init_mock_buffer(&uav_buf, (VkBuffer)(uintptr_t)0x6115u, 4096);
+        queue_mock_deferred_clear(list, &src_tex, &clear_view);
+        barrier.UAV.pResource = (ID3D12Resource *)&uav_buf.ID3D12Resource_iface;
+        ID3D12GraphicsCommandList10_ResourceBarrier(&list->ID3D12GraphicsCommandList_iface, 1, &barrier);
+        CHECK(list->deferred_clear_count == 1 && g_mock.begin_rendering_calls == 6,
+                "Buffer UAV barrier must NOT flush pending texture deferred clear");
+        list->deferred_clear_count = 0;
+    }
+
     /* (g) CopyTiles on a tiled texture flushes deferred clear before transfer. */
     {
         struct d3d12_resource tiled_tex, lin_buf;
@@ -1379,6 +1391,51 @@ static void test_wbi_batch_ordering(void)
                 g_mock.wbi_op_count == 2 && !g_mock.wbi_ops[0].is_marker && g_mock.wbi_ops[0].offset == 40 &&
                 g_mock.wbi_ops[1].is_marker && g_mock.wbi_ops[1].offset == 44,
                 "DEFAULT->MARKER_IN inside active RP preserves order and ends RP to flush");
+    }
+
+    /* (e) VKD3D_MAX_WBI_BATCH_SIZE boundary rollover: fill exact batch size ending with MARKER_OUT,
+     *     followed by two non-contiguous DEFAULT entries in the same call. */
+    {
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[VKD3D_MAX_WBI_BATCH_SIZE + 2];
+        D3D12_WRITEBUFFERIMMEDIATE_MODE modes[VKD3D_MAX_WBI_BATCH_SIZE + 2];
+        unsigned int k;
+
+        for (k = 0; k < VKD3D_MAX_WBI_BATCH_SIZE - 1; ++k)
+        {
+            params[k].Dest = base_va + k * sizeof(uint32_t);
+            params[k].Value = 0x1000u + k;
+            modes[k] = D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT;
+        }
+        params[VKD3D_MAX_WBI_BATCH_SIZE - 1].Dest = base_va + 512;
+        params[VKD3D_MAX_WBI_BATCH_SIZE - 1].Value = 0xDEAD0001u;
+        modes[VKD3D_MAX_WBI_BATCH_SIZE - 1] = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+
+        params[VKD3D_MAX_WBI_BATCH_SIZE].Dest = base_va + 768;
+        params[VKD3D_MAX_WBI_BATCH_SIZE].Value = 0xCAFE0002u;
+        modes[VKD3D_MAX_WBI_BATCH_SIZE] = D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT;
+
+        params[VKD3D_MAX_WBI_BATCH_SIZE + 1].Dest = base_va + 1024;
+        params[VKD3D_MAX_WBI_BATCH_SIZE + 1].Value = 0xBEEF0003u;
+        modes[VKD3D_MAX_WBI_BATCH_SIZE + 1] = D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT;
+
+        g_mock.wbi_op_count = 0;
+        ID3D12GraphicsCommandList10_WriteBufferImmediate(&list->ID3D12GraphicsCommandList_iface,
+                VKD3D_MAX_WBI_BATCH_SIZE + 2, params, modes);
+        CHECK(g_mock.wbi_op_count == 4, "MAX_WBI_BATCH_SIZE+2 emits 4 ops (got %u)", g_mock.wbi_op_count);
+        CHECK(!g_mock.wbi_ops[0].is_marker && g_mock.wbi_ops[0].offset == 0 &&
+                g_mock.wbi_ops[0].size == (VKD3D_MAX_WBI_BATCH_SIZE - 1) * sizeof(uint32_t) &&
+                g_mock.wbi_ops[0].values[0] == 0x1000u &&
+                g_mock.wbi_ops[0].values[VKD3D_MAX_WBI_BATCH_SIZE - 2] == 0x1000u + VKD3D_MAX_WBI_BATCH_SIZE - 2,
+                "rollover op0: coalesced UpdateBuffer for first MAX-1 entries");
+        CHECK(g_mock.wbi_ops[1].is_marker && g_mock.wbi_ops[1].offset == 512 &&
+                g_mock.wbi_ops[1].values[0] == 0xDEAD0001u,
+                "rollover op1: MARKER_OUT at batch boundary");
+        CHECK(!g_mock.wbi_ops[2].is_marker && g_mock.wbi_ops[2].offset == 768 &&
+                g_mock.wbi_ops[2].size == 4 && g_mock.wbi_ops[2].values[0] == 0xCAFE0002u,
+                "rollover op2: post-boundary DEFAULT at offset 768");
+        CHECK(!g_mock.wbi_ops[3].is_marker && g_mock.wbi_ops[3].offset == 1024 &&
+                g_mock.wbi_ops[3].size == 4 && g_mock.wbi_ops[3].values[0] == 0xBEEF0003u,
+                "rollover op3: trailing DEFAULT at offset 1024");
     }
 
     ID3D12GraphicsCommandList10_Release(&list->ID3D12GraphicsCommandList_iface);

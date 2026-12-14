@@ -572,6 +572,50 @@ static VKAPI_ATTR VkResult VKAPI_CALL canned_get_image_surface(VkDevice device, 
     return VK_SUCCESS;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL canned_get_image_plane_surface(VkDevice device, VkImage image,
+        uint32_t plane, uint32_t *out_plane_count, struct bc250_image_surface *out)
+{
+    struct vkw_image record;
+    uint32_t plane_count;
+    BOOL known, alter;
+
+    InterlockedIncrement(&vkw.surface_calls);
+    if (!device || !image || !out || out->revision != BC250_SURFACE_REVISION || out->size != sizeof(*out))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (out_plane_count)
+        *out_plane_count = 0;
+    known = vkw_find_image(image, &record);
+    EnterCriticalSection(&vkw.lock);
+    vkw.surface_image = image;
+    if (!vkw.surface_reference)
+        vkw.surface_reference = image;
+    alter = vkw.surface_alter != VKW_SURFACE_SAME && image != vkw.surface_reference;
+    LeaveCriticalSection(&vkw.lock);
+    memset((uint8_t *)out + offsetof(struct bc250_image_surface, swizzle_mode), 0,
+            sizeof(*out) - offsetof(struct bc250_image_surface, swizzle_mode));
+    if (!known || vkw.surface_result != VK_SUCCESS)
+        return known ? vkw.surface_result : VK_ERROR_FEATURE_NOT_PRESENT;
+    plane_count = (record.info.format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM
+            || record.info.format == VK_FORMAT_G16_B16R16_2PLANE_420_UNORM) ? 2u : 1u;
+    if (plane >= plane_count)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    canned_surface(&record.info, out);
+    if (plane_count == 2)
+    {
+        out->bpe = record.info.format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ? (plane == 0 ? 1u : 2u) : (plane == 0 ? 2u : 4u);
+        out->equation_index = plane;
+        out->surface_offset = plane == 0 ? 0ull : out->surface_size;
+    }
+    if (alter)
+        out->tile_swizzle = 3;
+    if (alter && vkw.surface_alter == VKW_SURFACE_DCC)
+        out->metadata |= BC250_SURFACE_METADATA_DCC;
+    if (out_plane_count)
+        *out_plane_count = plane_count;
+    vkw.last_surface = *out;
+    return VK_SUCCESS;
+}
+
 /* Arms the canned answers: result for every bc250GetImageSurface, alter for those after the first. */
 static void vkw_set_surfaces(VkResult result, enum vkw_surface_alter alter)
 {
@@ -850,6 +894,8 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkw_GetInstanceProcAddr(VkInstan
         return (PFN_vkVoidFunction)canned_get_surface_equations;
     if (!instance && vkw.canned_surfaces && !strcmp(name, BC250_IMAGE_SURFACE_QUERY_NAME))
         return (PFN_vkVoidFunction)canned_get_image_surface;
+    if (!instance && vkw.canned_surfaces && !strcmp(name, BC250_IMAGE_PLANE_SURFACE_QUERY_NAME))
+        return (PFN_vkVoidFunction)canned_get_image_plane_surface;
     if (!(real = vkw.gipa(instance, name)))
         return NULL;
     if (!strcmp(name, "vkGetDeviceProcAddr"))
@@ -3808,6 +3854,32 @@ static void image_surface_canned(const BC250_VKD3D_ENGINE_FUNCS *funcs, ID3D12De
     checkf(hr == E_NOTIMPL && surface_is_zero(&surface) && vkw.images_created - created == vkw.images_destroyed - destroyed,
             "%sQueryImageSurface when the ICD answers VK_ERROR_FEATURE_NOT_PRESENT -> E_NOTIMPL, the answer zero, "
             "the image destroyed", tag);
+
+    /* 1.14 QueryImagePlanes: NV12 (2 planes) returns S_OK with capacity 3 and S_FALSE with capacity 1. */
+    if (funcs->QueryImagePlanes)
+    {
+        BC250_VKD3D_IMAGE_SURFACE planes[BC250_VKD3D_SURFACE_MAX_PLANES];
+        UINT32 pcount = 0;
+
+        cpu_texture_desc(&desc);
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        for (i = 0; i < BC250_VKD3D_SURFACE_MAX_PLANES; ++i)
+            surface_prepare(&planes[i]);
+        hr = funcs->QueryImagePlanes(device, &desc, BC250_VKD3D_SURFACE_MAX_PLANES, &pcount, planes);
+        checkf(hr == S_OK && pcount == 2 && planes[0].ElementBytes == 1 && planes[1].ElementBytes == 2
+                && planes[0].SurfaceOffset == 0 && planes[1].SurfaceOffset == planes[0].SurfaceSize
+                && surface_is_zero(&planes[2]),
+                "%sQueryImagePlanes(NV12, cap=3) -> S_OK, 2 planes filled, unused entry zeroed (hr %08lx, count %u)",
+                tag, (unsigned long)hr, pcount);
+
+        surface_prepare(&planes[0]);
+        pcount = 0;
+        hr = funcs->QueryImagePlanes(device, &desc, 1, &pcount, planes);
+        checkf(hr == S_FALSE && pcount == 2 && planes[0].ElementBytes == 1,
+                "%sQueryImagePlanes(NV12, cap=1) -> S_FALSE, count=2, plane 0 filled (hr %08lx, count %u)",
+                tag, (unsigned long)hr, pcount);
+    }
 }
 
 /* 1.12, the create-time check of a texture on a CPU-visible borrowed heap, with the canned answers. */
@@ -6242,6 +6314,49 @@ int main(int argc, char **argv)
 
     if (abi_only)
     {
+        /* Exercise exported QueryImagePlanes argument/Size/Revision contract directly without a GPU. */
+        BC250_VKD3D_IMAGE_SURFACE planes[2];
+        D3D12_RESOURCE_DESC1 dummy_desc;
+        UINT32 pcount = 77;
+        HRESULT qhr;
+
+        memset(&dummy_desc, 0, sizeof(dummy_desc));
+        dummy_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        dummy_desc.Width = 64;
+        dummy_desc.Height = 64;
+        dummy_desc.DepthOrArraySize = 1;
+        dummy_desc.MipLevels = 1;
+        dummy_desc.Format = DXGI_FORMAT_NV12;
+        dummy_desc.SampleDesc.Count = 1;
+
+        surface_prepare(&planes[0]);
+        surface_prepare(&planes[1]);
+        planes[1].Size = sizeof(planes[1]) - 4;
+        qhr = funcs.QueryImagePlanes(NULL, &dummy_desc, 2, &pcount, planes);
+        check(qhr == E_INVALIDARG && pcount == 77 && planes[0].SwizzleMode == 0x5e5e5e5eu
+                && planes[1].SwizzleMode == 0x5e5e5e5eu,
+                "QueryImagePlanes with bad Size on entry 1 -> E_INVALIDARG, nothing written");
+
+        surface_prepare(&planes[0]);
+        surface_prepare(&planes[1]);
+        planes[1].Revision = BC250_VKD3D_SURFACE_REVISION + 1;
+        qhr = funcs.QueryImagePlanes(NULL, &dummy_desc, 2, &pcount, planes);
+        check(qhr == E_INVALIDARG && pcount == 77 && planes[0].SwizzleMode == 0x5e5e5e5eu
+                && planes[1].SwizzleMode == 0x5e5e5e5eu,
+                "QueryImagePlanes with bad Revision on entry 1 -> E_INVALIDARG, nothing written");
+
+        surface_prepare(&planes[0]);
+        surface_prepare(&planes[1]);
+        qhr = funcs.QueryImagePlanes(NULL, &dummy_desc, 2, &pcount, planes);
+        check(qhr == E_INVALIDARG && pcount == 0 && surface_is_zero(&planes[0]) && surface_is_zero(&planes[1]),
+                "QueryImagePlanes with NULL device -> E_INVALIDARG, Size/Revision preserved, body zeroed");
+
+        check(funcs.QueryImagePlanes(NULL, &dummy_desc, 0, &pcount, planes) == E_INVALIDARG
+                && funcs.QueryImagePlanes(NULL, &dummy_desc, BC250_VKD3D_SURFACE_MAX_PLANES + 1, &pcount, planes) == E_INVALIDARG
+                && funcs.QueryImagePlanes(NULL, &dummy_desc, 1, NULL, planes) == E_INVALIDARG
+                && funcs.QueryImagePlanes(NULL, &dummy_desc, 1, &pcount, NULL) == E_INVALIDARG,
+                "QueryImagePlanes rejects capacity 0, capacity > max, NULL planeCount, NULL planes");
+
         FreeLibrary(engine);
         DeleteCriticalSection(&vkw.lock);
         printf("ABI-only %s (%d failures)\n", failures ? "FAILED" : "PASS", failures);

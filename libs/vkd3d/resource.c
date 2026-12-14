@@ -4960,13 +4960,13 @@ static bool vkd3d_cpu_visible_texture_in_place(struct d3d12_device *device, cons
     return false;
 }
 
-static HRESULT vkd3d_bc250_surface_result(VkResult vr)
+static HRESULT vkd3d_bc250_surface_result(const char *query_name, VkResult vr)
 {
     if (vr == VK_SUCCESS)
         return S_OK;
     if (vr == VK_ERROR_FEATURE_NOT_PRESENT)
         return E_NOTIMPL;
-    WARN("%s failed, vr %d.\n", BC250_IMAGE_SURFACE_QUERY_NAME, vr);
+    WARN("%s failed, vr %d.\n", query_name, vr);
     return E_FAIL;
 }
 
@@ -5000,7 +5000,7 @@ static HRESULT vkd3d_image_surface_of_desc(struct d3d12_device *device, const D3
     }
     vr = device->bc250_get_image_surface(device->vk_device, vk_image, surface);
     VK_CALL(vkDestroyImage(device->vk_device, vk_image, NULL));
-    return vkd3d_bc250_surface_result(vr);
+    return vkd3d_bc250_surface_result(BC250_IMAGE_SURFACE_QUERY_NAME, vr);
 }
 
 static HRESULT vkd3d_image_planes_of_vk_image(struct d3d12_device *device, VkImage vk_image,
@@ -5014,7 +5014,7 @@ static HRESULT vkd3d_image_planes_of_vk_image(struct d3d12_device *device, VkIma
     {
         vr = device->bc250_get_image_plane_surface(device->vk_device, vk_image, 0, &actual_planes, &surfaces[0]);
         if (vr != VK_SUCCESS)
-            return vkd3d_bc250_surface_result(vr);
+            return vkd3d_bc250_surface_result(BC250_IMAGE_PLANE_SURFACE_QUERY_NAME, vr);
         if (!actual_planes || actual_planes > BC250_SURFACE_MAX_PLANES)
             return E_FAIL;
 
@@ -5025,7 +5025,7 @@ static HRESULT vkd3d_image_planes_of_vk_image(struct d3d12_device *device, VkIma
 
             vr = device->bc250_get_image_plane_surface(device->vk_device, vk_image, i, &pcount, &surfaces[i]);
             if (vr != VK_SUCCESS)
-                return vkd3d_bc250_surface_result(vr);
+                return vkd3d_bc250_surface_result(BC250_IMAGE_PLANE_SURFACE_QUERY_NAME, vr);
             if (pcount != actual_planes)
                 return E_FAIL;
         }
@@ -5037,7 +5037,7 @@ static HRESULT vkd3d_image_planes_of_vk_image(struct d3d12_device *device, VkIma
     {
         vr = device->bc250_get_image_surface(device->vk_device, vk_image, &surfaces[0]);
         if (vr != VK_SUCCESS)
-            return vkd3d_bc250_surface_result(vr);
+            return vkd3d_bc250_surface_result(BC250_IMAGE_SURFACE_QUERY_NAME, vr);
         *plane_count = 1;
         return S_OK;
     }
