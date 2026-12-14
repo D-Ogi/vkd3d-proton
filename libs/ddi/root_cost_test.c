@@ -11,7 +11,9 @@
  * The devices report the RADV GFX10 values. The legacy descriptor set path moves root arguments that do not fit
  * maxPushConstantsSize to a uniform buffer. With VK_EXT_descriptor_heap the root arguments are push data, one
  * DWORD for each unit of cost, and a root signature must fit maxPushDataSize: 256 bytes on RADV, the cost of a
- * 64-DWORD root signature. A second heap device reports 512 bytes, the size of the DDI limit.
+ * 64-DWORD root signature. A second heap device reports 512 bytes, the size of the DDI limit, and a third one
+ * 384 bytes, so that the push data limit and the cost limit are tested apart. Each mapping of an accepted root
+ * signature must stay inside maxPushDataSize. The test prints the accepted and the refused costs of each device.
  *
  * Each accepted root signature must keep the kind of each root parameter in the parameter masks, also above
  * parameter index 63, and the command list must read the root arguments of each parameter into the root argument
@@ -443,29 +445,36 @@ static HRESULT expected_result(const struct d3d12_device *device, bool ddi, unsi
     return S_OK;
 }
 
-/* Creates the root signature and checks the result against the expected one. */
-static void test_cost(struct d3d12_device *device, bool ddi, enum root_shape shape, unsigned int cost)
+static void device_name(const struct d3d12_device *device, char *name, size_t size)
+{
+    if (d3d12_device_use_descriptor_heap(device))
+        snprintf(name, size, "descriptor heap (%u bytes of push data)",
+                (unsigned int)device->device_info.descriptor_heap_properties.maxPushDataSize);
+    else
+        snprintf(name, size, "legacy (%u bytes of push constants%s)",
+                device->device_info.properties2.properties.limits.maxPushConstantsSize,
+                (device->bindless_state.flags & VKD3D_HOIST_STATIC_TABLE_CBV) ? ", CBV hoisting" : "");
+}
+
+/* Creates the root signature and checks the result against the expected one. Returns the result. */
+static HRESULT test_cost(struct d3d12_device *device, bool ddi, enum root_shape shape, unsigned int cost)
 {
     HRESULT expected = expected_result(device, ddi, cost);
     unsigned int expected_hoist;
     struct d3d12_root_signature *rs;
     struct root_desc_builder b;
-    char name[192];
+    char name[192], dev[64];
     HRESULT hr;
 
     build_root_signature(&b, shape, cost);
-    snprintf(name, sizeof(name), "%s (%u bytes of push data), %s, %s, cost %u",
-            d3d12_device_use_descriptor_heap(device) ? "descriptor heap" : "legacy",
-            d3d12_device_use_descriptor_heap(device) ?
-            (unsigned int)device->device_info.descriptor_heap_properties.maxPushDataSize :
-            device->device_info.properties2.properties.limits.maxPushConstantsSize,
-            ddi ? "DDI" : "API", root_shape_name(shape), cost);
+    device_name(device, dev, sizeof(dev));
+    snprintf(name, sizeof(name), "%s, %s, %s, cost %u", dev, ddi ? "DDI" : "API", root_shape_name(shape), cost);
     CHECK(b.cost == cost, "%s: the builder made cost %u", name, b.cost);
 
     hr = rs_test_create_root_signature(device, &b.desc, &rs);
     CHECK(hr == expected, "%s: hr %#x, expected %#x", name, (unsigned int)hr, (unsigned int)expected);
     if (FAILED(hr))
-        return;
+        return hr;
 
     check_parameter_masks(name, rs, &b.desc);
     check_root_argument_block(name, rs, &b.desc, cost);
@@ -483,13 +492,21 @@ static void test_cost(struct d3d12_device *device, bool ddi, enum root_shape sha
     }
 
     rs_test_release_root_signature(rs);
+    return hr;
 }
 
+/* Creates root signatures of each shape and cost as the API and as the DDI engine, and prints the costs that the
+ * device accepts for every shape and the costs that it refuses for every shape. */
 static void test_cost_limits(struct d3d12_device *device, const enum root_shape *shapes, unsigned int shape_count)
 {
-    static const unsigned int costs[] = {1, 40, 63, 64, 65, 66, 96, 127, 128, 129};
-    unsigned int i, j;
+    static const unsigned int costs[] = {1, 40, 63, 64, 65, 66, 96, 97, 127, 128, 129};
+    unsigned int accepted[2][ARRAY_SIZE(costs)], refused[2][ARRAY_SIZE(costs)];
+    char line[256], dev[64];
+    unsigned int i, j, mode;
+    size_t length;
 
+    memset(accepted, 0, sizeof(accepted));
+    memset(refused, 0, sizeof(refused));
     for (i = 0; i < shape_count; ++i)
     {
         for (j = 0; j < ARRAY_SIZE(costs); ++j)
@@ -497,16 +514,37 @@ static void test_cost_limits(struct d3d12_device *device, const enum root_shape 
             if (shapes[i] == ROOT_SHAPE_GBV && costs[j] < 60)
                 continue;
 
-            /* The D3D12 API. */
-            vkd3d_config_set_embedder_defaults("");
-            test_cost(device, false, shapes[i], costs[j]);
-
-            /* The DDI engine. */
-            vkd3d_config_set_embedder_defaults(DDI_EMBEDDER_DEFAULTS);
-            test_cost(device, true, shapes[i], costs[j]);
+            /* Mode 0, the D3D12 API; mode 1, the DDI engine. */
+            for (mode = 0; mode < 2; ++mode)
+            {
+                vkd3d_config_set_embedder_defaults(mode ? DDI_EMBEDDER_DEFAULTS : "");
+                if (SUCCEEDED(test_cost(device, mode, shapes[i], costs[j])))
+                    ++accepted[mode][j];
+                else
+                    ++refused[mode][j];
+            }
         }
     }
     vkd3d_config_set_embedder_defaults("");
+
+    device_name(device, dev, sizeof(dev));
+    for (mode = 0; mode < 2; ++mode)
+    {
+        length = snprintf(line, sizeof(line), "%s, %s: accepted cost", dev, mode ? "DDI" : "API");
+        for (j = 0; j < ARRAY_SIZE(costs); ++j)
+        {
+            if (accepted[mode][j] && !refused[mode][j] && length < sizeof(line))
+                length += snprintf(line + length, sizeof(line) - length, " %u", costs[j]);
+        }
+        if (length < sizeof(line))
+            length += snprintf(line + length, sizeof(line) - length, "; refused cost");
+        for (j = 0; j < ARRAY_SIZE(costs); ++j)
+        {
+            if (refused[mode][j] && !accepted[mode][j] && length < sizeof(line))
+                length += snprintf(line + length, sizeof(line) - length, " %u", costs[j]);
+        }
+        printf("%s\n", line);
+    }
 }
 
 /* The application root signature without additions is a valid API root signature (cost 60). */
@@ -674,6 +712,14 @@ int main(void)
     if ((device = rs_test_create_device(RS_TEST_DESCRIPTOR_HEAP)))
     {
         device->device_info.descriptor_heap_properties.maxPushDataSize = TEST_DDI_MAX_ROOT_COST * sizeof(uint32_t);
+        test_cost_limits(device, heap_shapes, ARRAY_SIZE(heap_shapes));
+        rs_test_destroy_device(device);
+    }
+
+    /* A device whose push data ends inside the DDI range, 96 DWORDs: the push data limit alone refuses cost 97. */
+    if ((device = rs_test_create_device(RS_TEST_DESCRIPTOR_HEAP)))
+    {
+        device->device_info.descriptor_heap_properties.maxPushDataSize = 96 * sizeof(uint32_t);
         test_cost_limits(device, heap_shapes, ARRAY_SIZE(heap_shapes));
         rs_test_destroy_device(device);
     }
