@@ -10039,7 +10039,7 @@ static void d3d12_device_caps_init_feature_options8(struct d3d12_device *device)
     options8->UnalignedBlockTexturesSupported = TRUE;
 }
 
-static void d3d12_device_caps_init_feature_options9(struct d3d12_device *device)
+void d3d12_device_caps_init_feature_options9(struct d3d12_device *device)
 {
     D3D12_FEATURE_DATA_D3D12_OPTIONS9 *options9 = &device->d3d12_caps.options9;
 
@@ -10055,7 +10055,8 @@ static void d3d12_device_caps_init_feature_options9(struct d3d12_device *device)
             device->device_info.compute_shader_derivatives_properties_khr.meshAndTaskShaderDerivatives;
     options9->MeshShaderSupportsFullRangeRenderTargetArrayIndex = d3d12_device_determine_mesh_shader_tier(device) &&
             device->device_info.mesh_shader_properties.maxMeshOutputLayers >= device->device_info.properties2.properties.limits.maxFramebufferLayers;
-    options9->MeshShaderPipelineStatsSupported = FALSE;
+    options9->MeshShaderPipelineStatsSupported = d3d12_device_determine_mesh_shader_tier(device) &&
+            device->device_info.mesh_shader_features.meshShaderQueries;
     options9->WaveMMATier = D3D12_WAVE_MMA_TIER_NOT_SUPPORTED;
 }
 
@@ -10080,9 +10081,13 @@ static void d3d12_device_caps_init_feature_options11(struct d3d12_device *device
             device->device_info.properties2.properties.limits.minStorageBufferOffsetAlignment <= 16;
 }
 
-static void d3d12_device_caps_init_feature_options12(struct d3d12_device *device)
+void d3d12_device_caps_init_feature_options12(struct d3d12_device *device)
 {
     D3D12_FEATURE_DATA_D3D12_OPTIONS12 *options12 = &device->d3d12_caps.options12;
+    options12->MSPrimitivesPipelineStatisticIncludesCulledPrimitives =
+            (d3d12_device_determine_mesh_shader_tier(device) &&
+             device->device_info.mesh_shader_features.meshShaderQueries)
+            ? D3D12_TRI_STATE_TRUE : D3D12_TRI_STATE_UNKNOWN;
     options12->RelaxedFormatCastingSupported = TRUE;
     options12->EnhancedBarriersSupported = TRUE;
 }

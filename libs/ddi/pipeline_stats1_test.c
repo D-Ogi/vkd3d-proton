@@ -811,6 +811,83 @@ static void test_device_virtual_query_pools(void)
     destroy_mock_device(device);
 }
 
+static void test_mesh_pipeline_stats_caps(void)
+{
+    extern CONST_VTBL struct ID3D12Device15Vtbl d3d12_device_vtbl_default;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 opts12;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9 opts9;
+    struct d3d12_device *device;
+    HRESULT hr;
+
+    /* 1. Mesh shaders + meshShaderQueries=VK_TRUE -> OPTIONS9 TRUE, OPTIONS12 D3D12_TRI_STATE_TRUE. */
+    mock_reset();
+    device = create_mock_device(true);
+    device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_default;
+    d3d12_device_caps_init_feature_options9(device);
+    d3d12_device_caps_init_feature_options12(device);
+
+    memset(&opts9, 0xCC, sizeof(opts9));
+    memset(&opts12, 0xCC, sizeof(opts12));
+    hr = ID3D12Device15_CheckFeatureSupport(&device->ID3D12Device_iface,
+            D3D12_FEATURE_D3D12_OPTIONS9, &opts9, sizeof(opts9));
+    CHECK(hr == S_OK && opts9.MeshShaderPipelineStatsSupported == TRUE,
+            "meshShaderQueries=VK_TRUE: expected OPTIONS9.MeshShaderPipelineStatsSupported == TRUE (hr=%#x, val=%d)",
+            (unsigned)hr, (int)opts9.MeshShaderPipelineStatsSupported);
+    hr = ID3D12Device15_CheckFeatureSupport(&device->ID3D12Device_iface,
+            D3D12_FEATURE_D3D12_OPTIONS12, &opts12, sizeof(opts12));
+    CHECK(hr == S_OK &&
+            opts12.MSPrimitivesPipelineStatisticIncludesCulledPrimitives == D3D12_TRI_STATE_TRUE,
+            "meshShaderQueries=VK_TRUE: expected OPTIONS12.MSPrimitivesPipelineStatisticIncludesCulledPrimitives == TRUE (hr=%#x, val=%d)",
+            (unsigned)hr, (int)opts12.MSPrimitivesPipelineStatisticIncludesCulledPrimitives);
+    destroy_mock_device(device);
+
+    /* 2. Mesh shaders + meshShaderQueries=VK_FALSE -> OPTIONS9 FALSE, OPTIONS12 D3D12_TRI_STATE_UNKNOWN. */
+    mock_reset();
+    device = create_mock_device(false);
+    device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_default;
+    d3d12_device_caps_init_feature_options9(device);
+    d3d12_device_caps_init_feature_options12(device);
+
+    memset(&opts9, 0xCC, sizeof(opts9));
+    memset(&opts12, 0xCC, sizeof(opts12));
+    hr = ID3D12Device15_CheckFeatureSupport(&device->ID3D12Device_iface,
+            D3D12_FEATURE_D3D12_OPTIONS9, &opts9, sizeof(opts9));
+    CHECK(hr == S_OK && opts9.MeshShaderPipelineStatsSupported == FALSE,
+            "meshShaderQueries=VK_FALSE: expected OPTIONS9.MeshShaderPipelineStatsSupported == FALSE (hr=%#x, val=%d)",
+            (unsigned)hr, (int)opts9.MeshShaderPipelineStatsSupported);
+    hr = ID3D12Device15_CheckFeatureSupport(&device->ID3D12Device_iface,
+            D3D12_FEATURE_D3D12_OPTIONS12, &opts12, sizeof(opts12));
+    CHECK(hr == S_OK &&
+            opts12.MSPrimitivesPipelineStatisticIncludesCulledPrimitives == D3D12_TRI_STATE_UNKNOWN,
+            "meshShaderQueries=VK_FALSE: expected OPTIONS12.MSPrimitivesPipelineStatisticIncludesCulledPrimitives == UNKNOWN (hr=%#x, val=%d)",
+            (unsigned)hr, (int)opts12.MSPrimitivesPipelineStatisticIncludesCulledPrimitives);
+    destroy_mock_device(device);
+
+    /* 3. No mesh shader tier even with meshShaderQueries=VK_TRUE -> OPTIONS9 FALSE, OPTIONS12 D3D12_TRI_STATE_UNKNOWN. */
+    mock_reset();
+    device = create_mock_device(true);
+    device->device_info.mesh_shader_features.meshShader = VK_FALSE;
+    device->device_info.mesh_shader_features.taskShader = VK_FALSE;
+    device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_default;
+    d3d12_device_caps_init_feature_options9(device);
+    d3d12_device_caps_init_feature_options12(device);
+
+    memset(&opts9, 0xCC, sizeof(opts9));
+    memset(&opts12, 0xCC, sizeof(opts12));
+    hr = ID3D12Device15_CheckFeatureSupport(&device->ID3D12Device_iface,
+            D3D12_FEATURE_D3D12_OPTIONS9, &opts9, sizeof(opts9));
+    CHECK(hr == S_OK && opts9.MeshShaderPipelineStatsSupported == FALSE,
+            "no mesh shader tier: expected OPTIONS9.MeshShaderPipelineStatsSupported == FALSE (hr=%#x, val=%d)",
+            (unsigned)hr, (int)opts9.MeshShaderPipelineStatsSupported);
+    hr = ID3D12Device15_CheckFeatureSupport(&device->ID3D12Device_iface,
+            D3D12_FEATURE_D3D12_OPTIONS12, &opts12, sizeof(opts12));
+    CHECK(hr == S_OK &&
+            opts12.MSPrimitivesPipelineStatisticIncludesCulledPrimitives == D3D12_TRI_STATE_UNKNOWN,
+            "no mesh shader tier: expected OPTIONS12.MSPrimitivesPipelineStatisticIncludesCulledPrimitives == UNKNOWN (hr=%#x, val=%d)",
+            (unsigned)hr, (int)opts12.MSPrimitivesPipelineStatisticIncludesCulledPrimitives);
+    destroy_mock_device(device);
+}
+
 int main(void)
 {
     test_abi_and_layout();
@@ -819,6 +896,7 @@ int main(void)
     test_command_list_fallback_no_mesh_queries();
     test_cpu_resolve();
     test_device_virtual_query_pools();
+    test_mesh_pipeline_stats_caps();
 
     if (failures)
     {
@@ -826,6 +904,6 @@ int main(void)
         return 1;
     }
 
-    printf("pipeline_stats1_test: PASS (BD-501 ABI/layout, paired meshShaderQueries pools, Begin/End/Resolve, fallback, CPU resolve).\n");
+    printf("pipeline_stats1_test: PASS (BD-501 ABI/layout, paired meshShaderQueries pools, Begin/End/Resolve, fallback, CPU resolve, OPTIONS9/OPTIONS12 caps).\n");
     return 0;
 }

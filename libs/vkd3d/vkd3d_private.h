@@ -7096,6 +7096,8 @@ void d3d12_device_return_scratch_buffer(struct d3d12_device *device, enum vkd3d_
 
 HRESULT d3d12_device_get_query_pool(struct d3d12_device *device, uint32_t type_index, struct vkd3d_query_pool *pool);
 void d3d12_device_return_query_pool(struct d3d12_device *device, const struct vkd3d_query_pool *pool);
+void d3d12_device_caps_init_feature_options9(struct d3d12_device *device);
+void d3d12_device_caps_init_feature_options12(struct d3d12_device *device);
 
 uint64_t d3d12_device_get_descriptor_heap_gpu_va(struct d3d12_device *device, D3D12_DESCRIPTOR_HEAP_TYPE type);
 void d3d12_device_return_descriptor_heap_gpu_va(struct d3d12_device *device, uint64_t va);
