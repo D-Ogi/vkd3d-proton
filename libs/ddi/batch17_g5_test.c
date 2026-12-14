@@ -88,6 +88,10 @@ static struct
 
     unsigned int barrier_calls;
     unsigned int last_barrier_seq;
+    VkPipelineStageFlags2 last_barrier_src_stage;
+    VkAccessFlags2 last_barrier_src_access;
+    VkPipelineStageFlags2 last_barrier_dst_stage;
+    VkAccessFlags2 last_barrier_dst_access;
     bool last_barrier_had_sl_pnext;
     VkSampleLocationsInfoEXT last_barrier_sl_info;
     VkSampleLocationEXT last_barrier_sl_locs[VKD3D_MAX_SAMPLE_LOCATIONS];
@@ -245,13 +249,29 @@ static void VKAPI_CALL mock_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkD
     if (g_mock.rendering_depth > 0)
         g_mock.barrier_while_rendering = true;
     g_mock.last_barrier_had_sl_pnext = false;
+    g_mock.last_barrier_src_stage = 0;
+    g_mock.last_barrier_src_access = 0;
+    g_mock.last_barrier_dst_stage = 0;
+    g_mock.last_barrier_dst_access = 0;
 
     if (!pDep)
         return;
 
+    for (i = 0; i < pDep->memoryBarrierCount; i++)
+    {
+        g_mock.last_barrier_src_stage |= pDep->pMemoryBarriers[i].srcStageMask;
+        g_mock.last_barrier_src_access |= pDep->pMemoryBarriers[i].srcAccessMask;
+        g_mock.last_barrier_dst_stage |= pDep->pMemoryBarriers[i].dstStageMask;
+        g_mock.last_barrier_dst_access |= pDep->pMemoryBarriers[i].dstAccessMask;
+    }
+
     for (i = 0; i < pDep->imageMemoryBarrierCount; i++)
     {
         const VkBaseInStructure *node = (const VkBaseInStructure *)pDep->pImageMemoryBarriers[i].pNext;
+        g_mock.last_barrier_src_stage |= pDep->pImageMemoryBarriers[i].srcStageMask;
+        g_mock.last_barrier_src_access |= pDep->pImageMemoryBarriers[i].srcAccessMask;
+        g_mock.last_barrier_dst_stage |= pDep->pImageMemoryBarriers[i].dstStageMask;
+        g_mock.last_barrier_dst_access |= pDep->pImageMemoryBarriers[i].dstAccessMask;
         while (node)
         {
             if (node->sType == VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT)
@@ -1003,6 +1023,112 @@ static void test_deferred_clear_flushes(void)
         ID3D12GraphicsCommandList10_Barrier(&list->ID3D12GraphicsCommandList_iface, 1, &group);
         CHECK(list->deferred_clear_count == 0 && g_mock.begin_rendering_calls == 9,
                 "Enhanced split-begin texture barrier must also flush deferred clear");
+    }
+
+    /* (i) Legacy BEGIN_ONLY split barrier flushes deferred clears before continue
+     *     (TRANSITION for target only, ALIASING with NULL before). */
+    {
+        memset(&barrier, 0, sizeof(barrier));
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+        barrier.Transition.pResource = (ID3D12Resource *)&src_tex.ID3D12Resource_iface;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        queue_mock_deferred_clear(list, &src_tex, &clear_view);
+        queue_mock_deferred_clear(list, &other_tex, &other_view);
+        ID3D12GraphicsCommandList10_ResourceBarrier(&list->ID3D12GraphicsCommandList_iface, 1, &barrier);
+        CHECK(list->deferred_clear_count == 1 && list->deferred_clears[0].resource == &other_tex &&
+                g_mock.begin_rendering_calls == 10,
+                "Legacy BEGIN_ONLY transition must flush target deferred clear without flushing unrelated texture");
+
+        memset(&barrier, 0, sizeof(barrier));
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
+        barrier.Aliasing.pResourceBefore = NULL;
+        barrier.Aliasing.pResourceAfter = NULL;
+        ID3D12GraphicsCommandList10_ResourceBarrier(&list->ID3D12GraphicsCommandList_iface, 1, &barrier);
+        CHECK(list->deferred_clear_count == 0 && g_mock.begin_rendering_calls == 11,
+                "Legacy BEGIN_ONLY global aliasing barrier must flush remaining deferred clears");
+    }
+
+    /* (j) Non-unified-layout GPU: GENERAL_LAYOUT texture COPY_DEST / COPY_SOURCE transitions
+     *     include TRANSFER_WRITE / TRANSFER_READ; non-GENERAL texture omits them. */
+    {
+        struct d3d12_resource gen_tex, opt_tex;
+        CHECK(!d3d12_device_supports_unified_layouts(device), "mock device is non-unified-layout");
+
+        init_mock_texture(&gen_tex, (VkImage)(uintptr_t)0x6130u, &r32f_fmt, 1,
+                D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+        gen_tex.flags |= VKD3D_RESOURCE_GENERAL_LAYOUT;
+        gen_tex.common_layout = VK_IMAGE_LAYOUT_GENERAL;
+
+        init_mock_texture(&opt_tex, (VkImage)(uintptr_t)0x6131u, &r32f_fmt, 1,
+                D3D12_RESOURCE_FLAG_NONE);
+
+        memset(&barrier, 0, sizeof(barrier));
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = (ID3D12Resource *)&gen_tex.ID3D12Resource_iface;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        ID3D12GraphicsCommandList10_ResourceBarrier(&list->ID3D12GraphicsCommandList_iface, 1, &barrier);
+        CHECK((g_mock.last_barrier_src_access & VK_ACCESS_2_TRANSFER_WRITE_BIT) != 0 &&
+                (g_mock.last_barrier_dst_access & VK_ACCESS_2_TRANSFER_READ_BIT) != 0,
+                "GENERAL_LAYOUT texture COPY_DEST->COPY_SOURCE must emit TRANSFER_WRITE->TRANSFER_READ "
+                "(src=%#llx dst=%#llx)",
+                (unsigned long long)g_mock.last_barrier_src_access,
+                (unsigned long long)g_mock.last_barrier_dst_access);
+
+        barrier.Transition.pResource = (ID3D12Resource *)&opt_tex.ID3D12Resource_iface;
+        ID3D12GraphicsCommandList10_ResourceBarrier(&list->ID3D12GraphicsCommandList_iface, 1, &barrier);
+        CHECK((g_mock.last_barrier_src_access & VK_ACCESS_2_TRANSFER_WRITE_BIT) == 0 &&
+                (g_mock.last_barrier_dst_access & VK_ACCESS_2_TRANSFER_READ_BIT) == 0,
+                "Non-GENERAL texture on non-unified GPU keeps TRANSFER access elision "
+                "(src=%#llx dst=%#llx)",
+                (unsigned long long)g_mock.last_barrier_src_access,
+                (unsigned long long)g_mock.last_barrier_dst_access);
+    }
+
+    /* (k) Legacy UAV barrier flushes VKD3D_RESOURCE_LINEAR_STAGING_COPY (both named and NULL). */
+    {
+        struct d3d12_resource staging_tex;
+        unsigned int copies_before;
+
+        init_mock_texture(&staging_tex, (VkImage)(uintptr_t)0x6140u, &r32f_fmt, 1,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        staging_tex.flags |= VKD3D_RESOURCE_LINEAR_STAGING_COPY | VKD3D_RESOURCE_GENERAL_LAYOUT;
+        staging_tex.common_layout = VK_IMAGE_LAYOUT_GENERAL;
+        staging_tex.mem.resource.vk_buffer = (VkBuffer)(uintptr_t)0x6141u;
+
+        copies_before = g_mock.copy_image_to_buf_calls;
+        memset(&barrier, 0, sizeof(barrier));
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barrier.UAV.pResource = (ID3D12Resource *)&staging_tex.ID3D12Resource_iface;
+        ID3D12GraphicsCommandList10_ResourceBarrier(&list->ID3D12GraphicsCommandList_iface, 1, &barrier);
+        CHECK(g_mock.copy_image_to_buf_calls == copies_before + 1 &&
+                list->subresource_tracking_count == 0 &&
+                (g_mock.last_barrier_src_stage & VK_PIPELINE_STAGE_2_COPY_BIT) != 0 &&
+                (g_mock.last_barrier_src_access & VK_ACCESS_2_TRANSFER_WRITE_BIT) != 0,
+                "Named UAV barrier on LINEAR_STAGING_COPY texture must flush staging copy and sync TRANSFER_WRITE");
+
+        /* NULL UAV barrier also flushes any already-tracked staging copy update. */
+        {
+            VkImageSubresourceLayers sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            CHECK(list->subresource_tracking != NULL && list->subresource_tracking_size >= 1,
+                    "subresource_tracking buffer allocated by prior update");
+            list->subresource_tracking[0].resource = &staging_tex;
+            list->subresource_tracking[0].subresource = sub;
+            list->subresource_tracking_count = 1;
+        }
+        copies_before = g_mock.copy_image_to_buf_calls;
+        barrier.UAV.pResource = NULL;
+        ID3D12GraphicsCommandList10_ResourceBarrier(&list->ID3D12GraphicsCommandList_iface, 1, &barrier);
+        CHECK(g_mock.copy_image_to_buf_calls == copies_before + 1 &&
+                list->subresource_tracking_count == 0 &&
+                (g_mock.last_barrier_src_stage & VK_PIPELINE_STAGE_2_COPY_BIT) != 0 &&
+                (g_mock.last_barrier_src_access & VK_ACCESS_2_TRANSFER_WRITE_BIT) != 0,
+                "NULL UAV barrier must flush pending LINEAR_STAGING_COPY updates");
     }
 
     ID3D12GraphicsCommandList10_Release(&list->ID3D12GraphicsCommandList_iface);

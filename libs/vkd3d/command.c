@@ -7404,17 +7404,21 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
 
             case D3D12_RESOURCE_STATE_COPY_DEST:
                 *stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
-                /* When we have unified layouts we don't need to transition layouts to do copies,
-                 * so we can do it "properly". */
-                if (d3d12_device_supports_unified_layouts(device) || d3d12_resource_is_buffer(resource))
+                /* When we have unified layouts or a GENERAL-layout resource we don't need to
+                 * transition layouts to do copies, so emit TRANSFER_WRITE explicitly. */
+                if (d3d12_device_supports_unified_layouts(device) ||
+                        (resource && (d3d12_resource_is_buffer(resource) ||
+                                (resource->flags & VKD3D_RESOURCE_GENERAL_LAYOUT))))
                     *access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
                 break;
 
             case D3D12_RESOURCE_STATE_COPY_SOURCE:
                 *stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
-                /* When we have unified layouts we don't need to transition layouts to do copies,
-                 * so we can do it "properly". */
-                if (d3d12_device_supports_unified_layouts(device) || d3d12_resource_is_buffer(resource))
+                /* When we have unified layouts or a GENERAL-layout resource we don't need to
+                 * transition layouts to do copies, so emit TRANSFER_READ explicitly. */
+                if (d3d12_device_supports_unified_layouts(device) ||
+                        (resource && (d3d12_resource_is_buffer(resource) ||
+                                (resource->flags & VKD3D_RESOURCE_GENERAL_LAYOUT))))
                     *access |= VK_ACCESS_2_TRANSFER_READ_BIT;
                 break;
 
@@ -16979,7 +16983,30 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                 || (current->Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
 
         if (current->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
+        {
+            if (list->deferred_clear_count)
+            {
+                if (current->Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+                {
+                    preserve_resource = impl_from_ID3D12Resource(current->Transition.pResource);
+                    if (preserve_resource && d3d12_resource_is_texture(preserve_resource))
+                        d3d12_command_list_flush_clears(list, preserve_resource, NULL);
+                }
+                else if (current->Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
+                {
+                    struct d3d12_resource *before = impl_from_ID3D12Resource(current->Aliasing.pResourceBefore);
+                    if (!before || d3d12_resource_is_texture(before))
+                        d3d12_command_list_flush_clears(list, before, NULL);
+                }
+                else if (current->Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
+                {
+                    preserve_resource = impl_from_ID3D12Resource(current->UAV.pResource);
+                    if (!preserve_resource || d3d12_resource_is_texture(preserve_resource))
+                        d3d12_command_list_flush_clears(list, preserve_resource, NULL);
+                }
+            }
             continue;
+        }
 
         switch (current->Type)
         {
@@ -17178,6 +17205,21 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                 if (list->deferred_clear_count && (!preserve_resource || d3d12_resource_is_texture(preserve_resource)))
                     d3d12_command_list_flush_clears(list, preserve_resource, NULL);
 
+                if (preserve_resource && (preserve_resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY))
+                {
+                    VkImageSubresourceLayers vk_subresource_layers;
+
+                    vk_subresource_layers.aspectMask = vkd3d_format_get_vk_image_aspect_mask(preserve_resource->format);
+                    vk_subresource_layers.baseArrayLayer = 0;
+                    vk_subresource_layers.layerCount = d3d12_resource_desc_get_layer_count(&preserve_resource->desc);
+
+                    for (j = 0; j < preserve_resource->desc.MipLevels; j++)
+                    {
+                        vk_subresource_layers.mipLevel = j;
+                        d3d12_command_list_update_subresource_data(list, preserve_resource, vk_subresource_layers);
+                    }
+                }
+
                 if (!preserve_resource || d3d12_resource_is_acceleration_structure(preserve_resource))
                     state_mask |= D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
                 if (!preserve_resource || !d3d12_resource_is_acceleration_structure(preserve_resource))
@@ -17193,6 +17235,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                         state_mask, list->vk_queue_flags, &uav_src_stages, &uav_src_access);
                 vk_access_and_stage_flags_from_d3d12_resource_state(list, preserve_resource,
                         state_mask, list->vk_queue_flags, &uav_dst_stages, &uav_dst_access);
+                if (list->subresource_tracking_count &&
+                        (!preserve_resource || (preserve_resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY)))
+                {
+                    d3d12_command_list_flush_subresource_updates(list);
+                    uav_src_stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
+                    uav_src_access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                }
                 d3d12_command_list_barrier_batch_add_resource_transition(list, &batch, preserve_resource,
                         uav_src_stages, uav_src_access, uav_dst_stages, uav_dst_access);
 
