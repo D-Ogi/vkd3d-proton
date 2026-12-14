@@ -538,6 +538,76 @@ static void test_application_root_signature(void)
     rs_test_destroy_device(device);
 }
 
+/* A constants parameter with no values costs nothing, so the cost does not limit the count of root parameters:
+ * the tables of root parameters do. Hoisted CBVs are root parameters too and stay within them. */
+static void test_parameter_count(struct d3d12_device *device, bool ddi)
+{
+    struct d3d12_root_signature *rs;
+    unsigned int i, expected_hoist;
+    struct root_desc_builder b;
+    char name[160];
+    HRESULT hr;
+
+    vkd3d_config_set_embedder_defaults(ddi ? DDI_EMBEDDER_DEFAULTS : "");
+    snprintf(name, sizeof(name), "%s, %s", d3d12_device_use_descriptor_heap(device) ? "descriptor heap" : "legacy",
+            ddi ? "DDI" : "API");
+
+    /* The limit: every second parameter has no values, every other one is a CBV table (cost 64). */
+    memset(&b, 0, sizeof(b));
+    b.desc.pParameters = b.parameters;
+    for (i = 0; i < VKD3D_MAX_ROOT_PARAMETERS; ++i)
+    {
+        if (i % 2)
+            add_table(&b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_SHADER_VISIBILITY_ALL, 0);
+        else
+            add_constants(&b, 0, i);
+    }
+    hr = rs_test_create_root_signature(device, &b.desc, &rs);
+    CHECK(hr == S_OK, "%s: %u parameters of cost %u: hr %#x", name, b.desc.NumParameters, b.cost, (unsigned int)hr);
+    if (SUCCEEDED(hr))
+    {
+        CHECK(!rs->hoist_info.num_desc, "%s: %u parameters: %u CBVs hoisted", name, b.desc.NumParameters,
+                rs->hoist_info.num_desc);
+        check_parameter_masks(name, rs, &b.desc);
+        check_root_argument_block(name, rs, &b.desc, b.cost);
+        rs_test_release_root_signature(rs);
+    }
+
+    /* One parameter more. */
+    add_constants(&b, 0, VKD3D_MAX_ROOT_PARAMETERS);
+    hr = rs_test_create_root_signature(device, &b.desc, &rs);
+    CHECK(hr == E_INVALIDARG, "%s: %u parameters: hr %#x", name, b.desc.NumParameters, (unsigned int)hr);
+    rs_test_release_root_signature(SUCCEEDED(hr) ? rs : NULL);
+
+    /* 8 CBV tables after parameters without values: hoisting fills the tables of root parameters and no more. */
+    for (i = 0; i < 2; ++i)
+    {
+        unsigned int before = i ? VKD3D_MAX_ROOT_PARAMETERS - 8 - 3 : VKD3D_MAX_ROOT_PARAMETERS - 8;
+        unsigned int j;
+
+        memset(&b, 0, sizeof(b));
+        b.desc.pParameters = b.parameters;
+        for (j = 0; j < before; ++j)
+            add_constants(&b, 0, j);
+        for (j = 0; j < 8; ++j)
+            add_table(&b, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_SHADER_VISIBILITY_ALL, 0);
+
+        hr = rs_test_create_root_signature(device, &b.desc, &rs);
+        CHECK(hr == S_OK, "%s: %u parameters, 8 CBV tables: hr %#x", name, b.desc.NumParameters, (unsigned int)hr);
+        if (FAILED(hr))
+            continue;
+        expected_hoist = (device->bindless_state.flags & VKD3D_HOIST_STATIC_TABLE_CBV) ?
+                VKD3D_MAX_ROOT_PARAMETERS - b.desc.NumParameters : 0;
+        CHECK(rs->hoist_info.num_desc == expected_hoist, "%s: %u parameters, 8 CBV tables: %u hoisted, expected %u",
+                name, b.desc.NumParameters, rs->hoist_info.num_desc, expected_hoist);
+        check_parameter_masks(name, rs, &b.desc);
+        check_root_argument_block(name, rs, &b.desc, b.cost);
+        rs_test_release_root_signature(rs);
+    }
+
+    vkd3d_config_set_embedder_defaults("");
+}
+
 /* The mask helpers keep each index in its own bit, also across the 64-bit words. */
 static void test_parameter_mask(void)
 {
@@ -595,6 +665,8 @@ int main(void)
     if ((device = rs_test_create_device(RS_TEST_DESCRIPTOR_HEAP)))
     {
         test_cost_limits(device, heap_shapes, ARRAY_SIZE(heap_shapes));
+        test_parameter_count(device, false);
+        test_parameter_count(device, true);
         rs_test_destroy_device(device);
     }
 
@@ -609,6 +681,8 @@ int main(void)
     if ((device = rs_test_create_device(RS_TEST_LEGACY)))
     {
         test_cost_limits(device, legacy_shapes, ARRAY_SIZE(legacy_shapes));
+        test_parameter_count(device, false);
+        test_parameter_count(device, true);
         rs_test_destroy_device(device);
     }
 
@@ -618,6 +692,8 @@ int main(void)
     {
         device->bindless_state.flags |= VKD3D_HOIST_STATIC_TABLE_CBV;
         test_cost_limits(device, legacy_shapes, ARRAY_SIZE(legacy_shapes));
+        test_parameter_count(device, false);
+        test_parameter_count(device, true);
         rs_test_destroy_device(device);
     }
 

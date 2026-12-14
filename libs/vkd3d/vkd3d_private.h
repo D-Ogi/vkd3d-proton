@@ -2103,8 +2103,9 @@ struct vkd3d_descriptor_hoist_info
  * Capacity For System Instrumentation"). d3d12_root_signature_get_max_cost() selects the limit. */
 #define VKD3D_MAX_ROOT_COST 128
 
-/* A root parameter costs one DWORD or more. A hoisted descriptor adds a root parameter only within
- * D3D12_MAX_ROOT_COST, so the count of root parameters, hoisted ones included, is not above the cost limit. */
+/* The root parameters of a global root signature, hoisted descriptors included. A root parameter costs one DWORD or
+ * more, except a constants parameter with no values. Hoisting stays within this limit, and
+ * d3d12_root_signature_init_global() refuses a root signature with more root parameters. */
 #define VKD3D_MAX_ROOT_PARAMETERS VKD3D_MAX_ROOT_COST
 
 /* A set of root parameter indices, for the masks of root signatures and pipeline bindings. */

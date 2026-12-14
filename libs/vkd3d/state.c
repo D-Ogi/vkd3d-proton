@@ -581,6 +581,9 @@ static HRESULT d3d12_root_signature_info_from_desc(struct d3d12_root_signature_i
         info->hoist_descriptor_count = min(info->hoist_descriptor_count, VKD3D_MAX_HOISTED_DESCRIPTORS);
         info->hoist_descriptor_count = min(info->hoist_descriptor_count,
                 info->cost < D3D12_MAX_ROOT_COST ? (D3D12_MAX_ROOT_COST - info->cost) / 2 : 0);
+        /* A hoisted descriptor is a root parameter too. */
+        info->hoist_descriptor_count = min(info->hoist_descriptor_count,
+                desc->NumParameters < VKD3D_MAX_ROOT_PARAMETERS ? VKD3D_MAX_ROOT_PARAMETERS - desc->NumParameters : 0);
 
         info->push_descriptor_count += info->hoist_descriptor_count;
         info->binding_count += info->hoist_descriptor_count;
@@ -1882,7 +1885,14 @@ static HRESULT d3d12_root_signature_init_global(struct d3d12_root_signature *roo
                 d3d12_root_signature_get_max_cost());
         return E_INVALIDARG;
     }
-    assert(info.parameter_count <= VKD3D_MAX_ROOT_PARAMETERS);
+
+    /* A constants parameter with no values costs nothing, so the cost alone does not limit the parameter count. */
+    if (info.parameter_count > VKD3D_MAX_ROOT_PARAMETERS)
+    {
+        WARN("Root signature has %u root parameters, the maximum is %u.\n", info.parameter_count,
+                VKD3D_MAX_ROOT_PARAMETERS);
+        return E_INVALIDARG;
+    }
 
     root_signature->binding_count = info.binding_count;
     root_signature->parameter_count = info.parameter_count;
