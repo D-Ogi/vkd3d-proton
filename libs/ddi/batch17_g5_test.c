@@ -82,6 +82,9 @@ static struct
     unsigned int begin_rendering_calls;
     unsigned int last_begin_rendering_seq;
     unsigned int end_rendering_calls;
+    unsigned int rendering_depth;
+    unsigned int max_rendering_depth;
+    bool barrier_while_rendering;
 
     unsigned int barrier_calls;
     unsigned int last_barrier_seq;
@@ -202,12 +205,17 @@ static void VKAPI_CALL mock_vkCmdBeginRendering(VkCommandBuffer cmd, const VkRen
     (void)cmd; (void)pInfo;
     g_mock.begin_rendering_calls++;
     g_mock.last_begin_rendering_seq = ++g_mock.seq;
+    g_mock.rendering_depth++;
+    if (g_mock.rendering_depth > g_mock.max_rendering_depth)
+        g_mock.max_rendering_depth = g_mock.rendering_depth;
 }
 
 static void VKAPI_CALL mock_vkCmdEndRendering(VkCommandBuffer cmd)
 {
     (void)cmd;
     g_mock.end_rendering_calls++;
+    if (g_mock.rendering_depth > 0)
+        g_mock.rendering_depth--;
 }
 
 static void VKAPI_CALL mock_vkCmdDraw(VkCommandBuffer cmd, uint32_t vc, uint32_t ic,
@@ -223,6 +231,8 @@ static void VKAPI_CALL mock_vkCmdPipelineBarrier2(VkCommandBuffer cmd, const VkD
     (void)cmd;
     g_mock.barrier_calls++;
     g_mock.last_barrier_seq = ++g_mock.seq;
+    if (g_mock.rendering_depth > 0)
+        g_mock.barrier_while_rendering = true;
     g_mock.last_barrier_had_sl_pnext = false;
 
     if (!pDep)
@@ -288,6 +298,8 @@ static struct d3d12_device *create_mock_device(void)
             VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;
     device->device_info.sample_locations_properties.maxSampleLocationGridSize.width = 2;
     device->device_info.sample_locations_properties.maxSampleLocationGridSize.height = 2;
+    device->device_info.sample_locations_properties.sampleLocationCoordinateRange[0] = 0.0f;
+    device->device_info.sample_locations_properties.sampleLocationCoordinateRange[1] = 0.9375f;
 
     device->device_info.extended_dynamic_state3_features.extendedDynamicState3SampleLocationsEnable = VK_TRUE;
     device->device_info.extended_dynamic_state3_features.extendedDynamicState3RasterizationSamples = VK_TRUE;
@@ -466,6 +478,30 @@ static void test_programmable_sample_positions(void)
             "Missing EDS3 SampleLocationsEnable must report NOT_SUPPORTED");
     device->device_info.extended_dynamic_state3_features.extendedDynamicState3SampleLocationsEnable = VK_TRUE;
 
+    device->device_info.sample_locations_properties.maxSampleLocationGridSize.width = 0;
+    CHECK(d3d12_device_determine_programmable_sample_positions_tier(device) ==
+            D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED,
+            "maxSampleLocationGridSize.width < 1 must report NOT_SUPPORTED");
+    device->device_info.sample_locations_properties.maxSampleLocationGridSize.width = 2;
+
+    device->device_info.sample_locations_properties.maxSampleLocationGridSize.height = 0;
+    CHECK(d3d12_device_determine_programmable_sample_positions_tier(device) ==
+            D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED,
+            "maxSampleLocationGridSize.height < 1 must report NOT_SUPPORTED");
+    device->device_info.sample_locations_properties.maxSampleLocationGridSize.height = 2;
+
+    device->device_info.sample_locations_properties.sampleLocationCoordinateRange[0] = 0.0625f;
+    CHECK(d3d12_device_determine_programmable_sample_positions_tier(device) ==
+            D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED,
+            "sampleLocationCoordinateRange[0] > 0.0f must report NOT_SUPPORTED");
+    device->device_info.sample_locations_properties.sampleLocationCoordinateRange[0] = 0.0f;
+
+    device->device_info.sample_locations_properties.sampleLocationCoordinateRange[1] = 0.875f;
+    CHECK(d3d12_device_determine_programmable_sample_positions_tier(device) ==
+            D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED,
+            "sampleLocationCoordinateRange[1] < 0.9375f must report NOT_SUPPORTED");
+    device->device_info.sample_locations_properties.sampleLocationCoordinateRange[1] = 0.9375f;
+
     memset(&d32_fmt, 0, sizeof(d32_fmt));
     d32_fmt.dxgi_format = DXGI_FORMAT_D32_FLOAT;
     d32_fmt.vk_format = VK_FORMAT_D32_SFLOAT;
@@ -598,6 +634,15 @@ static void test_programmable_sample_positions(void)
             list->dynamic_state.sample_positions.num_pixels == 0,
             "ClearState must reset sample positions");
 
+    /* MUST-FIX #1: SetSamplePositions must be a no-op when PSP tier is NOT_SUPPORTED
+     * (e.g. EXT_sample_locations present for BD-492, but no EDS3 SampleLocationsEnable). */
+    device->device_info.extended_dynamic_state3_features.extendedDynamicState3SampleLocationsEnable = VK_FALSE;
+    ID3D12GraphicsCommandList10_SetSamplePositions(&list->ID3D12GraphicsCommandList_iface, 4, 1, custom_pos);
+    CHECK(list->dynamic_state.sample_positions.num_samples == 0 &&
+            list->dynamic_state.sample_positions.num_pixels == 0,
+            "SetSamplePositions must be ignored when PSP tier is NOT_SUPPORTED");
+    device->device_info.extended_dynamic_state3_features.extendedDynamicState3SampleLocationsEnable = VK_TRUE;
+
     ID3D12GraphicsCommandList10_Release(&list->ID3D12GraphicsCommandList_iface);
     ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
     free(device);
@@ -700,9 +745,9 @@ static void test_deferred_clear_flushes(void)
     struct d3d12_device *device;
     struct d3d12_command_allocator *alloc = NULL;
     struct d3d12_command_list *list;
-    struct d3d12_resource src_tex, dst_tex;
+    struct d3d12_resource src_tex, dst_tex, other_tex;
     struct vkd3d_format r32f_fmt;
-    struct vkd3d_view clear_view;
+    struct vkd3d_view clear_view, other_view;
     D3D12_RESOURCE_BARRIER barrier;
     D3D12_TEXTURE_COPY_LOCATION src_loc, dst_loc;
 
@@ -771,6 +816,40 @@ static void test_deferred_clear_flushes(void)
             &dst_loc, 0, 0, 0, &src_loc, NULL);
     CHECK(list->deferred_clear_count == 0 && g_mock.begin_rendering_calls == 3,
             "CopyTextureRegion must flush deferred clear on src before transfer");
+
+    /* (d) Regression (BLOCKER #1): VKD3D_RENDERING_ACTIVE active before CopyTextureRegion
+     * flushing src clear must end the active dynamic render pass BEFORE issuing the clear
+     * barrier + vkCmdBeginRendering (no nested render pass, no barrier inside rendering). */
+    g_mock.rendering_depth = 1;
+    g_mock.max_rendering_depth = 1;
+    g_mock.barrier_while_rendering = false;
+    list->rendering_info.state_flags |= VKD3D_RENDERING_ACTIVE;
+    queue_mock_deferred_clear(list, &src_tex, &clear_view);
+    ID3D12GraphicsCommandList10_CopyTextureRegion(&list->ID3D12GraphicsCommandList_iface,
+            &dst_loc, 0, 0, 0, &src_loc, NULL);
+    CHECK(list->deferred_clear_count == 0 && g_mock.begin_rendering_calls == 4 &&
+            g_mock.max_rendering_depth == 1 && !g_mock.barrier_while_rendering &&
+            !(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE),
+            "CopyTextureRegion with VKD3D_RENDERING_ACTIVE must end render pass before flushing deferred clear");
+
+    /* (e) Regression (BLOCKER #1): VKD3D_RENDERING_ACTIVE active + deferred clear on an UNRELATED
+     * texture must NOT flush the unrelated clear or nest rendering/barriers. */
+    init_mock_texture(&other_tex, (VkImage)(uintptr_t)0x6109u, &r32f_fmt, 1,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    other_view = clear_view;
+    other_view.vk_image_view = (VkImageView)(uintptr_t)0x610Au;
+    g_mock.rendering_depth = 1;
+    g_mock.max_rendering_depth = 1;
+    g_mock.barrier_while_rendering = false;
+    list->rendering_info.state_flags |= VKD3D_RENDERING_ACTIVE;
+    queue_mock_deferred_clear(list, &other_tex, &other_view);
+    ID3D12GraphicsCommandList10_CopyTextureRegion(&list->ID3D12GraphicsCommandList_iface,
+            &dst_loc, 0, 0, 0, &src_loc, NULL);
+    CHECK(list->deferred_clear_count == 1 && g_mock.begin_rendering_calls == 4 &&
+            g_mock.max_rendering_depth == 1 && !g_mock.barrier_while_rendering &&
+            !(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE),
+            "CopyTextureRegion with unrelated deferred clear must end active RP without flushing unrelated clear");
+    list->deferred_clear_count = 0;
 
     ID3D12GraphicsCommandList10_Release(&list->ID3D12GraphicsCommandList_iface);
     ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);

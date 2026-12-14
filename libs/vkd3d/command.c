@@ -9908,8 +9908,8 @@ static void d3d12_command_list_record_dsv_sample_locations(struct d3d12_command_
 
     entry->info = *info;
     entry->info.pNext = NULL;
+    entry->info.pSampleLocations = NULL;
     memcpy(entry->locations, locations, info->sampleLocationsCount * sizeof(*locations));
-    entry->info.pSampleLocations = entry->locations;
 }
 
 static void d3d12_command_list_clear_dsv_sample_locations(struct d3d12_command_list *list, VkImage vk_image)
@@ -9962,7 +9962,9 @@ static void d3d12_command_list_track_bound_dsv_sample_locations(struct d3d12_com
     if (!(supported_counts & dsv_samples))
         return;
 
-    custom_enabled = dyn_state->sample_positions.num_samples == (uint32_t)dsv_samples &&
+    custom_enabled = d3d12_device_determine_programmable_sample_positions_tier(list->device) !=
+                    D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED &&
+            dyn_state->sample_positions.num_samples == (uint32_t)dsv_samples &&
             dyn_state->sample_positions.num_pixels != 0;
     center_enabled = !custom_enabled && dyn_state->sample_positions.num_samples == 0 &&
             list->state && d3d12_pipeline_state_is_graphics(list->state) &&
@@ -13426,6 +13428,23 @@ static bool vk_image_copy_subresource_can_fuse_aspects(
             orig_copy->dstSubresource.aspectMask == orig_copy->srcSubresource.aspectMask;
 }
 
+static bool d3d12_command_list_has_deferred_clear(const struct d3d12_command_list *list,
+        const struct d3d12_resource *resource)
+{
+    unsigned int i;
+
+    if (!resource || !d3d12_resource_is_texture(resource))
+        return false;
+
+    for (i = 0; i < list->deferred_clear_count; i++)
+    {
+        if (vkd3d_check_subresource_overlap(resource, NULL, list->deferred_clears[i].resource, NULL))
+            return true;
+    }
+
+    return false;
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command_list_iface *iface,
         const D3D12_TEXTURE_COPY_LOCATION *dst, UINT dst_x, UINT dst_y, UINT dst_z,
         const D3D12_TEXTURE_COPY_LOCATION *src, const D3D12_BOX *src_box)
@@ -13446,11 +13465,18 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
     {
         struct d3d12_resource *dst_resource = dst ? impl_from_ID3D12Resource(dst->pResource) : NULL;
         struct d3d12_resource *src_resource = src ? impl_from_ID3D12Resource(src->pResource) : NULL;
+        bool flush_dst = d3d12_command_list_has_deferred_clear(list, dst_resource);
+        bool flush_src = d3d12_command_list_has_deferred_clear(list, src_resource);
 
-        if (dst_resource && d3d12_resource_is_texture(dst_resource))
-            d3d12_command_list_flush_clears(list, dst_resource, NULL);
-        if (src_resource && d3d12_resource_is_texture(src_resource))
-            d3d12_command_list_flush_clears(list, src_resource, NULL);
+        if (flush_dst || flush_src)
+        {
+            d3d12_command_list_end_current_render_pass(list, false);
+            d3d12_command_list_end_transfer_batch(list, false);
+            if (flush_dst)
+                d3d12_command_list_flush_clears(list, dst_resource, NULL);
+            if (flush_src)
+                d3d12_command_list_flush_clears(list, src_resource, NULL);
+        }
     }
     d3d12_command_list_begin_transfer(list);
 
@@ -22827,6 +22853,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetSamplePositions(d3d12_comman
 
     TRACE("iface %p, sample_count %u, pixel_count %u, sample_positions %p.\n",
             iface, sample_count, pixel_count, sample_positions);
+
+    if (d3d12_device_determine_programmable_sample_positions_tier(list->device) ==
+            D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED)
+        return;
 
     if (sample_count == 0 && pixel_count == 0)
     {

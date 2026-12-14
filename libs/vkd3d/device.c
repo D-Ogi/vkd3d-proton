@@ -9979,6 +9979,10 @@ D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER d3d12_device_determine_programmable_sam
     if (!device->vk_info.EXT_sample_locations ||
             !props->variableSampleLocations ||
             props->sampleLocationSubPixelBits < 4 ||
+            props->maxSampleLocationGridSize.width < 1 ||
+            props->maxSampleLocationGridSize.height < 1 ||
+            props->sampleLocationCoordinateRange[0] > 0.0f ||
+            props->sampleLocationCoordinateRange[1] < 0.9375f ||
             (props->sampleLocationSampleCounts & required_counts) != required_counts ||
             !device->device_info.extended_dynamic_state3_features.extendedDynamicState3SampleLocationsEnable)
         return D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
