@@ -2588,6 +2588,7 @@ struct d3d12_pipeline_state
     bool root_signature_compat_hash_is_dxbc_derived;
     bool pso_is_loaded_from_cached_blob;
     bool pso_is_fully_dynamic;
+    enum vkd3d_shader_debug_break_behavior debug_break_behavior;
 
     struct vkd3d_private_store private_store;
     struct d3d_destruction_notifier destruction_notifier;
@@ -6527,6 +6528,10 @@ struct d3d12_caps
     D3D12_FEATURE_DATA_D3D12_OPTIONS21 options21;
     D3D12_FEATURE_DATA_D3D12_OPTIONS22 options22;
     D3D12_FEATURE_DATA_TIGHT_ALIGNMENT tight_alignment;
+    D3D12_FEATURE_DATA_VARIABLE_GROUPSHARED_LIMITS variable_groupshared_limits;
+    D3D12_FEATURE_DATA_DEBUG_BREAK debug_break;
+    D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT linear_algebra_support;
+    D3D12_FEATURE_DATA_UAV_OF_DEPTH_STENCIL uav_of_depth_stencil;
 
     D3D_FEATURE_LEVEL max_feature_level;
     D3D_SHADER_MODEL max_shader_model;
@@ -7113,7 +7118,45 @@ static inline struct d3d12_device *impl_from_ID3D12Device(d3d12_device_iface *if
     return CONTAINING_RECORD(iface, struct d3d12_device, ID3D12Device_iface);
 }
 
+bool d3d12_device_validate_shader_meta_for_stage(struct d3d12_device *device,
+        VkShaderStageFlagBits stage, const struct vkd3d_shader_meta *meta);
 bool d3d12_device_validate_shader_meta(struct d3d12_device *device, const struct vkd3d_shader_meta *meta);
+uint32_t d3d12_device_get_max_group_shared_memory_bytes(const struct d3d12_device *device,
+        VkShaderStageFlagBits stage);
+
+static inline bool vkd3d_debug_break_behavior_from_pso_flags(D3D12_PIPELINE_STATE_FLAGS flags,
+        enum vkd3d_shader_debug_break_behavior *behavior)
+{
+    bool always_break = !!(flags & D3D12_PIPELINE_STATE_FLAG_DEBUG_BREAK_ALWAYS_BREAK);
+    bool force_nop = !!(flags & D3D12_PIPELINE_STATE_FLAG_DEBUG_BREAK_FORCE_NOP);
+
+    if (always_break && force_nop)
+        return false;
+    if (always_break)
+        *behavior = VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_ALWAYS_BREAK;
+    else if (force_nop)
+        *behavior = VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_FORCE_NOP;
+    else
+        *behavior = VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_DEFAULT;
+    return true;
+}
+
+static inline bool vkd3d_debug_break_behavior_from_state_object_flags(D3D12_STATE_OBJECT_FLAGS flags,
+        enum vkd3d_shader_debug_break_behavior *behavior)
+{
+    bool always_break = !!(flags & D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_ALWAYS_BREAK);
+    bool force_nop = !!(flags & D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_FORCE_NOP);
+
+    if (always_break && force_nop)
+        return false;
+    if (always_break)
+        *behavior = VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_ALWAYS_BREAK;
+    else if (force_nop)
+        *behavior = VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_FORCE_NOP;
+    else
+        *behavior = VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_DEFAULT;
+    return true;
+}
 
 HRESULT d3d12_device_get_scratch_buffer(struct d3d12_device *device, enum vkd3d_scratch_pool_kind kind,
         VkDeviceSize min_size, uint32_t memory_types, struct vkd3d_scratch_buffer *scratch);
@@ -7122,8 +7165,17 @@ void d3d12_device_return_scratch_buffer(struct d3d12_device *device, enum vkd3d_
 
 HRESULT d3d12_device_get_query_pool(struct d3d12_device *device, uint32_t type_index, struct vkd3d_query_pool *pool);
 void d3d12_device_return_query_pool(struct d3d12_device *device, const struct vkd3d_query_pool *pool);
+void d3d12_device_caps_init_shader_model(struct d3d12_device *device);
+void d3d12_device_caps_init_feature_options7(struct d3d12_device *device);
 void d3d12_device_caps_init_feature_options9(struct d3d12_device *device);
 void d3d12_device_caps_init_feature_options12(struct d3d12_device *device);
+void d3d12_device_caps_init_feature_variable_groupshared_limits(struct d3d12_device *device);
+void d3d12_device_caps_init_feature_debug_break(struct d3d12_device *device);
+void d3d12_device_caps_init_feature_linear_algebra_support(struct d3d12_device *device);
+void d3d12_device_caps_init_feature_uav_of_depth_stencil(struct d3d12_device *device);
+HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
+        D3D12_FEATURE feature, void *feature_data, UINT feature_data_size);
+bool vkd3d_adapter_caps_answers(D3D12_FEATURE feature);
 
 uint64_t d3d12_device_get_descriptor_heap_gpu_va(struct d3d12_device *device, D3D12_DESCRIPTOR_HEAP_TYPE type);
 void d3d12_device_return_descriptor_heap_gpu_va(struct d3d12_device *device, uint64_t va);
@@ -7673,6 +7725,7 @@ struct d3d12_wg_state_object
     LONG refcount;
     LONG internal_refcount;
     D3D12_STATE_OBJECT_TYPE type;
+    D3D12_STATE_OBJECT_FLAGS flags;
     struct d3d12_device *device;
 
     struct d3d12_wg_state_object_program *programs;

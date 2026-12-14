@@ -90,6 +90,8 @@ typedef uint64_t vkd3d_shader_hash_t;
 /* Bit 31 is vacant. Intentional to test that 64-bits are plumbed through. */
 #define VKD3D_SHADER_META_FLAG_USES_RAY_QUERY (1ull << 32)
 #define VKD3D_SHADER_META_FLAG_GS_INPUT_PATCH (1ull << 33)
+#define VKD3D_SHADER_META_FLAG_USES_RAY_TRACING_POSITION_FETCH (1ull << 34)
+#define VKD3D_SHADER_META_FLAG_HAS_GROUP_SHARED_LIMIT (1ull << 35)
 
 typedef uint64_t vkd3d_shader_meta_flags_t;
 
@@ -99,7 +101,11 @@ struct vkd3d_shader_meta
     vkd3d_shader_meta_flags_t flags;
     uint16_t cs_workgroup_size[3]; /* Only contains valid data if uses_subgroup_size is true. */
     uint16_t padding;
-    uint32_t patch_vertex_count; /* Relevant for HS. May be 0, in which case the patch vertex count is not known. */
+    union
+    {
+        uint32_t patch_vertex_count; /* Relevant for HS/GS. May be 0, in which case the patch vertex count is not known. */
+        uint32_t group_shared_limit_bytes; /* Relevant for CS/AS/MS when VKD3D_SHADER_META_FLAG_HAS_GROUP_SHARED_LIMIT is set. */
+    };
     uint8_t cs_wave_size_min; /* If non-zero, minimum or required subgroup size. */
     uint8_t cs_wave_size_max; /* If non-zero, maximum subgroup size. */
     uint8_t cs_wave_size_preferred; /* If non-zero, preferred subgroup size. */
@@ -634,6 +640,13 @@ struct vkd3d_shader_quirk_info
     vkd3d_shader_quirks_t global_quirks;
 };
 
+enum vkd3d_shader_debug_break_behavior
+{
+    VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_DEFAULT = 0,
+    VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_ALWAYS_BREAK = 1,
+    VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_FORCE_NOP = 2,
+};
+
 struct vkd3d_shader_compile_arguments
 {
     enum vkd3d_shader_target target;
@@ -669,6 +682,11 @@ struct vkd3d_shader_compile_arguments
         bool draw_loop;
         bool dynamic_data;
     } multiview;
+
+    enum vkd3d_shader_debug_break_behavior debug_break_behavior;
+
+    /* Non-zero enforces SM 6.10 declared GroupSharedLimit <= max_group_shared_memory_bytes. */
+    uint32_t max_group_shared_memory_bytes;
 };
 
 /* root signature 1.0 */

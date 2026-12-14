@@ -1600,6 +1600,34 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
         }
     }
 
+    {
+        dxil_spv_option_debug_break_behavior debug_break =
+                { { DXIL_SPV_OPTION_DEBUG_BREAK_BEHAVIOR }, DXIL_SPV_DEBUG_BREAK_BEHAVIOR_DEFAULT };
+
+        if (compiler_args)
+        {
+            switch (compiler_args->debug_break_behavior)
+            {
+                case VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_ALWAYS_BREAK:
+                    debug_break.behavior = DXIL_SPV_DEBUG_BREAK_BEHAVIOR_ALWAYS_BREAK;
+                    break;
+                case VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_FORCE_NOP:
+                    debug_break.behavior = DXIL_SPV_DEBUG_BREAK_BEHAVIOR_FORCE_NOP;
+                    break;
+                case VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_DEFAULT:
+                default:
+                    debug_break.behavior = DXIL_SPV_DEBUG_BREAK_BEHAVIOR_DEFAULT;
+                    break;
+            }
+        }
+
+        if (dxil_spv_converter_add_option(converter, &debug_break.base) != DXIL_SPV_SUCCESS)
+        {
+            ERR("dxil-spirv does not support DEBUG_BREAK_BEHAVIOR.\n");
+            return VKD3D_ERROR_NOT_IMPLEMENTED;
+        }
+    }
+
     if (shader_interface_info->flags & VKD3D_SHADER_INTERFACE_HEAP_LOWERING)
     {
         /* We use special sauce for meta descriptors in heap. */
@@ -1822,6 +1850,29 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
     }
 
     {
+        unsigned int group_shared_limit_bytes = 0;
+
+        if (dxil_spv_converter_get_group_shared_limit_bytes(converter, &group_shared_limit_bytes) == DXIL_SPV_SUCCESS &&
+                group_shared_limit_bytes)
+        {
+            if (compiler_args && compiler_args->max_group_shared_memory_bytes &&
+                    group_shared_limit_bytes > compiler_args->max_group_shared_memory_bytes)
+            {
+                WARN("Shader %016"PRIx64" requested GroupSharedLimit %u bytes, exceeding limit %u bytes.\n",
+                        hash, group_shared_limit_bytes, compiler_args->max_group_shared_memory_bytes);
+                ret = VKD3D_ERROR_INVALID_ARGUMENT;
+                goto end;
+            }
+
+            if (stage == DXIL_SPV_STAGE_COMPUTE || stage == DXIL_SPV_STAGE_AMPLIFICATION || stage == DXIL_SPV_STAGE_MESH)
+            {
+                spirv->meta.group_shared_limit_bytes = group_shared_limit_bytes;
+                spirv->meta.flags |= VKD3D_SHADER_META_FLAG_HAS_GROUP_SHARED_LIMIT;
+            }
+        }
+    }
+
+    {
         /* For now, we cannot support view instancing with fallback paths, but that's not a dxil-spirv issue,
          * but rather a vkd3d-proton issue. */
         dxil_spv_bool compatible = DXIL_SPV_FALSE;
@@ -1873,11 +1924,10 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
             &cs_workgroup_size[0], &cs_workgroup_size[1], &cs_workgroup_size[2]);
     for (i = 0; i < 3; i++)
         spirv->meta.cs_workgroup_size[i] = (uint16_t)cs_workgroup_size[i];
-    dxil_spv_converter_get_patch_vertex_count(converter, &spirv->meta.patch_vertex_count);
-
     if (stage == DXIL_SPV_STAGE_HULL)
     {
         unsigned int offset;
+        dxil_spv_converter_get_patch_vertex_count(converter, &spirv->meta.patch_vertex_count);
         dxil_spv_converter_get_patch_location_offset(converter, &offset);
         spirv->meta.patch_location_offset = offset;
     }
@@ -2339,6 +2389,27 @@ int vkd3d_shader_compile_dxil_export_ex(const struct vkd3d_shader_code *dxil,
     {
         ret = VKD3D_ERROR_INVALID_ARGUMENT;
         goto end;
+    }
+
+    {
+        unsigned int group_shared_limit_bytes = 0;
+
+        if (dxil_spv_converter_get_group_shared_limit_bytes(converter, &group_shared_limit_bytes) == DXIL_SPV_SUCCESS &&
+                group_shared_limit_bytes)
+        {
+            if (compiler_args && compiler_args->max_group_shared_memory_bytes &&
+                    group_shared_limit_bytes > compiler_args->max_group_shared_memory_bytes)
+            {
+                WARN("Shader export %s (%016"PRIx64") requested GroupSharedLimit %u bytes, exceeding limit %u bytes.\n",
+                        demangled_export ? demangled_export : export, hash,
+                        group_shared_limit_bytes, compiler_args->max_group_shared_memory_bytes);
+                ret = VKD3D_ERROR_INVALID_ARGUMENT;
+                goto end;
+            }
+
+            spirv->meta.group_shared_limit_bytes = group_shared_limit_bytes;
+            spirv->meta.flags |= VKD3D_SHADER_META_FLAG_HAS_GROUP_SHARED_LIMIT;
+        }
     }
 
     if (dxil_spv_converter_get_compiled_spirv(converter, &compiled) != DXIL_SPV_SUCCESS)

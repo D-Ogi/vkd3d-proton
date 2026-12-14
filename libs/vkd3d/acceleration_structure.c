@@ -285,6 +285,19 @@ bool vkd3d_acceleration_structure_convert_inputs(struct d3d12_device *device,
 
     build_info->flags = d3d12_build_flags_to_vk(desc->Flags);
 
+    if (build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR &&
+            device->device_info.ray_tracing_position_fetch_features.rayTracingPositionFetch)
+    {
+        /* SM 6.10 TriangleObjectPositions allows vertex position fetches on any BLAS. */
+        build_info->flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
+    }
+    else
+    {
+        /* VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR is only valid for BLAS
+         * when VK_KHR_ray_tracing_position_fetch is enabled. */
+        build_info->flags &= ~VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR;
+    }
+
     if (desc->Flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE)
     {
         RT_TRACE("BUILD_FLAG_PERFORM_UPDATE.\n");

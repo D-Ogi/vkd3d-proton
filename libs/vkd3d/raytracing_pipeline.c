@@ -2157,12 +2157,20 @@ static HRESULT d3d12_state_object_parse_subobject(struct d3d12_rt_state_object *
             const uint32_t supported_flags =
                     D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS |
                     D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS |
-                    D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS;
+                    D3D12_STATE_OBJECT_FLAG_ALLOW_STATE_OBJECT_ADDITIONS |
+                    D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_ALWAYS_BREAK |
+                    D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_FORCE_NOP;
             const D3D12_STATE_OBJECT_CONFIG *object_config = obj->pDesc;
+            enum vkd3d_shader_debug_break_behavior debug_break_behavior;
             object->flags |= object_config->Flags;
             if (object->flags & ~supported_flags)
             {
                 FIXME("Object config flag #%x is not supported.\n", object->flags);
+                return E_INVALIDARG;
+            }
+            if (!vkd3d_debug_break_behavior_from_state_object_flags(object->flags, &debug_break_behavior))
+            {
+                WARN("Conflicting debug break flags %#x in state object config.\n", object->flags);
                 return E_INVALIDARG;
             }
 
@@ -3557,6 +3565,9 @@ static HRESULT d3d12_state_object_compile_pipeline_variant_inner(struct d3d12_rt
 
     compile_args.nv_shader_extn_uav_slot = nv_shader_extn.uav_slot;
     compile_args.nv_shader_extn_uav_space = nv_shader_extn.uav_space;
+    vkd3d_debug_break_behavior_from_state_object_flags(object->flags, &compile_args.debug_break_behavior);
+    compile_args.max_group_shared_memory_bytes =
+            d3d12_device_get_max_group_shared_memory_bytes(object->device, VK_SHADER_STAGE_COMPUTE_BIT);
 
     memset(&shader_interface_info, 0, sizeof(shader_interface_info));
     shader_interface_info.min_ssbo_alignment = d3d12_device_get_ssbo_alignment(object->device);
@@ -3892,7 +3903,7 @@ static HRESULT d3d12_state_object_compile_pipeline_variant_inner(struct d3d12_rt
 #endif
 
         vkd3d_free(local_bindings);
-        if (!d3d12_device_validate_shader_meta(object->device, &spirv.meta))
+        if (!d3d12_device_validate_shader_meta_for_stage(object->device, stage->stage, &spirv.meta))
             return E_INVALIDARG;
 
         if (FAILED(hr = d3d12_pipeline_state_create_shader_module(object->device, &stage->module, &spirv, stage->stage)))

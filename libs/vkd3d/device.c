@@ -4986,7 +4986,7 @@ static bool d3d12_barrier_layout_is_supported(D3D12_COMMAND_LIST_TYPE type, D3D1
 
 /* amdgpu-wddm fork: the body of ID3D12Device::CheckFeatureSupport, which vkd3d_adapter_caps_check_feature_support()
  * calls as well, on an object without a VkDevice, for the features vkd3d_adapter_caps_answers() lists. */
-static HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
+HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
         D3D12_FEATURE feature, void *feature_data, UINT feature_data_size)
 {
     switch (feature)
@@ -5781,6 +5781,82 @@ static HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
             *data = device->d3d12_caps.tight_alignment;
 
             TRACE("SupportTier %#x\n", data->SupportTier);
+
+            return S_OK;
+        }
+
+        case D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS:
+        {
+            D3D12_FEATURE_DATA_VARIABLE_GROUPSHARED_LIMITS *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            *data = device->d3d12_caps.variable_groupshared_limits;
+
+            TRACE("VariableGroupShared CS %u, AS %u, MS %u.\n",
+                    data->MaxGroupSharedMemoryPerGroupCS,
+                    data->MaxGroupSharedMemoryPerGroupAS,
+                    data->MaxGroupSharedMemoryPerGroupMS);
+
+            return S_OK;
+        }
+
+        case D3D12_FEATURE_DEBUG_BREAK:
+        {
+            D3D12_FEATURE_DATA_DEBUG_BREAK *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            *data = device->d3d12_caps.debug_break;
+
+            TRACE("DebugBreak halt %u, live %u, cpu %u.\n",
+                    data->HaltSupported,
+                    data->LiveDebuggingSupported,
+                    data->CpuSupported);
+
+            return S_OK;
+        }
+
+        case D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT:
+        {
+            D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            *data = device->d3d12_caps.linear_algebra_support;
+
+            TRACE("LinearAlgebraTier %#x.\n", data->LinearAlgebraTier);
+
+            return S_OK;
+        }
+
+        case D3D12_FEATURE_UAV_OF_DEPTH_STENCIL:
+        {
+            D3D12_FEATURE_DATA_UAV_OF_DEPTH_STENCIL *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            *data = device->d3d12_caps.uav_of_depth_stencil;
+
+            TRACE("UAVOfDepthStencilSupported %u, D32S8Interleaved %u.\n",
+                    data->UAVOfDepthStencilSupported,
+                    data->D32S8Interleaved);
 
             return S_OK;
         }
@@ -10074,7 +10150,7 @@ static void d3d12_device_caps_init_feature_options6(struct d3d12_device *device)
     options6->BackgroundProcessingSupported = FALSE;
 }
 
-static void d3d12_device_caps_init_feature_options7(struct d3d12_device *device)
+void d3d12_device_caps_init_feature_options7(struct d3d12_device *device)
 {
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 *options7 = &device->d3d12_caps.options7;
 
@@ -10302,6 +10378,56 @@ static void d3d12_device_caps_init_feature_tight_alignment(struct d3d12_device *
             : D3D12_TIGHT_ALIGNMENT_TIER_NOT_SUPPORTED;
 }
 
+void d3d12_device_caps_init_feature_variable_groupshared_limits(struct d3d12_device *device)
+{
+    D3D12_FEATURE_DATA_VARIABLE_GROUPSHARED_LIMITS *limits = &device->d3d12_caps.variable_groupshared_limits;
+
+    memset(limits, 0, sizeof(*limits));
+    if (device->d3d12_caps.max_shader_model < D3D_SHADER_MODEL_6_10)
+        return;
+
+    limits->MaxGroupSharedMemoryPerGroupCS =
+            device->device_info.properties2.properties.limits.maxComputeSharedMemorySize & ~3u;
+    if (device->d3d12_caps.options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+    {
+        limits->MaxGroupSharedMemoryPerGroupAS =
+                device->device_info.mesh_shader_properties.maxTaskSharedMemorySize & ~3u;
+        limits->MaxGroupSharedMemoryPerGroupMS =
+                device->device_info.mesh_shader_properties.maxMeshSharedMemorySize & ~3u;
+    }
+}
+
+void d3d12_device_caps_init_feature_debug_break(struct d3d12_device *device)
+{
+    D3D12_FEATURE_DATA_DEBUG_BREAK *debug_break = &device->d3d12_caps.debug_break;
+
+    debug_break->HaltSupported = FALSE;
+    debug_break->LiveDebuggingSupported = FALSE;
+    debug_break->CpuSupported = FALSE;
+}
+
+static D3D12_LINEAR_ALGEBRA_TIER d3d12_device_determine_linear_algebra_tier(const struct d3d12_device *device)
+{
+    /* Milestone 2A baseline: HLSL Linear Algebra Tier 1.0 (VK_KHR_cooperative_matrix WMMA lowering,
+     * operation enumeration, and matrix conversion) is enabled in Milestone 2B. */
+    (void)device;
+    return D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED;
+}
+
+void d3d12_device_caps_init_feature_linear_algebra_support(struct d3d12_device *device)
+{
+    device->d3d12_caps.linear_algebra_support.LinearAlgebraTier =
+            d3d12_device_determine_linear_algebra_tier(device);
+}
+
+void d3d12_device_caps_init_feature_uav_of_depth_stencil(struct d3d12_device *device)
+{
+    D3D12_FEATURE_DATA_UAV_OF_DEPTH_STENCIL *uav_ds = &device->d3d12_caps.uav_of_depth_stencil;
+
+    uav_ds->UAVOfDepthStencilSupported = FALSE;
+    uav_ds->D32S8Interleaved = FALSE;
+}
+
 static void d3d12_device_caps_init_feature_level(struct d3d12_device *device)
 {
     const VkPhysicalDeviceFeatures *features = &device->device_info.features2.features;
@@ -10369,6 +10495,7 @@ static void d3d12_device_caps_shader_model_override(struct d3d12_device *device)
         { "6_7", D3D_SHADER_MODEL_6_7 },
         { "6_8", D3D_SHADER_MODEL_6_8 },
         { "6_9", D3D_SHADER_MODEL_6_9 },
+        { "6_10", D3D_SHADER_MODEL_6_10 },
     };
 
     if (!vkd3d_get_env_var("VKD3D_SHADER_MODEL", sm_string, sizeof(sm_string)))
@@ -10394,7 +10521,7 @@ static void d3d12_device_caps_shader_model_override(struct d3d12_device *device)
     }
 }
 
-static void d3d12_device_caps_init_shader_model(struct d3d12_device *device)
+void d3d12_device_caps_init_shader_model(struct d3d12_device *device)
 {
     const struct vkd3d_physical_device_info *physical_device_info = &device->device_info;
     bool denorm_behavior;
@@ -10598,6 +10725,20 @@ static void d3d12_device_caps_init_shader_model(struct d3d12_device *device)
             INFO("Enabling experimental support for SM 6.9.\n");
             device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_9;
         }
+
+        /* SM 6.10 adds:
+         * - GetGroupWaveIndex / GetGroupWaveCount (Vulkan 1.1 SubgroupId / NumSubgroups)
+         * - Variable group shared limits (validated per stage against hardware LDS limits)
+         * - DebugBreak / IsDebuggingEnabled (NOP or SPV_KHR_non_semantic_info NonSemantic.DebugBreak)
+         * - TriangleObjectPositions in RT/RayQuery/HitObject (requires VK_KHR_ray_tracing_position_fetch)
+         * - Optional ClusterID (~0u when cluster AS is absent), Linear Algebra, and DepthStencil UAV.
+         */
+        if (device->d3d12_caps.max_shader_model == D3D_SHADER_MODEL_6_9 &&
+            device->device_info.ray_tracing_position_fetch_features.rayTracingPositionFetch)
+        {
+            INFO("Enabling support for SM 6.10.\n");
+            device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_10;
+        }
     }
     else
     {
@@ -10707,6 +10848,10 @@ static void d3d12_device_caps_init(struct d3d12_device *device)
     d3d12_device_caps_init_feature_options21(device);
     d3d12_device_caps_init_feature_options22(device);
     d3d12_device_caps_init_feature_tight_alignment(device);
+    d3d12_device_caps_init_feature_variable_groupshared_limits(device);
+    d3d12_device_caps_init_feature_debug_break(device);
+    d3d12_device_caps_init_feature_linear_algebra_support(device);
+    d3d12_device_caps_init_feature_uav_of_depth_stencil(device);
     d3d12_device_caps_init_feature_level(device);
 
     d3d12_device_caps_override(device);
@@ -11549,7 +11694,42 @@ out_free_instance:
     return hr;
 }
 
-bool d3d12_device_validate_shader_meta(struct d3d12_device *device, const struct vkd3d_shader_meta *meta)
+uint32_t d3d12_device_get_max_group_shared_memory_bytes(const struct d3d12_device *device,
+        VkShaderStageFlagBits stage)
+{
+    uint32_t hw_limit;
+
+    switch (stage)
+    {
+        case VK_SHADER_STAGE_COMPUTE_BIT:
+            hw_limit = device->device_info.properties2.properties.limits.maxComputeSharedMemorySize & ~3u;
+            if (device->d3d12_caps.max_shader_model < D3D_SHADER_MODEL_6_10)
+                hw_limit = min(hw_limit, 32768u);
+            return hw_limit;
+
+        case VK_SHADER_STAGE_TASK_BIT_EXT:
+            if (device->d3d12_caps.options7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+                return 0;
+            hw_limit = device->device_info.mesh_shader_properties.maxTaskSharedMemorySize & ~3u;
+            if (device->d3d12_caps.max_shader_model < D3D_SHADER_MODEL_6_10)
+                hw_limit = min(hw_limit, 32768u);
+            return hw_limit;
+
+        case VK_SHADER_STAGE_MESH_BIT_EXT:
+            if (device->d3d12_caps.options7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+                return 0;
+            hw_limit = device->device_info.mesh_shader_properties.maxMeshSharedMemorySize & ~3u;
+            if (device->d3d12_caps.max_shader_model < D3D_SHADER_MODEL_6_10)
+                hw_limit = min(hw_limit, 28672u);
+            return hw_limit;
+
+        default:
+            return 0;
+    }
+}
+
+bool d3d12_device_validate_shader_meta_for_stage(struct d3d12_device *device,
+        VkShaderStageFlagBits stage, const struct vkd3d_shader_meta *meta)
 {
     /* For pragmatic reasons, allow a shader to use FP16 on Turnip even if we cannot expose the "true" FP16 (denorm control).
      * Too many games are bugged and assumes that FP16 just works and will crash without this workaround.
@@ -11690,7 +11870,33 @@ bool d3d12_device_validate_shader_meta(struct d3d12_device *device, const struct
         }
     }
 
+    if (meta->flags & VKD3D_SHADER_META_FLAG_USES_RAY_TRACING_POSITION_FETCH)
+    {
+        if (!device->device_info.ray_tracing_position_fetch_features.rayTracingPositionFetch)
+        {
+            ERR("Attempting to use ray tracing position fetch in shader %016"PRIx64", but this is not supported.\n",
+                    meta->hash);
+            return false;
+        }
+    }
+
+    if (meta->flags & VKD3D_SHADER_META_FLAG_HAS_GROUP_SHARED_LIMIT)
+    {
+        uint32_t max_shared = d3d12_device_get_max_group_shared_memory_bytes(device, stage);
+        if (!max_shared || meta->group_shared_limit_bytes > max_shared)
+        {
+            ERR("Shader %016"PRIx64" requested GroupSharedLimit %u bytes for stage %#x, exceeding limit %u bytes.\n",
+                    meta->hash, meta->group_shared_limit_bytes, stage, max_shared);
+            return false;
+        }
+    }
+
     return true;
+}
+
+bool d3d12_device_validate_shader_meta(struct d3d12_device *device, const struct vkd3d_shader_meta *meta)
+{
+    return d3d12_device_validate_shader_meta_for_stage(device, VK_SHADER_STAGE_COMPUTE_BIT, meta);
 }
 
 /* Inline queue mode (amdgpu-wddm fork): the device may start no thread. The fence workers, the
@@ -12329,7 +12535,7 @@ HRESULT vkd3d_create_adapter_caps(const struct vkd3d_device_create_info *create_
 /* The features d3d12_device_check_feature_support() answers from the capability policy, the physical device and
  * vkd3d-proton's constants alone. The others read state of a device (PLACED_RESOURCE_SUPPORT_INFO sizes a
  * resource) or are not features vkd3d-proton answers. */
-static bool vkd3d_adapter_caps_answers(D3D12_FEATURE feature)
+bool vkd3d_adapter_caps_answers(D3D12_FEATURE feature)
 {
     switch (feature)
     {
@@ -12376,6 +12582,10 @@ static bool vkd3d_adapter_caps_answers(D3D12_FEATURE feature)
         case D3D12_FEATURE_BYTECODE_BYPASS_HASH_SUPPORTED:
         case D3D12_FEATURE_SHADER_CACHE_ABI_SUPPORT:
         case D3D12_FEATURE_BARRIER_LAYOUT:
+        case D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS:
+        case D3D12_FEATURE_DEBUG_BREAK:
+        case D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT:
+        case D3D12_FEATURE_UAV_OF_DEPTH_STENCIL:
             return true;
 
         default:
