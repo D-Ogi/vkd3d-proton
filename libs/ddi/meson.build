@@ -135,3 +135,13 @@ amdgpu_wddm_vkd3d_sm610_m2a_test = executable('amdgpu_wddm_vkd3d_sm610_m2a_test'
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-sm610-m2a', amdgpu_wddm_vkd3d_sm610_m2a_test, timeout : 30)
+
+# Phase 2 Milestone 2B: the cooperative matrix capability cache that HLSL Linear Algebra and the
+# FSR4 / AGS WMMA gate read, the retail 1.621 Linear Algebra IDL contract, the per-IP tier decision,
+# the two capability queries and the conversion destination layout; no GPU, no device.
+amdgpu_wddm_vkd3d_sm610_linalg_test = executable('amdgpu_wddm_vkd3d_sm610_linalg_test',
+  'sm610_linalg_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-sm610-linalg', amdgpu_wddm_vkd3d_sm610_linalg_test, timeout : 30)

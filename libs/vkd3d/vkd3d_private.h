@@ -36,6 +36,7 @@
 #include "vkd3d_pgp_view.h"
 #include "vkd3d_pgp_so.h"
 #include "vkd3d_bc250_surface.h"
+#include "vkd3d_cooperative_matrix.h"
 #include "vkd3d_pipeline_query_suspend.h"
 #include "vkd3d_compile_admission.h"
 #include "vkd3d_threads.h"
@@ -6500,6 +6501,12 @@ struct vkd3d_physical_device_info
     bool depth_aspect_copy_on_transfer;
     bool stencil_aspect_copy_on_compute;
     bool stencil_aspect_copy_on_transfer;
+
+    /* amdgpu-wddm fork: the cooperative matrix property lists, queried once and distilled
+     * (vkd3d_cooperative_matrix.h). The FSR4 / AGS WMMA gate and HLSL Linear Algebra both read it,
+     * and neither queries Vulkan again. It holds what the driver reported, so a consumer that also
+     * depends on the gate's verdict must read the feature bits as well. */
+    struct vkd3d_cooperative_matrix_caps cooperative_matrix_caps;
 };
 
 struct d3d12_caps
