@@ -575,9 +575,12 @@ static HRESULT d3d12_root_signature_info_from_desc(struct d3d12_root_signature_i
          * Worst case scenarios:
          * - 32 root CBVs -> all 32 push descriptors are used. No push constants.
          * - Root constants > 128 bytes, 15 root CBVs. 1 push descriptor for push UBO. Can hoist 16 other descriptors.
-         * Just base the amount of descriptors we can hoist on the root signature cost. This is simple and is trivially correct. */
+         * Just base the amount of descriptors we can hoist on the root signature cost. This is simple and is trivially correct.
+         * The budget is D3D12_MAX_ROOT_COST, also for a root signature of the DDI limit (VKD3D_MAX_ROOT_COST):
+         * above it nothing is hoisted. */
         info->hoist_descriptor_count = min(info->hoist_descriptor_count, VKD3D_MAX_HOISTED_DESCRIPTORS);
-        info->hoist_descriptor_count = min(info->hoist_descriptor_count, (D3D12_MAX_ROOT_COST - info->cost) / 2);
+        info->hoist_descriptor_count = min(info->hoist_descriptor_count,
+                info->cost < D3D12_MAX_ROOT_COST ? (D3D12_MAX_ROOT_COST - info->cost) / 2 : 0);
 
         info->push_descriptor_count += info->hoist_descriptor_count;
         info->binding_count += info->hoist_descriptor_count;
@@ -701,7 +704,7 @@ static HRESULT d3d12_root_signature_init_push_constants(struct d3d12_root_signat
          * with robustness most likely. */
 
         d3d12_root_signature_add_root_parameter_mapping(root_signature, i, push_constant_range->size);
-        root_signature->root_constant_mask |= 1ull << i;
+        vkd3d_root_parameter_mask_set(&root_signature->root_constant_mask, i);
 
         root_signature->parameters[i].parameter_type = p->ParameterType;
         root_signature->parameters[i].constant.constant_index = push_constant_range->size / sizeof(uint32_t);
@@ -909,7 +912,7 @@ static HRESULT d3d12_root_signature_init_root_descriptor_tables(struct d3d12_roo
         local_table_offset = align(local_table_offset, sizeof(VkDeviceAddress));
 
         if (!local_root_signature)
-            root_signature->descriptor_table_mask |= 1ull << i;
+            vkd3d_root_parameter_mask_set(&root_signature->descriptor_table_mask, i);
 
         table = &root_signature->parameters[i].descriptor_table;
         range_count = p->DescriptorTable.NumDescriptorRanges;
@@ -1042,7 +1045,7 @@ static HRESULT d3d12_root_signature_init_root_descriptor_tables(struct d3d12_roo
                     }
 #ifdef VKD3D_ENABLE_BREADCRUMBS
                     if (!local_root_signature)
-                        root_signature->descriptor_table_mask_sampler |= 1ull << i;
+                        vkd3d_root_parameter_mask_set(&root_signature->descriptor_table_mask_sampler, i);
 #endif
                     break;
                 case D3D12_DESCRIPTOR_RANGE_TYPE_CBV:
@@ -1259,7 +1262,7 @@ static HRESULT d3d12_root_signature_init_root_descriptors(struct d3d12_root_sign
                     vk_binding->stageFlags = vkd3d_vk_stage_flags_from_visibility(p->ShaderVisibility);
                     vk_binding->pImmutableSamplers = NULL;
 
-                    root_signature->root_descriptor_push_mask |= 1ull << hoisted_parameter_index;
+                    vkd3d_root_parameter_mask_set(&root_signature->root_descriptor_push_mask, hoisted_parameter_index);
                     hoist_desc = &root_signature->hoist_info.desc[root_signature->hoist_info.num_desc];
                     hoist_desc->table_index = i;
                     hoist_desc->parameter_index = hoisted_parameter_index;
@@ -1309,12 +1312,12 @@ static HRESULT d3d12_root_signature_init_root_descriptors(struct d3d12_root_sign
             vk_binding->descriptorCount = 1;
             vk_binding->stageFlags = vkd3d_vk_stage_flags_from_visibility(p->ShaderVisibility);
             vk_binding->pImmutableSamplers = NULL;
-            root_signature->root_descriptor_push_mask |= 1ull << i;
+            vkd3d_root_parameter_mask_set(&root_signature->root_descriptor_push_mask, i);
 
             d3d12_root_signature_add_root_descriptor_mapping(root_signature, i, context->vk_set, context->vk_binding);
         }
         else
-            root_signature->root_descriptor_raw_va_mask |= 1ull << i;
+            vkd3d_root_parameter_mask_set(&root_signature->root_descriptor_raw_va_mask, i);
 
         binding = &root_signature->bindings[context->binding_index];
         binding->type = vkd3d_descriptor_type_from_d3d12_root_parameter_type(p->ParameterType);
@@ -1409,10 +1412,12 @@ static HRESULT d3d12_root_signature_init_root_descriptors(struct d3d12_root_sign
     }
 #endif
 
-    /* This should never happen. Min requirement for push descriptors is 32 and we can always fit into that limit. */
+    /* Min requirement for push descriptors is 32, and a root signature of D3D12_MAX_ROOT_COST always fits into that
+     * limit. A DDI root signature of up to VKD3D_MAX_ROOT_COST can have more root descriptors than that on a device
+     * that does not read root CBVs through raw VAs. */
     if (j > root_signature->device->device_info.push_descriptor_properties.maxPushDescriptors)
     {
-        ERR("Number of descriptors %u exceeds push descriptor limit of %u.\n",
+        WARN("Number of descriptors %u exceeds push descriptor limit of %u.\n",
                 j, root_signature->device->device_info.push_descriptor_properties.maxPushDescriptors);
         vkd3d_free(vk_binding_info);
         return E_OUTOFMEMORY;
@@ -1832,6 +1837,14 @@ static HRESULT d3d12_root_signature_init_global_mappings(struct d3d12_root_signa
     return S_OK;
 }
 
+/* As the D3D12 API, the cost limit of an application root signature. As the engine of a user mode driver (the DDI
+ * embedder), every root signature comes from the D3D12 runtime, which checks the application limit itself and can
+ * add root arguments up to the DDI limit. */
+static unsigned int d3d12_root_signature_get_max_cost(void)
+{
+    return vkd3d_config_is_ddi_embedder() ? VKD3D_MAX_ROOT_COST : D3D12_MAX_ROOT_COST;
+}
+
 static HRESULT d3d12_root_signature_init_global(struct d3d12_root_signature *root_signature,
         struct d3d12_device *device, const D3D12_ROOT_SIGNATURE_DESC2 *desc)
 {
@@ -1863,11 +1876,13 @@ static HRESULT d3d12_root_signature_init_global(struct d3d12_root_signature *roo
     if (FAILED(hr = d3d12_root_signature_info_from_desc(&info, device, desc)))
         return hr;
 
-    if (info.cost > D3D12_MAX_ROOT_COST)
+    if (info.cost > d3d12_root_signature_get_max_cost())
     {
-        WARN("Root signature cost %u exceeds maximum allowed cost.\n", info.cost);
+        WARN("Root signature cost %u exceeds maximum allowed cost %u.\n", info.cost,
+                d3d12_root_signature_get_max_cost());
         return E_INVALIDARG;
     }
+    assert(info.parameter_count <= VKD3D_MAX_ROOT_PARAMETERS);
 
     root_signature->binding_count = info.binding_count;
     root_signature->parameter_count = info.parameter_count;
@@ -1918,10 +1933,20 @@ static HRESULT d3d12_root_signature_init_global(struct d3d12_root_signature *roo
         return hr;
 
     /* If we cannot contain the push constants, fall back to push UBO everywhere.
-     * This is a nonissue on heap, since it's pushDataSize and it's guaranteed to be at least 256. */
+     * On heap the root arguments are push data. maxPushDataSize is at least 256 bytes, which holds
+     * D3D12_MAX_ROOT_COST; a root signature of the DDI limit can need more, and heap has no push UBO path. */
     if (!d3d12_device_use_descriptor_heap(device))
+    {
         if (push_constant_range.size > vk_device_properties->limits.maxPushConstantsSize)
             d3d12_root_signature_add_common_flags(root_signature, VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK);
+    }
+    else if (push_constant_range.size > device->device_info.descriptor_heap_properties.maxPushDataSize)
+    {
+        WARN("Root signature cost %u needs %u bytes of push data, the device has %u.\n", info.cost,
+                push_constant_range.size,
+                (unsigned int)device->device_info.descriptor_heap_properties.maxPushDataSize);
+        return E_INVALIDARG;
+    }
 
     d3d12_root_signature_init_extra_bindings(root_signature, &info);
 

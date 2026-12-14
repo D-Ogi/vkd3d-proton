@@ -2097,6 +2097,98 @@ struct vkd3d_descriptor_hoist_info
     unsigned int num_desc;
 };
 
+/* The root signature cost that a driver takes: D3D12DDI_MAX_ROOT_COST of d3d12umddi.h (WDK). The D3D12 runtime
+ * refuses an application root signature above D3D12_MAX_ROOT_COST (64 DWORDs), and it can add root arguments for
+ * system instrumentation up to this limit (DirectX-Specs d3d/ResourceBinding.md, "Additional Root Argument
+ * Capacity For System Instrumentation"). d3d12_root_signature_get_max_cost() selects the limit. */
+#define VKD3D_MAX_ROOT_COST 128
+
+/* A root parameter costs one DWORD or more. A hoisted descriptor adds a root parameter only within
+ * D3D12_MAX_ROOT_COST, so the count of root parameters, hoisted ones included, is not above the cost limit. */
+#define VKD3D_MAX_ROOT_PARAMETERS VKD3D_MAX_ROOT_COST
+
+/* A set of root parameter indices, for the masks of root signatures and pipeline bindings. */
+struct vkd3d_root_parameter_mask
+{
+    uint64_t words[VKD3D_MAX_ROOT_PARAMETERS / 64];
+};
+
+static inline void vkd3d_root_parameter_mask_clear(struct vkd3d_root_parameter_mask *mask)
+{
+    memset(mask, 0, sizeof(*mask));
+}
+
+static inline void vkd3d_root_parameter_mask_fill(struct vkd3d_root_parameter_mask *mask)
+{
+    memset(mask, 0xff, sizeof(*mask));
+}
+
+static inline void vkd3d_root_parameter_mask_set(struct vkd3d_root_parameter_mask *mask, unsigned int index)
+{
+    assert(index < VKD3D_MAX_ROOT_PARAMETERS);
+    mask->words[index / 64] |= 1ull << (index % 64);
+}
+
+/* False for an index above the limit: the index of a command list call is not validated. */
+static inline bool vkd3d_root_parameter_mask_test(const struct vkd3d_root_parameter_mask *mask, unsigned int index)
+{
+    return index < VKD3D_MAX_ROOT_PARAMETERS && (mask->words[index / 64] & (1ull << (index % 64)));
+}
+
+static inline bool vkd3d_root_parameter_mask_is_empty(const struct vkd3d_root_parameter_mask *mask)
+{
+    uint64_t any = 0;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(mask->words); ++i)
+        any |= mask->words[i];
+    return !any;
+}
+
+static inline void vkd3d_root_parameter_mask_or(struct vkd3d_root_parameter_mask *dst,
+        const struct vkd3d_root_parameter_mask *src)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(dst->words); ++i)
+        dst->words[i] |= src->words[i];
+}
+
+static inline void vkd3d_root_parameter_mask_and(struct vkd3d_root_parameter_mask *dst,
+        const struct vkd3d_root_parameter_mask *src)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(dst->words); ++i)
+        dst->words[i] &= src->words[i];
+}
+
+static inline bool vkd3d_root_parameter_mask_intersects(const struct vkd3d_root_parameter_mask *a,
+        const struct vkd3d_root_parameter_mask *b)
+{
+    uint64_t any = 0;
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(a->words); ++i)
+        any |= a->words[i] & b->words[i];
+    return !!any;
+}
+
+/* Removes the lowest index from a mask that is not empty, and returns it. */
+static inline unsigned int vkd3d_root_parameter_mask_iter(struct vkd3d_root_parameter_mask *mask)
+{
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(mask->words); ++i)
+    {
+        if (mask->words[i])
+            return i * 64 + vkd3d_bitmask_iter64(&mask->words[i]);
+    }
+
+    assert(!"Empty root parameter mask.");
+    return VKD3D_MAX_ROOT_PARAMETERS;
+}
+
 enum vkd3d_root_signature_heap_redzone_style
 {
     VKD3D_ROOT_SIGNATURE_HEAP_REDZONE_STYLE_NONE = 0,
@@ -2128,13 +2220,13 @@ struct d3d12_root_signature
     uint32_t sampler_descriptor_set;
     uint32_t root_descriptor_set;
 
-    uint64_t descriptor_table_mask;
+    struct vkd3d_root_parameter_mask descriptor_table_mask;
 #ifdef VKD3D_ENABLE_BREADCRUMBS
-    uint64_t descriptor_table_mask_sampler;
+    struct vkd3d_root_parameter_mask descriptor_table_mask_sampler;
 #endif
-    uint64_t root_constant_mask;
-    uint64_t root_descriptor_raw_va_mask;
-    uint64_t root_descriptor_push_mask;
+    struct vkd3d_root_parameter_mask root_constant_mask;
+    struct vkd3d_root_parameter_mask root_descriptor_raw_va_mask;
+    struct vkd3d_root_parameter_mask root_descriptor_push_mask;
 
     D3D12_ROOT_SIGNATURE_FLAGS d3d12_flags;
 
@@ -3324,20 +3416,24 @@ struct vkd3d_pipeline_bindings
     VkDescriptorSet static_sampler_set;
     uint32_t dirty_flags; /* vkd3d_pipeline_dirty_flags */
 
-    uint32_t descriptor_tables[D3D12_MAX_ROOT_COST];
+    /* By root parameter index. */
+    uint32_t descriptor_tables[VKD3D_MAX_ROOT_PARAMETERS];
     /* amdgpu-wddm fork: the bound root signature's descriptor_tables in table order, which is the block
      * d3d12_command_list_update_descriptor_table_offsets pushes. Kept by the table sets and gathered again when the
      * root signature changes (draw-path2). */
-    uint32_t descriptor_table_offsets[D3D12_MAX_ROOT_COST];
+    uint32_t descriptor_table_offsets[VKD3D_MAX_ROOT_PARAMETERS];
+    /* By descriptor set index. */
     uint64_t legacy_descriptor_set_dirty_mask;
 
-    /* Needed when VK_KHR_push_descriptor is not available. */
-    struct vkd3d_root_descriptor_info root_descriptors[D3D12_MAX_ROOT_COST];
-    uint64_t root_descriptor_dirty_mask;
-    uint64_t root_descriptor_active_mask;
+    /* By root parameter index. Needed when VK_KHR_push_descriptor is not available. */
+    struct vkd3d_root_descriptor_info root_descriptors[VKD3D_MAX_ROOT_PARAMETERS];
+    struct vkd3d_root_parameter_mask root_descriptor_dirty_mask;
+    struct vkd3d_root_parameter_mask root_descriptor_active_mask;
 
-    uint32_t root_constants[D3D12_MAX_ROOT_COST];
-    uint64_t root_constant_dirty_mask;
+    /* By DWORD offset in the root argument block. */
+    uint32_t root_constants[VKD3D_MAX_ROOT_COST];
+    /* By root parameter index. */
+    struct vkd3d_root_parameter_mask root_constant_dirty_mask;
 };
 
 struct vkd3d_dynamic_state
@@ -3962,8 +4058,8 @@ struct vkd3d_bc250_hint_state
     const struct d3d12_descriptor_heap *heap;
     uint64_t hash;
     const struct d3d12_root_signature *rs_masks;
-    uint64_t table_mask;
-    uint64_t root_mask;
+    struct vkd3d_root_parameter_mask table_mask;
+    struct vkd3d_root_parameter_mask root_mask;
 };
 
 /* Writes the barrier counters if they changed since the last line (a device's end). */
@@ -4296,10 +4392,12 @@ static inline bool d3d12_command_list_clear_uav_pending(struct d3d12_command_lis
 
 #define VKD3D_DESCRIPTOR_HEAP_META_PUSH_DATA_OFFSET 64
 
+/* The root argument block: the raw VA root descriptors, then the root constants, then the descriptor table offsets.
+ * Each one costs its size in DWORDs. */
 union vkd3d_root_parameter_data
 {
-    uint32_t root_constants[D3D12_MAX_ROOT_COST];
-    VkDeviceAddress root_descriptor_vas[D3D12_MAX_ROOT_COST / 2];
+    uint32_t root_constants[VKD3D_MAX_ROOT_COST];
+    VkDeviceAddress root_descriptor_vas[VKD3D_MAX_ROOT_COST / 2];
 };
 
 void d3d12_command_list_fetch_root_parameter_data(struct d3d12_command_list *list,
@@ -4718,7 +4816,7 @@ struct d3d12_command_signature
         } dgc;
         struct
         {
-            int32_t source_offsets[D3D12_MAX_ROOT_COST];
+            int32_t source_offsets[VKD3D_MAX_ROOT_COST];
             uint32_t dispatch_offset_words;
         } compute;
     } state_template;

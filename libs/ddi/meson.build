@@ -135,3 +135,12 @@ amdgpu_wddm_vkd3d_root_descriptor_size_query_test = executable('amdgpu_wddm_vkd3
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-root-descriptor-size-query', amdgpu_wddm_vkd3d_root_descriptor_size_query_test, timeout : 30)
+
+# Root signature cost limits of the API and of the DDI engine, the parameter masks above index 63 and the root
+# argument block; no GPU.
+amdgpu_wddm_vkd3d_root_cost_test = executable('amdgpu_wddm_vkd3d_root_cost_test',
+  'root_cost_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-root-cost', amdgpu_wddm_vkd3d_root_cost_test, timeout : 30)
