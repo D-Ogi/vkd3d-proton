@@ -126,3 +126,12 @@ amdgpu_wddm_vkd3d_batch18_planar_surface_test = executable('amdgpu_wddm_vkd3d_ba
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-batch18-planar-surface', amdgpu_wddm_vkd3d_batch18_planar_surface_test, timeout : 30)
+
+# Root descriptor accesses that need a buffer size, against the descriptor heap mappings of real root signatures
+# and the legacy translation; no GPU.
+amdgpu_wddm_vkd3d_root_descriptor_size_query_test = executable('amdgpu_wddm_vkd3d_root_descriptor_size_query_test',
+  'root_descriptor_size_query_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-root-descriptor-size-query', amdgpu_wddm_vkd3d_root_descriptor_size_query_test, timeout : 30)

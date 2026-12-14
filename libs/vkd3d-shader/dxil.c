@@ -159,8 +159,6 @@ struct vkd3d_dxil_remap_info
     unsigned int binding_count;
     unsigned int num_root_descriptors;
     unsigned int descriptor_table_offset_words;
-    unsigned int min_ssbo_alignment;
-    unsigned int ssbo_robustness_size_alignment;
     vkd3d_shader_quirks_t quirks;
     bool skip_heap_lowering;
     bool local_root_signature;
@@ -196,34 +194,29 @@ static dxil_spv_bool dxil_remap_inner(
                 if (d3d_binding->kind == DXIL_SPV_RESOURCE_KIND_TYPED_BUFFER)
                     return DXIL_SPV_FALSE;
 
-                /* A root SSBO is mapped to a push address and has no range.
-                 * dxil-spirv bounds a 16-bit structured access with OpArrayLength
-                 * when the stride is not a multiple of the robustness size alignment,
-                 * and a push address cannot give that length. A root descriptor
-                 * has no bounds in D3D12, so use BDA for these strides. */
-                bool unbounded_ssbo_risk = !remap->local_root_signature &&
-                        d3d_binding->kind == DXIL_SPV_RESOURCE_KIND_STRUCTURED_BUFFER &&
-                        d3d_binding->alignment < remap->ssbo_robustness_size_alignment;
-
+                /* With heap lowering, a root SRV or UAV is not an SSBO at a set and binding:
+                 * VK_EXT_descriptor_heap would map that SSBO from a push address
+                 * (VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT), and a buffer mapped from an
+                 * address has no length. dxil-spirv reads the length of an SSBO with
+                 * OpArrayLength for GetDimensions and for the bounds of 16-bit structured
+                 * accesses, which VUID-VkPipelineShaderStageCreateInfo-pNext-11378 forbids
+                 * on an address mapping. A D3D12 root descriptor has no size, so a BDA
+                 * pointer is the exact equivalent: it is also the path without heap
+                 * lowering and the path for alignments that an SSBO cannot meet. */
                 if ((remap->shader_interface_flags & VKD3D_SHADER_INTERFACE_HEAP_LOWERING) &&
                     (descriptor_type == VKD3D_SHADER_DESCRIPTOR_TYPE_CBV ||
-                        d3d_binding->kind == DXIL_SPV_RESOURCE_KIND_RT_ACCELERATION_STRUCTURE ||
-                        (remap->min_ssbo_alignment <= d3d_binding->alignment && !unbounded_ssbo_risk)))
+                        d3d_binding->kind == DXIL_SPV_RESOURCE_KIND_RT_ACCELERATION_STRUCTURE))
                 {
                     if (d3d_binding->kind == DXIL_SPV_RESOURCE_KIND_RT_ACCELERATION_STRUCTURE)
                         vk_binding->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
-                    else if (descriptor_type == VKD3D_SHADER_DESCRIPTOR_TYPE_CBV)
-                        vk_binding->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO;
                     else
-                        vk_binding->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO_SCALAR_ALIGNED;
+                        vk_binding->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO;
 
                     vk_binding->set = binding->binding.set;
                     vk_binding->binding = binding->binding.binding;
                 }
                 else
                 {
-                    /* In some cases we cannot use SSBOs due to alignment requirements.
-                     * Just fallback to good old BDA. */
                     vk_binding->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS;
                     vk_binding->root_constant_index = root_descriptor_index;
                 }
@@ -332,8 +325,6 @@ static dxil_spv_bool dxil_remap(const struct vkd3d_dxil_remap_userdata *remap,
     remap_info.descriptor_table_offset_words = shader_interface_info->descriptor_tables.offset / sizeof(uint32_t);
     remap_info.num_root_descriptors = remap->num_root_descriptors;
     remap_info.shader_interface_flags = shader_interface_info->flags;
-    remap_info.min_ssbo_alignment = shader_interface_info->min_ssbo_alignment;
-    remap_info.ssbo_robustness_size_alignment = shader_interface_info->ssbo_robustness_size_alignment;
     remap_info.quirks = remap->quirks;
     remap_info.skip_heap_lowering = remap->skip_heap_lowering ||
             (shader_interface_info->ssbo_exact_size_metadata_offset &&
@@ -396,12 +387,9 @@ static dxil_spv_bool dxil_srv_remap(void *userdata, const dxil_spv_d3d_binding *
     if (use_ssbo && dxil_remap(remap, VKD3D_SHADER_DESCRIPTOR_TYPE_SRV,
             d3d_binding, &vk_binding->buffer_binding, resource_flags_ssbo))
     {
-        /* For heap, we may turn a root SSBO into BDA if alignments don't work out. */
-        if (vk_binding->buffer_binding.descriptor_type != DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS &&
-            vk_binding->buffer_binding.descriptor_type != DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO_SCALAR_ALIGNED)
-        {
+        /* A root SRV is a BDA pointer (dxil_remap_inner). */
+        if (vk_binding->buffer_binding.descriptor_type != DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS)
             vk_binding->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
-        }
 
         if (shader_interface_info->flags & VKD3D_SHADER_INTERFACE_SSBO_OFFSET_BUFFER)
         {
@@ -594,12 +582,9 @@ static dxil_spv_bool dxil_uav_remap(void *userdata, const dxil_spv_uav_d3d_bindi
         if (dxil_remap(remap, VKD3D_SHADER_DESCRIPTOR_TYPE_UAV, &d3d_binding->d3d_binding,
                 &vk_binding->buffer_binding, resource_flags_ssbo))
         {
-            /* For heap, we may turn a root SSBO into BDA if alignments don't work out. */
-            if (vk_binding->buffer_binding.descriptor_type != DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS &&
-                vk_binding->buffer_binding.descriptor_type != DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO_SCALAR_ALIGNED)
-            {
+            /* A root UAV is a BDA pointer (dxil_remap_inner). */
+            if (vk_binding->buffer_binding.descriptor_type != DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_BUFFER_DEVICE_ADDRESS)
                 vk_binding->buffer_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
-            }
 
             if (shader_interface_info->flags & VKD3D_SHADER_INTERFACE_SSBO_OFFSET_BUFFER)
             {
@@ -2275,34 +2260,20 @@ int vkd3d_shader_compile_dxil_export_ex(const struct vkd3d_shader_code *dxil,
                 }
                 break;
 
+            /* A local root SRV or UAV is always the pointer that dxil-spirv reads from the shader record,
+             * also with heap lowering. As an SSBO it would be mapped from the shader record address
+             * (VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_ADDRESS_EXT), which has no length for
+             * OpArrayLength (see dxil_remap_inner for global root descriptors). */
             case D3D12_ROOT_PARAMETER_TYPE_SRV:
-                if (root_desc_heap_lowering && shader_interface_info->min_ssbo_alignment == 1)
-                {
-                    /* If we risk having to fallback to raw BDA due to alignment rules, we just force BDA path. */
-                    dxil_spv_converter_add_local_root_descriptor(converter,
-                            DXIL_SPV_RESOURCE_CLASS_SAMPLER, UINT32_MAX, UINT32_MAX);
-                }
-                else
-                {
-                    dxil_spv_converter_add_local_root_descriptor(converter,
-                            DXIL_SPV_RESOURCE_CLASS_SRV, root_parameter->descriptor.binding->register_space,
-                            root_parameter->descriptor.binding->register_index);
-                }
+                dxil_spv_converter_add_local_root_descriptor(converter,
+                        DXIL_SPV_RESOURCE_CLASS_SRV, root_parameter->descriptor.binding->register_space,
+                        root_parameter->descriptor.binding->register_index);
                 break;
 
             case D3D12_ROOT_PARAMETER_TYPE_UAV:
-                if (root_desc_heap_lowering && shader_interface_info->min_ssbo_alignment == 1)
-                {
-                    /* If we risk having to fallback to raw BDA due to alignment rules, we just force BDA path. */
-                    dxil_spv_converter_add_local_root_descriptor(converter,
-                            DXIL_SPV_RESOURCE_CLASS_SAMPLER, UINT32_MAX, UINT32_MAX);
-                }
-                else
-                {
-                    dxil_spv_converter_add_local_root_descriptor(converter,
-                            DXIL_SPV_RESOURCE_CLASS_UAV, root_parameter->descriptor.binding->register_space,
-                            root_parameter->descriptor.binding->register_index);
-                }
+                dxil_spv_converter_add_local_root_descriptor(converter,
+                        DXIL_SPV_RESOURCE_CLASS_UAV, root_parameter->descriptor.binding->register_space,
+                        root_parameter->descriptor.binding->register_index);
                 break;
 
             default:
