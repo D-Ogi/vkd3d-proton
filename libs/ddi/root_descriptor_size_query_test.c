@@ -11,7 +11,8 @@
  *
  * The test creates root signatures through the engine entry on devices with the RADV GFX10 limits, translates
  * DXC and FXC shaders that need the size of root descriptors (GetDimensions, and the bounds of a 16-bit structured
- * access) with the shader interface that the pipeline gets, and checks the SPIR-V:
+ * access), and a ray generation shader with an acceleration structure in a local root descriptor, with the shader
+ * interface that the pipeline gets, and checks the SPIR-V:
  * - against the mappings of the root signatures: every descriptor variable has a mapping, and no OpArrayLength
  *   reads a variable that is mapped from an address;
  * - against the translation on the legacy descriptor set path of the same device: the same number of
@@ -30,6 +31,7 @@
 #define SPV_OP_ARRAY_LENGTH 68
 #define SPV_OP_DECORATE 71
 #define SPV_OP_COPY_OBJECT 83
+#define SPV_OP_CONVERT_U_TO_ACCELERATION_STRUCTURE 4447
 #define SPV_DECORATION_BINDING 33
 #define SPV_DECORATION_DESCRIPTOR_SET 34
 #define SPV_STORAGE_CLASS_PUSH_CONSTANT 9
@@ -47,6 +49,7 @@ struct spirv_check_result
     unsigned int physical_pointer_type_count;
     unsigned int push_constant_variable_count;
     unsigned int shader_record_variable_count;
+    unsigned int address_to_acceleration_structure_count;
 };
 
 struct shader_fixture
@@ -152,6 +155,10 @@ static void check_spirv(const char *name, const uint32_t *words, size_t word_cou
         else if (op == SPV_OP_TYPE_POINTER && count == 4 && words[i + 2] == SPV_STORAGE_CLASS_PHYSICAL_STORAGE_BUFFER)
         {
             ++result->physical_pointer_type_count;
+        }
+        else if (op == SPV_OP_CONVERT_U_TO_ACCELERATION_STRUCTURE)
+        {
+            ++result->address_to_acceleration_structure_count;
         }
         i += count;
     }
@@ -317,10 +324,12 @@ static bool translate(struct d3d12_device *device, const struct d3d12_root_signa
 
     check_spirv(name, spirv.code, spirv.size / sizeof(uint32_t), mappings, mapping_count, result);
     printf("%s: %zu bytes, OpArrayLength %u (on an address mapping %u), unmapped variables %u, "
-            "PhysicalStorageBuffer pointer types %u, PushConstant variables %u, ShaderRecordBuffer variables %u\n",
+            "PhysicalStorageBuffer pointer types %u, PushConstant variables %u, ShaderRecordBuffer variables %u, "
+            "OpConvertUToAccelerationStructureKHR %u\n",
             name, spirv.size, result->array_length_count, result->address_array_length_count,
             result->unmapped_variable_count, result->physical_pointer_type_count,
-            result->push_constant_variable_count, result->shader_record_variable_count);
+            result->push_constant_variable_count, result->shader_record_variable_count,
+            result->address_to_acceleration_structure_count);
 
     free(mappings);
     vkd3d_shader_free_shader_code(&spirv);
@@ -378,11 +387,12 @@ static void init_root_descriptor(D3D12_ROOT_PARAMETER1 *parameter, D3D12_ROOT_PA
 }
 
 /* The root signatures of the fixtures. Compute: u0 in space 1, t0 and u1 as root descriptors. Ray generation: u0
- * in space 1 in the global root signature, t0 and u1 in space 2 in the local one. */
+ * in space 1 in the global root signature, t0, u1 and t2 (the acceleration structure) in space 2 in the local
+ * one. */
 static bool create_root_signatures(struct d3d12_device *device, bool ray_tracing,
         struct d3d12_root_signature **global, struct d3d12_root_signature **local)
 {
-    D3D12_ROOT_PARAMETER1 global_parameters[3], local_parameters[2];
+    D3D12_ROOT_PARAMETER1 global_parameters[3], local_parameters[3];
     D3D12_ROOT_SIGNATURE_DESC1 desc;
     HRESULT hr;
 
@@ -401,6 +411,7 @@ static bool create_root_signatures(struct d3d12_device *device, bool ray_tracing
 
     init_root_descriptor(&local_parameters[0], D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 2);
     init_root_descriptor(&local_parameters[1], D3D12_ROOT_PARAMETER_TYPE_UAV, 1, 2);
+    init_root_descriptor(&local_parameters[2], D3D12_ROOT_PARAMETER_TYPE_SRV, 2, 2);
     desc.NumParameters = ARRAY_SIZE(local_parameters);
     desc.pParameters = local_parameters;
     desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE;
@@ -423,6 +434,8 @@ static const struct shader_fixture fixtures[] =
     {"FXC cs_5_1 unbounded arrays", root_size_query_fxc_array, sizeof(root_size_query_fxc_array), NULL},
     {"DXC lib_6_3 local root descriptors", root_size_query_dxc_raygen, sizeof(root_size_query_dxc_raygen),
             "main_rgen"},
+    {"DXC lib_6_3 local acceleration structure", root_size_query_dxc_raygen_as,
+            sizeof(root_size_query_dxc_raygen_as), "main_rgen_as"},
 };
 
 /* Translates every fixture on one binding model. On the descriptor heap path, d3d12core turns heap robustness on
@@ -489,10 +502,20 @@ static void test_root_descriptor_size_query(void)
 
             if (!legacy_ok[i])
                 continue;
-            /* The legacy path reads root descriptors through BDA pointers and has no size query on them. */
-            CHECK(!legacy[i].array_length_count && legacy[i].physical_pointer_type_count,
-                    "%s, legacy: OpArrayLength %u, PhysicalStorageBuffer pointer types %u", name,
-                    legacy[i].array_length_count, legacy[i].physical_pointer_type_count);
+            /* The legacy path reads root descriptors through BDA pointers and has no size query on them. An
+             * acceleration structure in a root descriptor is an address that the shader converts. */
+            if (legacy[i].address_to_acceleration_structure_count)
+                CHECK(!legacy[i].array_length_count, "%s, legacy: OpArrayLength %u", name,
+                        legacy[i].array_length_count);
+            else
+                CHECK(!legacy[i].array_length_count && legacy[i].physical_pointer_type_count,
+                        "%s, legacy: OpArrayLength %u, PhysicalStorageBuffer pointer types %u", name,
+                        legacy[i].array_length_count, legacy[i].physical_pointer_type_count);
+            CHECK(heap[i].address_to_acceleration_structure_count ==
+                    legacy[i].address_to_acceleration_structure_count,
+                    "%s, heap robustness %u: OpConvertUToAccelerationStructureKHR %u, legacy %u", name, robust,
+                    heap[i].address_to_acceleration_structure_count,
+                    legacy[i].address_to_acceleration_structure_count);
             CHECK(heap[i].array_length_count == legacy[i].array_length_count,
                     "%s, heap robustness %u: OpArrayLength %u, legacy %u", name, robust,
                     heap[i].array_length_count, legacy[i].array_length_count);

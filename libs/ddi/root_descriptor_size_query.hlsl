@@ -10,11 +10,14 @@
  *   size alignment.
  * - RAYGEN: GetDimensions on t0 and u1 in space 2, which a local root signature binds as root
  *   descriptors in the shader record.
+ * - RAYGEN_AS: TraceRay on an acceleration structure at t2 in space 2, which a local root signature
+ *   binds as a root SRV in the shader record. It has no size query; it shows that the shader record
+ *   path also takes acceleration structures.
  *
  * Compiled with:
  *   dxc -Qstrip_reflect -Qstrip_debug -Vd -T cs_6_0 -E main [-D ARRAY] -Fo <out> root_descriptor_size_query.hlsl
  *   dxc -Qstrip_reflect -Qstrip_debug -Vd -T cs_6_2 -E main -enable-16bit-types -D HALF -Fo <out> root_descriptor_size_query.hlsl
- *   dxc -Qstrip_reflect -Qstrip_debug -Vd -T lib_6_3 -D RAYGEN -Fo <out> root_descriptor_size_query.hlsl
+ *   dxc -Qstrip_reflect -Qstrip_debug -Vd -T lib_6_3 -D RAYGEN|RAYGEN_AS -Fo <out> root_descriptor_size_query.hlsl
  *   fxc /nologo /T cs_5_1 /E main [/D ARRAY /enable_unbounded_descriptor_tables] /Fo <out> root_descriptor_size_query.hlsl
  * (dxc 1.8.2502.11 and fxc 10.0.26100.6584 of the Windows SDK 10.0.26100.0)
  */
@@ -33,6 +36,30 @@ void main_rgen()
     local_srv.GetDimensions(srv_size);
     local_uav.GetDimensions(uav_count, uav_stride);
     output.Store3(4, uint3(srv_size, uav_count, uav_stride));
+}
+
+#elif defined(RAYGEN_AS)
+
+struct ray_payload
+{
+    uint hit;
+};
+
+RaytracingAccelerationStructure local_scene : register(t2, space2);
+
+[shader("raygeneration")]
+void main_rgen_as()
+{
+    ray_payload p;
+    RayDesc ray;
+
+    ray.Origin = float3(0.0, 0.0, 0.0);
+    ray.Direction = float3(0.0, 0.0, 1.0);
+    ray.TMin = 0.0;
+    ray.TMax = 1.0;
+    p.hit = 0;
+    TraceRay(local_scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, p);
+    output.Store(16, p.hit);
 }
 
 #elif defined(HALF)
