@@ -36,6 +36,7 @@
 #include "vkd3d_pgp_view.h"
 #include "vkd3d_pgp_so.h"
 #include "vkd3d_bc250_surface.h"
+#include "vkd3d_pipeline_query_suspend.h"
 #include "vkd3d_compile_admission.h"
 #include "vkd3d_threads.h"
 #include "vkd3d_platform.h"
@@ -6892,6 +6893,7 @@ struct d3d12_device
     /* V16 1.12: the hosted ICD's bc250GetImageSurface, or NULL (vkd3d_bc250_surface.h). */
     PFN_bc250_get_image_surface bc250_get_image_surface;
     Bc250RtasToolsVisualizationProcs rtas_tools_vis_procs;
+    Bc250PipelineQuerySuspendProcs pipeline_query_suspend_procs;
     LONG refcount;
 
     VkDevice vk_device;

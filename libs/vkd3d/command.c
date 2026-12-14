@@ -22400,6 +22400,9 @@ static void d3d12_command_list_atomic_copy_buffer(struct d3d12_command_list *lis
 
     if (SUCCEEDED(hr))
     {
+        const PFN_bc250_cmd_set_pipeline_query_suspended set_pipeline_query_suspended =
+                list->device->pipeline_query_suspend_procs.cmd_set_pipeline_query_suspended;
+
         d3d12_command_list_invalidate_current_pipeline(list, true);
 
         copy_args.dst_va = dst_resource->res.va + dst_offset;
@@ -22411,11 +22414,17 @@ static void d3d12_command_list_atomic_copy_buffer(struct d3d12_command_list *lis
                 pipeline_info.vk_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                 sizeof(copy_args), &copy_args);
 
+        if (set_pipeline_query_suspended)
+            set_pipeline_query_suspended(list->cmd.vk_command_buffer, VK_TRUE);
+
         if (predicated_indirect)
             VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer,
                     predicate_scratch.buffer, predicate_scratch.offset));
         else
             VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, 1, 1, 1));
+
+        if (set_pipeline_query_suspended)
+            set_pipeline_query_suspended(list->cmd.vk_command_buffer, VK_FALSE);
 
         d3d12_command_list_mark_copy_buffer_write(list, dst_resource->res.vk_buffer,
                 dst_offset + dst_resource->mem.offset, element_size,

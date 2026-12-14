@@ -11303,6 +11303,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
         }
     }
 
+    bc250_pipeline_query_suspend_query_procs(instance->vk_global_procs.vkGetInstanceProcAddr,
+            device->vk_device, &device->pipeline_query_suspend_procs);
+
     if (FAILED(hr = vkd3d_private_store_init(&device->private_store)))
         goto out_free_vk_resources;
 

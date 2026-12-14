@@ -96,6 +96,14 @@ static struct
     unsigned int begin_cond_calls;
     unsigned int end_cond_calls;
     bool cond_active;
+
+    unsigned int query_suspend_calls;
+    unsigned int query_suspend_true_seq;
+    unsigned int query_suspend_false_seq;
+    VkCommandBuffer query_suspend_true_cmd;
+    VkCommandBuffer query_suspend_false_cmd;
+    bool query_suspended;
+    bool dispatch_while_query_suspended;
 } g_mock;
 
 static void mock_reset(void)
@@ -276,6 +284,24 @@ static void VKAPI_CALL mock_vkCmdDispatch(VkCommandBuffer cmd, uint32_t x, uint3
     g_mock.last_dispatch_y = y;
     g_mock.last_dispatch_z = z;
     g_mock.dispatch_while_conditional_active = g_mock.cond_active;
+    g_mock.dispatch_while_query_suspended = g_mock.query_suspended;
+}
+
+static void VKAPI_PTR mock_cmd_set_pipeline_query_suspended(VkCommandBuffer cmd, VkBool32 suspended)
+{
+    g_mock.query_suspend_calls++;
+    if (suspended)
+    {
+        g_mock.query_suspend_true_seq = ++g_mock.seq_counter;
+        g_mock.query_suspend_true_cmd = cmd;
+        g_mock.query_suspended = true;
+    }
+    else
+    {
+        g_mock.query_suspend_false_seq = ++g_mock.seq_counter;
+        g_mock.query_suspend_false_cmd = cmd;
+        g_mock.query_suspended = false;
+    }
 }
 
 static void VKAPI_CALL mock_vkCmdCopyBuffer2(VkCommandBuffer cmd, const VkCopyBufferInfo2 *pCopyBufferInfo)
@@ -746,12 +772,221 @@ static void test_copy_queue_fallback_and_global_barriers(void)
     destroy_mock_device(device);
 }
 
+static struct
+{
+    bool return_null_proc;
+    VkBool32 query_return;
+    uint32_t out_abi_version;
+    PFN_bc250_cmd_set_pipeline_query_suspended out_cmd_proc;
+    VkDevice seen_device;
+    uint32_t seen_input_abi_version;
+    unsigned int query_calls;
+} g_suspend_probe;
+
+static VkBool32 VKAPI_PTR mock_get_pipeline_query_suspend_procs(VkDevice device,
+        Bc250PipelineQuerySuspendProcs *out_procs)
+{
+    g_suspend_probe.query_calls++;
+    g_suspend_probe.seen_device = device;
+    if (out_procs)
+    {
+        g_suspend_probe.seen_input_abi_version = out_procs->abi_version;
+        out_procs->abi_version = g_suspend_probe.out_abi_version;
+        out_procs->cmd_set_pipeline_query_suspended = g_suspend_probe.out_cmd_proc;
+    }
+    return g_suspend_probe.query_return;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL mock_vkGetInstanceProcAddr(VkInstance instance, const char *pName)
+{
+    if (instance != VK_NULL_HANDLE || !pName)
+        return NULL;
+    if (strcmp(pName, BC250_PIPELINE_QUERY_SUSPEND_QUERY_NAME) != 0)
+        return NULL;
+    if (g_suspend_probe.return_null_proc)
+        return NULL;
+    return (PFN_vkVoidFunction)mock_get_pipeline_query_suspend_procs;
+}
+
+static void test_pipeline_query_suspend_abi_and_bracketing(void)
+{
+    const VkDevice mock_dev = (VkDevice)(uintptr_t)0xDEAD1234u;
+    Bc250PipelineQuerySuspendProcs procs;
+    bool ok;
+
+    /* 1. Valid ABI probe succeeds and populates struct. */
+    memset(&g_suspend_probe, 0, sizeof(g_suspend_probe));
+    g_suspend_probe.query_return = VK_TRUE;
+    g_suspend_probe.out_abi_version = BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION;
+    g_suspend_probe.out_cmd_proc = mock_cmd_set_pipeline_query_suspended;
+    memset(&procs, 0xAA, sizeof(procs));
+
+    ok = bc250_pipeline_query_suspend_query_procs(mock_vkGetInstanceProcAddr, mock_dev, &procs);
+    CHECK(ok, "Valid pipeline query suspend probe must succeed");
+    CHECK(g_suspend_probe.query_calls == 1u &&
+            g_suspend_probe.seen_device == mock_dev &&
+            g_suspend_probe.seen_input_abi_version == BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION,
+            "Probe must pass device and ABI version %u", BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION);
+    CHECK(procs.abi_version == BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION &&
+            procs.cmd_set_pipeline_query_suspended == mock_cmd_set_pipeline_query_suspended,
+            "Populated procs mismatch after valid probe");
+
+    /* 2. Wrong ABI version fails and zeroes output struct. */
+    memset(&g_suspend_probe, 0, sizeof(g_suspend_probe));
+    g_suspend_probe.query_return = VK_TRUE;
+    g_suspend_probe.out_abi_version = BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION + 1u;
+    g_suspend_probe.out_cmd_proc = mock_cmd_set_pipeline_query_suspended;
+    memset(&procs, 0xAA, sizeof(procs));
+
+    ok = bc250_pipeline_query_suspend_query_procs(mock_vkGetInstanceProcAddr, mock_dev, &procs);
+    CHECK(!ok && procs.abi_version == 0u && procs.reserved == 0u &&
+            procs.cmd_set_pipeline_query_suspended == NULL,
+            "Wrong ABI version must fail and zero procs");
+
+    /* 3. Query returning VK_FALSE fails and zeroes output struct. */
+    memset(&g_suspend_probe, 0, sizeof(g_suspend_probe));
+    g_suspend_probe.query_return = VK_FALSE;
+    g_suspend_probe.out_abi_version = BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION;
+    g_suspend_probe.out_cmd_proc = mock_cmd_set_pipeline_query_suspended;
+    memset(&procs, 0xAA, sizeof(procs));
+
+    ok = bc250_pipeline_query_suspend_query_procs(mock_vkGetInstanceProcAddr, mock_dev, &procs);
+    CHECK(!ok && procs.abi_version == 0u && procs.cmd_set_pipeline_query_suspended == NULL,
+            "VK_FALSE query return must fail and zero procs");
+
+    /* 4. Query returning NULL command proc fails and zeroes output struct. */
+    memset(&g_suspend_probe, 0, sizeof(g_suspend_probe));
+    g_suspend_probe.query_return = VK_TRUE;
+    g_suspend_probe.out_abi_version = BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION;
+    g_suspend_probe.out_cmd_proc = NULL;
+    memset(&procs, 0xAA, sizeof(procs));
+
+    ok = bc250_pipeline_query_suspend_query_procs(mock_vkGetInstanceProcAddr, mock_dev, &procs);
+    CHECK(!ok && procs.abi_version == 0u && procs.cmd_set_pipeline_query_suspended == NULL,
+            "NULL command proc must fail and zero procs");
+
+    /* 5. Missing named proc (non-RADV driver) fails and zeroes output struct. */
+    memset(&g_suspend_probe, 0, sizeof(g_suspend_probe));
+    g_suspend_probe.return_null_proc = true;
+    memset(&procs, 0xAA, sizeof(procs));
+
+    ok = bc250_pipeline_query_suspend_query_procs(mock_vkGetInstanceProcAddr, mock_dev, &procs);
+    CHECK(!ok && procs.abi_version == 0u && procs.cmd_set_pipeline_query_suspended == NULL,
+            "NULL lookup proc must fail and zero procs");
+
+    /* 6. NULL get_proc_addr fails and zeroes output struct. */
+    memset(&procs, 0xAA, sizeof(procs));
+    ok = bc250_pipeline_query_suspend_query_procs(NULL, mock_dev, &procs);
+    CHECK(!ok && procs.abi_version == 0u && procs.cmd_set_pipeline_query_suspended == NULL,
+            "NULL get_proc_addr must fail and zero procs");
+
+    /* 7. NULL device fails and zeroes output struct. */
+    memset(&g_suspend_probe, 0, sizeof(g_suspend_probe));
+    g_suspend_probe.query_return = VK_TRUE;
+    g_suspend_probe.out_abi_version = BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION;
+    g_suspend_probe.out_cmd_proc = mock_cmd_set_pipeline_query_suspended;
+    memset(&procs, 0xAA, sizeof(procs));
+
+    ok = bc250_pipeline_query_suspend_query_procs(mock_vkGetInstanceProcAddr, VK_NULL_HANDLE, &procs);
+    CHECK(!ok && g_suspend_probe.query_calls == 0u &&
+            procs.abi_version == 0u && procs.cmd_set_pipeline_query_suspended == NULL,
+            "NULL VkDevice must fail without calling query and zero procs");
+
+    /* 8. NULL out_procs returns false safely. */
+    ok = bc250_pipeline_query_suspend_query_procs(mock_vkGetInstanceProcAddr, mock_dev, NULL);
+    CHECK(!ok, "NULL out_procs must return false");
+
+    /* 9. Bracket AtomicCopyBufferUINT/UINT64 on DIRECT, COMPUTE, and COPY command lists. */
+    {
+        static const D3D12_COMMAND_LIST_TYPE list_types[] = {
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            D3D12_COMMAND_LIST_TYPE_COPY,
+        };
+        unsigned int idx;
+
+        for (idx = 0; idx < ARRAY_SIZE(list_types); idx++)
+        {
+            struct d3d12_command_list *list = NULL;
+            struct d3d12_command_allocator allocator;
+            struct d3d12_resource dst_buf, src_buf;
+            struct d3d12_device *device;
+            HRESULT hr;
+
+            mock_reset();
+            device = create_mock_device(true, true);
+            device->pipeline_query_suspend_procs.abi_version = BC250_PIPELINE_QUERY_SUSPEND_ABI_VERSION;
+            device->pipeline_query_suspend_procs.cmd_set_pipeline_query_suspended =
+                    mock_cmd_set_pipeline_query_suspended;
+
+            hr = d3d12_command_list_create(device, 0, list_types[idx], &list);
+            CHECK(hr == S_OK && list != NULL, "Failed to create list type %u", (unsigned)list_types[idx]);
+
+            if (list)
+            {
+                memset(&allocator, 0, sizeof(allocator));
+                allocator.device = device;
+                if (list_types[idx] == D3D12_COMMAND_LIST_TYPE_COPY)
+                {
+                    allocator.primary_pool.vk_queue_flags = VK_QUEUE_TRANSFER_BIT;
+                    allocator.primary_pool.vk_family_index = 2;
+                }
+                list->allocator = &allocator;
+                list->is_recording = true;
+                list->cmd.iteration_count = 1;
+                list->cmd.vk_command_buffer = (VkCommandBuffer)(uintptr_t)(0xC200u + idx);
+                list->cmd.iterations[0].vk_command_buffer = list->cmd.vk_command_buffer;
+
+                init_mock_buffer(&dst_buf, (VkBuffer)(uintptr_t)0xB201u, 0x40000000ull, 256);
+                init_mock_buffer(&src_buf, (VkBuffer)(uintptr_t)0xB202u, 0x50000000ull, 256);
+
+                /* Early-return path before dispatch must never leave query suspended. */
+                ID3D12GraphicsCommandList10_AtomicCopyBufferUINT(&list->ID3D12GraphicsCommandList_iface,
+                        (ID3D12Resource *)&dst_buf.ID3D12Resource_iface, 2,
+                        (ID3D12Resource *)&src_buf.ID3D12Resource_iface, 0,
+                        0, NULL, NULL);
+                CHECK(g_mock.query_suspend_calls == 0u && !g_mock.query_suspended,
+                        "Early return must not suspend pipeline query (list type %u)", (unsigned)list_types[idx]);
+
+                ID3D12GraphicsCommandList10_AtomicCopyBufferUINT(&list->ID3D12GraphicsCommandList_iface,
+                        (ID3D12Resource *)&dst_buf.ID3D12Resource_iface, 16,
+                        (ID3D12Resource *)&src_buf.ID3D12Resource_iface, 32,
+                        0, NULL, NULL);
+
+                CHECK(g_mock.dispatch_calls == 1u,
+                        "Expected 1 dispatch for list type %u, got %u",
+                        (unsigned)list_types[idx], g_mock.dispatch_calls);
+                CHECK(g_mock.query_suspend_calls == 2u &&
+                        g_mock.dispatch_while_query_suspended &&
+                        !g_mock.query_suspended,
+                        "Dispatch must be bracketed by suspend(TRUE)/suspend(FALSE) (list type %u)",
+                        (unsigned)list_types[idx]);
+                CHECK(g_mock.query_suspend_true_seq < g_mock.dispatch_seq &&
+                        g_mock.dispatch_seq < g_mock.query_suspend_false_seq,
+                        "Expected suspend(TRUE) < dispatch < suspend(FALSE) ordering (list type %u)",
+                        (unsigned)list_types[idx]);
+                CHECK(g_mock.query_suspend_true_cmd == g_mock.dispatch_cmd &&
+                        g_mock.query_suspend_false_cmd == g_mock.dispatch_cmd,
+                        "Suspend/resume must target dispatch command buffer (list type %u)",
+                        (unsigned)list_types[idx]);
+
+                list->allocator = NULL;
+                list->is_recording = false;
+                ID3D12GraphicsCommandList10_Release(&list->ID3D12GraphicsCommandList_iface);
+            }
+
+            destroy_mock_device(device);
+        }
+    }
+}
+
 int main(void)
 {
     test_spirv_modules_and_push_constants();
     test_pipeline_lazy_creation_and_feature_gates();
     test_direct_and_predicated_atomic_copy();
     test_copy_queue_fallback_and_global_barriers();
+    test_pipeline_query_suspend_abi_and_bracketing();
 
     if (failures)
     {
@@ -759,6 +994,6 @@ int main(void)
         return 1;
     }
 
-    printf("atomic_copy_test: PASS (BD-500 u32/u64 SPIR-V, lazy pipelines, barriers, predication, copy-queue fallback).\n");
+    printf("atomic_copy_test: PASS (BD-500 u32/u64 SPIR-V, lazy pipelines, barriers, predication, copy-queue fallback, pipeline query suspend).\n");
     return 0;
 }
