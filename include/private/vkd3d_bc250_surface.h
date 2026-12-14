@@ -24,13 +24,15 @@
 #include <string.h>
 #include <vulkan/vulkan_core.h>
 
-#define BC250_SURFACE_EQUATIONS_QUERY_NAME "bc250GetSurfaceEquations"
-#define BC250_IMAGE_SURFACE_QUERY_NAME     "bc250GetImageSurface"
-#define BC250_SURFACE_REVISION             1u
-#define BC250_SURFACE_EQUATION_BITS        20u
-#define BC250_SURFACE_EQUATION_TERMS       5u
-#define BC250_SURFACE_MAX_LEVELS           17u
-#define BC250_SURFACE_NO_EQUATION          0xffffffffu
+#define BC250_SURFACE_EQUATIONS_QUERY_NAME   "bc250GetSurfaceEquations"
+#define BC250_IMAGE_SURFACE_QUERY_NAME       "bc250GetImageSurface"
+#define BC250_IMAGE_PLANE_SURFACE_QUERY_NAME "bc250GetImagePlaneSurface"
+#define BC250_SURFACE_REVISION               1u
+#define BC250_SURFACE_EQUATION_BITS          20u
+#define BC250_SURFACE_EQUATION_TERMS         5u
+#define BC250_SURFACE_MAX_LEVELS             17u
+#define BC250_SURFACE_MAX_PLANES             3u
+#define BC250_SURFACE_NO_EQUATION            0xffffffffu
 
 #define BC250_SURFACE_EQUATION_STACKED_DEPTH_SLICES 0x1u
 
@@ -113,6 +115,8 @@ typedef VkResult (VKAPI_PTR *PFN_bc250_get_surface_equations)(VkPhysicalDevice p
         struct bc250_surface_equations *info, struct bc250_surface_equation *equations);
 typedef VkResult (VKAPI_PTR *PFN_bc250_get_image_surface)(VkDevice device, VkImage image,
         struct bc250_image_surface *out);
+typedef VkResult (VKAPI_PTR *PFN_bc250_get_image_plane_surface)(VkDevice device, VkImage image,
+        uint32_t plane, uint32_t *out_plane_count, struct bc250_image_surface *out);
 
 /* An answer before the query: the revision and size of this contract, everything else zero. */
 static inline void vkd3d_bc250_surface_init(struct bc250_image_surface *surface)
@@ -148,6 +152,27 @@ static inline enum vkd3d_bc250_surface_check vkd3d_bc250_surface_check(const str
     /* The structure has no padding (the static asserts above), and both answers are complete: every byte counts. */
     if (memcmp(described, bound, sizeof(*bound)))
         return VKD3D_BC250_SURFACE_DIFFERS;
+    return VKD3D_BC250_SURFACE_SAME;
+}
+
+static inline enum vkd3d_bc250_surface_check vkd3d_bc250_planes_check(uint32_t described_planes,
+        const struct bc250_image_surface *described, uint32_t bound_planes,
+        const struct bc250_image_surface *bound)
+{
+    uint32_t i;
+
+    if (!described_planes || described_planes > BC250_SURFACE_MAX_PLANES || described_planes != bound_planes)
+        return VKD3D_BC250_SURFACE_DIFFERS;
+    for (i = 0; i < described_planes; ++i)
+    {
+        if (bound[i].metadata & VKD3D_BC250_SURFACE_REFUSED_METADATA)
+            return VKD3D_BC250_SURFACE_METADATA;
+    }
+    for (i = 0; i < described_planes; ++i)
+    {
+        if (memcmp(&described[i], &bound[i], sizeof(bound[i])))
+            return VKD3D_BC250_SURFACE_DIFFERS;
+    }
     return VKD3D_BC250_SURFACE_SAME;
 }
 

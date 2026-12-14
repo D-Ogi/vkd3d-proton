@@ -5003,6 +5003,77 @@ static HRESULT vkd3d_image_surface_of_desc(struct d3d12_device *device, const D3
     return vkd3d_bc250_surface_result(vr);
 }
 
+static HRESULT vkd3d_image_planes_of_vk_image(struct d3d12_device *device, VkImage vk_image,
+        uint32_t capacity, uint32_t *plane_count, struct bc250_image_surface *surfaces)
+{
+    uint32_t actual_planes = 0, to_copy, i;
+    VkResult vr;
+
+    *plane_count = 0;
+    if (device->bc250_get_image_plane_surface)
+    {
+        vr = device->bc250_get_image_plane_surface(device->vk_device, vk_image, 0, &actual_planes, &surfaces[0]);
+        if (vr != VK_SUCCESS)
+            return vkd3d_bc250_surface_result(vr);
+        if (!actual_planes || actual_planes > BC250_SURFACE_MAX_PLANES)
+            return E_FAIL;
+
+        to_copy = actual_planes < capacity ? actual_planes : capacity;
+        for (i = 1; i < to_copy; ++i)
+        {
+            uint32_t pcount = 0;
+
+            vr = device->bc250_get_image_plane_surface(device->vk_device, vk_image, i, &pcount, &surfaces[i]);
+            if (vr != VK_SUCCESS)
+                return vkd3d_bc250_surface_result(vr);
+            if (pcount != actual_planes)
+                return E_FAIL;
+        }
+        *plane_count = actual_planes;
+        return actual_planes > capacity ? S_FALSE : S_OK;
+    }
+
+    if (device->bc250_get_image_surface)
+    {
+        vr = device->bc250_get_image_surface(device->vk_device, vk_image, &surfaces[0]);
+        if (vr != VK_SUCCESS)
+            return vkd3d_bc250_surface_result(vr);
+        *plane_count = 1;
+        return S_OK;
+    }
+
+    return E_NOTIMPL;
+}
+
+static HRESULT vkd3d_image_planes_of_desc(struct d3d12_device *device, const D3D12_RESOURCE_DESC1 *desc,
+        uint32_t capacity, uint32_t *plane_count, struct bc250_image_surface *surfaces)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_image_create_info create_info;
+    D3D12_HEAP_PROPERTIES heap_properties;
+    VkImage vk_image;
+    VkResult vr;
+    HRESULT hr;
+
+    *plane_count = 0;
+    memset(&heap_properties, 0, sizeof(heap_properties));
+    heap_properties.Type = D3D12_HEAP_TYPE_CUSTOM;
+    heap_properties.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    heap_properties.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    if (FAILED(hr = vkd3d_get_image_create_info_tiling(device, &heap_properties, desc, NULL, 0, NULL,
+            VKD3D_RESOURCE_CPU_VISIBLE_IN_PLACE, &create_info)))
+        return hr;
+
+    if ((vr = VK_CALL(vkCreateImage(device->vk_device, &create_info.image_info, NULL, &vk_image))) < 0)
+    {
+        WARN("Failed to create the image of the planar surface query, vr %d.\n", vr);
+        return hresult_from_vk_result(vr);
+    }
+    hr = vkd3d_image_planes_of_vk_image(device, vk_image, capacity, plane_count, surfaces);
+    VK_CALL(vkDestroyImage(device->vk_device, vk_image, NULL));
+    return hr;
+}
+
 /* amdgpu-wddm fork: engine ABI 1.12 QueryImageSurface (vkd3d.h). */
 HRESULT vkd3d_query_image_surface(ID3D12Device *device_iface, const D3D12_RESOURCE_DESC1 *desc,
         struct bc250_image_surface *surface)
@@ -5037,46 +5108,102 @@ HRESULT vkd3d_query_image_surface(ID3D12Device *device_iface, const D3D12_RESOUR
     return hr;
 }
 
-/* amdgpu-wddm fork (rule V16, 1.12): the create-time check. A texture in place on a CPU-visible borrowed heap must
- * be the surface that QueryImageSurface gives for its description, because the shell reported the layout of that
- * surface to the D3D12 runtime, and must hold no DCC, FMASK or HTILE (vkd3d_bc250_surface.h). An ICD without
- * bc250GetImageSurface gives nothing to compare, and the shell then reported no layout. */
+/* amdgpu-wddm fork: engine ABI 1.14 QueryImagePlanes (vkd3d.h). */
+HRESULT vkd3d_query_image_planes(ID3D12Device *device_iface, const D3D12_RESOURCE_DESC1 *desc,
+        uint32_t capacity, uint32_t *plane_count, struct bc250_image_surface *surfaces)
+{
+    D3D12_RESOURCE_DESC1 validated_desc;
+    struct d3d12_device *device;
+    uint32_t i;
+    HRESULT hr;
+
+    TRACE("device %p, desc %p, capacity %u, plane_count %p, surfaces %p.\n",
+            device_iface, desc, capacity, plane_count, surfaces);
+
+    if (!plane_count || !surfaces || !capacity || capacity > BC250_SURFACE_MAX_PLANES)
+        return E_INVALIDARG;
+    for (i = 0; i < capacity; ++i)
+    {
+        if (surfaces[i].revision != BC250_SURFACE_REVISION || surfaces[i].size != sizeof(surfaces[i]))
+            return E_INVALIDARG;
+    }
+    *plane_count = 0;
+    for (i = 0; i < capacity; ++i)
+        vkd3d_bc250_surface_init(&surfaces[i]);
+    if (!device_iface || !desc || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        return E_INVALIDARG;
+    device = impl_from_ID3D12Device((d3d12_device_iface *)device_iface);
+
+    validated_desc = *desc;
+    if (FAILED(hr = d3d12_resource_validate_desc(&validated_desc, 0, NULL, device)))
+        return hr;
+    if (!vkd3d_cpu_visible_texture_in_place(device, &validated_desc))
+        return E_INVALIDARG;
+    if (!device->bc250_get_image_plane_surface && !device->bc250_get_image_surface)
+        return E_NOTIMPL;
+    validated_desc.Alignment = d3d12_resource_determine_alignment(device, &validated_desc, 0, NULL);
+    if (!validated_desc.MipLevels)
+        validated_desc.MipLevels = max_miplevel_count(&validated_desc);
+
+    if (FAILED(hr = vkd3d_image_planes_of_desc(device, &validated_desc, capacity, plane_count, surfaces)))
+    {
+        *plane_count = 0;
+        for (i = 0; i < capacity; ++i)
+            vkd3d_bc250_surface_init(&surfaces[i]);
+    }
+    return hr;
+}
+
+/* amdgpu-wddm fork (rule V16, 1.12/1.14): the create-time check. A texture (single-plane or planar YUV) in place
+ * on a CPU-visible borrowed heap must match the per-plane surfaces that QueryImagePlanes / QueryImageSurface gives
+ * for its description, because the shell reported that layout to the D3D12 runtime, and must hold no DCC, FMASK
+ * or HTILE on any plane (vkd3d_bc250_surface.h). An ICD without surface queries gives nothing to compare, and the
+ * shell then reported no layout. */
 static HRESULT d3d12_resource_check_cpu_visible_surface(struct d3d12_device *device,
         const struct d3d12_resource *resource)
 {
-    struct bc250_image_surface described, bound;
+    struct bc250_image_surface described[BC250_SURFACE_MAX_PLANES];
+    struct bc250_image_surface bound[BC250_SURFACE_MAX_PLANES];
+    uint32_t described_planes = 0, bound_planes = 0, i;
     HRESULT hr;
 
-    if (!device->bc250_get_image_surface)
+    if (!device->bc250_get_image_plane_surface && !device->bc250_get_image_surface)
         return S_OK;
 
-    vkd3d_bc250_surface_init(&described);
-    vkd3d_bc250_surface_init(&bound);
-    if (FAILED(hr = vkd3d_image_surface_of_desc(device, &resource->desc, &described)))
+    for (i = 0; i < BC250_SURFACE_MAX_PLANES; ++i)
+    {
+        vkd3d_bc250_surface_init(&described[i]);
+        vkd3d_bc250_surface_init(&bound[i]);
+    }
+    if (FAILED(hr = vkd3d_image_planes_of_desc(device, &resource->desc, BC250_SURFACE_MAX_PLANES,
+            &described_planes, described)))
     {
         WARN("No surface for the description of a texture on a CPU-visible heap, hr %#x.\n", (int)hr);
         return E_INVALIDARG;
     }
-    if (FAILED(hr = vkd3d_bc250_surface_result(device->bc250_get_image_surface(device->vk_device,
-            resource->res.vk_image, &bound))))
+    if (FAILED(hr = vkd3d_image_planes_of_vk_image(device, resource->res.vk_image, BC250_SURFACE_MAX_PLANES,
+            &bound_planes, bound)))
     {
         WARN("No surface for the image of a texture on a CPU-visible heap, hr %#x.\n", (int)hr);
         return E_INVALIDARG;
     }
 
-    switch (vkd3d_bc250_surface_check(&described, &bound))
+    switch (vkd3d_bc250_planes_check(described_planes, described, bound_planes, bound))
     {
         case VKD3D_BC250_SURFACE_SAME:
             return S_OK;
         case VKD3D_BC250_SURFACE_METADATA:
-            WARN("The image of a texture on a CPU-visible heap has metadata %#x.\n", bound.metadata);
+            WARN("The image of a texture on a CPU-visible heap has refused metadata (planes %u).\n", bound_planes);
             return E_INVALIDARG;
         case VKD3D_BC250_SURFACE_DIFFERS:
         default:
-            WARN("The image of a texture on a CPU-visible heap is not the surface of its description: mode %u/%u, "
-                    "tile swizzle %u/%u, size %#"PRIx64"/%#"PRIx64", offset %#"PRIx64"/%#"PRIx64".\n",
-                    bound.swizzle_mode, described.swizzle_mode, bound.tile_swizzle, described.tile_swizzle,
-                    bound.surface_size, described.surface_size, bound.surface_offset, described.surface_offset);
+            WARN("The image of a texture on a CPU-visible heap is not the surface of its description: "
+                    "planes %u/%u, plane0 mode %u/%u, tile swizzle %u/%u, size %#"PRIx64"/%#"PRIx64", "
+                    "offset %#"PRIx64"/%#"PRIx64".\n",
+                    bound_planes, described_planes, bound[0].swizzle_mode, described[0].swizzle_mode,
+                    bound[0].tile_swizzle, described[0].tile_swizzle,
+                    bound[0].surface_size, described[0].surface_size,
+                    bound[0].surface_offset, described[0].surface_offset);
             return E_INVALIDARG;
     }
 }

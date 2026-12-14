@@ -425,7 +425,8 @@ extern "C" {
 /* 1.11 appends QueryLinearImageLayouts and CreateLinearPlacedResource2 (V15). */
 /* 1.12 appends QueryImageSurface and answers BC250_VKD3D_FEATURE_SURFACE_EQUATIONS (V16). */
 /* 1.13 answers BC250_VKD3D_FEATURE_VRS_CONTRACT (V17, M922 guard); BC250_VKD3D_ENGINE_FUNCS layout unchanged. */
-#define BC250_VKD3D_ENGINE_ABI_MINOR 13u
+/* 1.14 appends QueryImagePlanes (V16 planar YUV: 1..3 contiguous colour planes such as NV12/P010/P016). */
+#define BC250_VKD3D_ENGINE_ABI_MINOR 14u
 #define BC250_VKD3D_ENGINE_ABI_VERSION ((BC250_VKD3D_ENGINE_ABI_MAJOR << 16) | BC250_VKD3D_ENGINE_ABI_MINOR)
 
 #define BC250_VKD3D_QUEUE_MODE_THREADED 0u         /* V3; also the mode when the 1.1 fields are absent */
@@ -564,6 +565,7 @@ typedef struct BC250_VKD3D_VRS_CONTRACT
 #define BC250_VKD3D_SURFACE_EQUATION_BITS 20u      /* address bits of a swizzle block, at most */
 #define BC250_VKD3D_SURFACE_EQUATION_TERMS 5u      /* the bit and four XOR terms */
 #define BC250_VKD3D_SURFACE_MAX_LEVELS 17u
+#define BC250_VKD3D_SURFACE_MAX_PLANES 3u
 #define BC250_VKD3D_SURFACE_NO_EQUATION 0xffffffffu
 #define BC250_VKD3D_SURFACE_EQUATION_STACKED_DEPTH_SLICES 0x1u
 #define BC250_VKD3D_SURFACE_METADATA_DCC 0x1u
@@ -822,6 +824,16 @@ typedef struct BC250_VKD3D_ENGINE_FUNCS
      * and is zero otherwise. device as for CreateCommandQueue, in either queue mode. */
     HRESULT (APIENTRY *QueryImageSurface)(void *device, const struct D3D12_RESOURCE_DESC1 *desc,
             BC250_VKD3D_IMAGE_SURFACE *surface);
+
+    /* 1.14, V16 planar. Per-plane surfaces of the image that CreatePlacedResource1 of desc (no castable formats)
+     * on a CPU-visible heap of device binds, supporting 1..BC250_VKD3D_SURFACE_MAX_PLANES contiguous colour planes
+     * (e.g. NV12, P010, P016, 3-plane YUV, and single-plane formats). The caller sets Size and Revision on every
+     * planes[0..capacity-1] entry. Returns S_OK when every plane fits in capacity (*planeCount planes filled,
+     * remaining entries zeroed except Size and Revision), S_FALSE when *planeCount exceeds capacity (capacity
+     * planes filled), E_INVALIDARG on bad arguments/Size/Revision (nothing written on bad Size/Revision) or
+     * description outside V16's shape, and E_NOTIMPL when the hosted ICD gives no surface for the image. */
+    HRESULT (APIENTRY *QueryImagePlanes)(void *device, const struct D3D12_RESOURCE_DESC1 *desc,
+            UINT32 capacity, UINT32 *planeCount, BC250_VKD3D_IMAGE_SURFACE *planes);
 } BC250_VKD3D_ENGINE_FUNCS;
 
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_3 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, CreatePartialGraphicsLibrary))
@@ -829,6 +841,8 @@ typedef struct BC250_VKD3D_ENGINE_FUNCS
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_10 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryLinearImageLayouts))
 /* The 1.11 layout of the function table ends with CreateLinearPlacedResource2; a 1.11 shell passes it. */
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryImageSurface))
+/* The 1.12/1.13 layout of the function table ends with QueryImageSurface; a 1.12 or 1.13 shell passes it. */
+#define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryImagePlanes))
 
 typedef struct BC250_VKD3D_ENGINE_FUNCS_1_0
 {
@@ -904,7 +918,9 @@ BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_11_tail,
                 == offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryLinearImageLayouts) + sizeof(void *)
         && BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_10 + 2 * sizeof(void *));
 BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_12_tail,
-        sizeof(BC250_VKD3D_ENGINE_FUNCS) == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 + sizeof(void *));
+        BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13 == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 + sizeof(void *));
+BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_14_tail,
+        sizeof(BC250_VKD3D_ENGINE_FUNCS) == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13 + sizeof(void *));
 BC250_VKD3D_STATIC_ASSERT(vrs_contract_layout,
         sizeof(BC250_VKD3D_VRS_CONTRACT) == 32
         && offsetof(BC250_VKD3D_VRS_CONTRACT, EmulatedVrs) == 24

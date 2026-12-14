@@ -321,6 +321,14 @@ struct bc250_image_surface;
 HRESULT vkd3d_query_image_surface(ID3D12Device *device, const D3D12_RESOURCE_DESC1 *desc,
         struct bc250_image_surface *surface);
 
+/* Per-plane surface query for 1..BC250_SURFACE_MAX_PLANES contiguous colour planes (amdgpu-wddm fork, engine
+ * ABI 1.14 QueryImagePlanes; supports planar YUV NV12/P010/P016 as well as single-plane formats). Caller sets
+ * revision and size on every surfaces[0..capacity-1] entry. Returns S_OK when all planes fit, S_FALSE when
+ * *plane_count exceeds capacity (capacity planes copied), E_INVALIDARG on bad arguments or unsupported shape,
+ * and E_NOTIMPL when the hosted ICD does not report the image's planes. */
+HRESULT vkd3d_query_image_planes(ID3D12Device *device, const D3D12_RESOURCE_DESC1 *desc,
+        uint32_t capacity, uint32_t *plane_count, struct bc250_image_surface *surfaces);
+
 ULONG vkd3d_resource_decref(ID3D12Resource *resource);
 ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 

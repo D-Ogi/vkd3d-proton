@@ -102,9 +102,75 @@ static void surface_check(void)
     CHECK(vkd3d_bc250_surface_check(&described, &bound) == VKD3D_BC250_SURFACE_DIFFERS);
 }
 
+static void planar_surface_check(void)
+{
+    struct bc250_image_surface described[BC250_SURFACE_MAX_PLANES];
+    struct bc250_image_surface bound[BC250_SURFACE_MAX_PLANES];
+
+    /* 2-plane NV12 fixture: plane 0 (Y, 1 bpe at offset 0) + plane 1 (UV, 2 bpe at offset 0x40000). */
+    described[0] = surface_fixture();
+    described[0].bpe = 1;
+    described[0].surface_offset = 0;
+    described[1] = surface_fixture();
+    described[1].bpe = 2;
+    described[1].equation_index = 14;
+    described[1].surface_offset = 0x40000;
+    described[2] = surface_fixture();
+    described[2].bpe = 1;
+    described[2].surface_offset = 0x80000;
+
+    memcpy(bound, described, sizeof(bound));
+    CHECK(vkd3d_bc250_planes_check(1, described, 1, bound) == VKD3D_BC250_SURFACE_SAME);
+    CHECK(vkd3d_bc250_planes_check(2, described, 2, bound) == VKD3D_BC250_SURFACE_SAME);
+    CHECK(vkd3d_bc250_planes_check(3, described, 3, bound) == VKD3D_BC250_SURFACE_SAME);
+
+    /* Plane count mismatches and out-of-range counts fail closed. */
+    CHECK(vkd3d_bc250_planes_check(0, described, 0, bound) == VKD3D_BC250_SURFACE_DIFFERS);
+    CHECK(vkd3d_bc250_planes_check(4, described, 4, bound) == VKD3D_BC250_SURFACE_DIFFERS);
+    CHECK(vkd3d_bc250_planes_check(2, described, 1, bound) == VKD3D_BC250_SURFACE_DIFFERS);
+    CHECK(vkd3d_bc250_planes_check(1, described, 2, bound) == VKD3D_BC250_SURFACE_DIFFERS);
+
+    /* Plane 1 difference (offset, equation, tile_swizzle, pitch) fails closed. */
+    memcpy(bound, described, sizeof(bound));
+    bound[1].surface_offset += 0x10000;
+    CHECK(vkd3d_bc250_planes_check(2, described, 2, bound) == VKD3D_BC250_SURFACE_DIFFERS);
+
+    memcpy(bound, described, sizeof(bound));
+    bound[1].equation_index = 15;
+    CHECK(vkd3d_bc250_planes_check(2, described, 2, bound) == VKD3D_BC250_SURFACE_DIFFERS);
+
+    memcpy(bound, described, sizeof(bound));
+    bound[1].tile_swizzle = 2;
+    CHECK(vkd3d_bc250_planes_check(2, described, 2, bound) == VKD3D_BC250_SURFACE_DIFFERS);
+
+    memcpy(bound, described, sizeof(bound));
+    bound[1].levels[0].pitch += 64;
+    CHECK(vkd3d_bc250_planes_check(2, described, 2, bound) == VKD3D_BC250_SURFACE_DIFFERS);
+
+    /* Plane 1 refused metadata (DCC/FMASK/HTILE) wins over plane 0 difference. */
+    memcpy(bound, described, sizeof(bound));
+    bound[0].swizzle_mode = 25;
+    bound[1].metadata = BC250_SURFACE_METADATA_DCC;
+    CHECK(vkd3d_bc250_planes_check(2, described, 2, bound) == VKD3D_BC250_SURFACE_METADATA);
+
+    memcpy(bound, described, sizeof(bound));
+    bound[2].metadata = BC250_SURFACE_METADATA_HTILE;
+    CHECK(vkd3d_bc250_planes_check(3, described, 3, bound) == VKD3D_BC250_SURFACE_METADATA);
+
+    /* CMASK alone on both described and bound plane 1 is admitted. */
+    {
+        struct bc250_image_surface cmask_desc[BC250_SURFACE_MAX_PLANES];
+        memcpy(cmask_desc, described, sizeof(cmask_desc));
+        cmask_desc[1].metadata = BC250_SURFACE_METADATA_CMASK;
+        memcpy(bound, cmask_desc, sizeof(bound));
+        CHECK(vkd3d_bc250_planes_check(2, cmask_desc, 2, bound) == VKD3D_BC250_SURFACE_SAME);
+    }
+}
+
 int main(void)
 {
     surface_check();
+    planar_surface_check();
 
     /* A heap of the engine's own keeps the upstream staging copy, whatever the texture. */
     CHECK(vkd3d_cpu_visible_texture_placement(false, 1, false) == VKD3D_CPU_VISIBLE_TEXTURE_STAGING_COPY);

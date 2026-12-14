@@ -118,3 +118,11 @@ amdgpu_wddm_vkd3d_batch17_g5_test = executable('amdgpu_wddm_vkd3d_batch17_g5_tes
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-batch17-g5', amdgpu_wddm_vkd3d_batch17_g5_test, timeout : 30)
+
+# Batch 18: Planar YUV (NV12/P010/P016) CPU-visible surface query and create-time checks; no GPU.
+amdgpu_wddm_vkd3d_batch18_planar_surface_test = executable('amdgpu_wddm_vkd3d_batch18_planar_surface_test',
+  'batch18_planar_surface_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-batch18-planar-surface', amdgpu_wddm_vkd3d_batch18_planar_surface_test, timeout : 30)

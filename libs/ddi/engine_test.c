@@ -147,6 +147,7 @@
 #define ABI_1_11 0x0001000bu
 #define ABI_1_12 0x0001000cu
 #define ABI_1_13 0x0001000du
+#define ABI_1_14 0x0001000eu
 
 static unsigned int failures;
 
@@ -6176,9 +6177,11 @@ int main(int argc, char **argv)
                 && funcs.ReleasePartialGraphicsLibrary && funcs.CreateLinkedGraphicsPipeline
                 && (funcs.QueryLinearImageLayouts == NULL) == (k < 11)
                 && (funcs.CreateLinearPlacedResource2 == NULL) == (k < 11)
-                && (funcs.QueryImageSurface == NULL) == (k < 12),
-                "GetFuncs(1.%u) fills the entries up to 1.%u, the 1.11 entries %s, the 1.12 entry %s, and reports "
-                "provider ABI", k, k, k < 11 ? "NULL" : "set", k < 12 ? "NULL" : "set");
+                && (funcs.QueryImageSurface == NULL) == (k < 12)
+                && (funcs.QueryImagePlanes == NULL) == (k < 14),
+                "GetFuncs(1.%u) fills the entries up to 1.%u, the 1.11 entries %s, the 1.12 entry %s, the 1.14 entry %s, "
+                "and reports provider ABI", k, k, k < 11 ? "NULL" : "set", k < 12 ? "NULL" : "set",
+                k < 14 ? "NULL" : "set");
     }
     /* A 1.10 shell's table ends before QueryLinearImageLayouts; the engine fills that much and no more. */
     memset(&funcs, 0x5e, sizeof(funcs));
@@ -6206,16 +6209,32 @@ int main(int argc, char **argv)
             (unsigned int)BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11);
     memset(&funcs, 0, sizeof(funcs));
     funcs.Size = sizeof(funcs);
-    check(get_funcs(ABI_1_12, &funcs) == S_OK && funcs.AbiVersion == ABI_1_13
+    check(get_funcs(ABI_1_12, &funcs) == S_OK && funcs.AbiVersion == ABI_1_14
             && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
-            && funcs.QueryImageSurface,
-            "GetFuncs(1.12) stays compatible on ABI 1.13 engine and fills the 1.12 entry");
+            && funcs.QueryImageSurface && !funcs.QueryImagePlanes,
+            "GetFuncs(1.12) stays compatible on ABI 1.14 engine and leaves 1.14 entry NULL");
+    /* A 1.13 shell's table ends before QueryImagePlanes; the engine fills that much and no more. */
+    memset(&funcs, 0x5e, sizeof(funcs));
+    funcs.Size = BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13;
+    check(get_funcs(ABI_1_14, &funcs) == S_OK && funcs.QueryImageSurface,
+            "GetFuncs(1.14) with the 1.13 Size");
+    for (k = BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13, tail_kept = TRUE; k < sizeof(funcs); ++k)
+        tail_kept &= ((const BYTE *)&funcs)[k] == 0x5e;
+    checkf(funcs.Size == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13 && tail_kept,
+            "GetFuncs(1.14) with the 1.13 Size (%u) writes nothing past it",
+            (unsigned int)BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13);
     memset(&funcs, 0, sizeof(funcs));
     funcs.Size = sizeof(funcs);
-    check(get_funcs(ABI_1_13, &funcs) == S_OK && funcs.AbiVersion == ABI_1_13
+    check(get_funcs(ABI_1_13, &funcs) == S_OK && funcs.AbiVersion == ABI_1_14
             && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
-            && funcs.QueryImageSurface,
-            "GetFuncs(1.13) returns ABI 1.13 and fills the unchanged table; the suites use this table");
+            && funcs.QueryImageSurface && !funcs.QueryImagePlanes,
+            "GetFuncs(1.13) stays compatible on ABI 1.14 engine and leaves 1.14 entry NULL");
+    memset(&funcs, 0, sizeof(funcs));
+    funcs.Size = sizeof(funcs);
+    check(get_funcs(ABI_1_14, &funcs) == S_OK && funcs.AbiVersion == ABI_1_14
+            && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
+            && funcs.QueryImageSurface && funcs.QueryImagePlanes,
+            "GetFuncs(1.14) returns ABI 1.14 and fills QueryImagePlanes; the suites use this table");
     if (!funcs.CreateDevice || !funcs.CreateCommandQueue || !funcs.GetVulkanHandles || !funcs.CreateHeapFromMemory
             || !funcs.MapHeap || !funcs.UnmapHeap || !funcs.QueryAdapterCaps || !funcs.QueryLinearImage
             || !funcs.CreateLinearPlacedResource)

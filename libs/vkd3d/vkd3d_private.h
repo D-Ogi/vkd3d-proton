@@ -6915,8 +6915,9 @@ struct d3d12_device
     PFN_bc250_cmd_set_pgp_view bc250_cmd_set_pgp_view;
     bool bc250_pgp_so_supported;
     bool bc250_predicated_transfers_supported;
-    /* V16 1.12: the hosted ICD's bc250GetImageSurface, or NULL (vkd3d_bc250_surface.h). */
+    /* V16 1.12/1.14: the hosted ICD's bc250GetImageSurface and bc250GetImagePlaneSurface, or NULL. */
     PFN_bc250_get_image_surface bc250_get_image_surface;
+    PFN_bc250_get_image_plane_surface bc250_get_image_plane_surface;
     Bc250RtasToolsVisualizationProcs rtas_tools_vis_procs;
     Bc250PipelineQuerySuspendProcs pipeline_query_suspend_procs;
     LONG refcount;

@@ -11339,10 +11339,12 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     device->bc250_predicated_transfers_supported = bc250_predicated_transfers_query_supported(
             instance->vk_global_procs.vkGetInstanceProcAddr, device->vk_physical_device);
 
-    /* V16 1.12: the surface of an image, for QueryImageSurface and the create-time check of a texture on a
-     * CPU-visible borrowed heap. */
+    /* V16 1.12/1.14: the surface of an image (single-plane and multi-plane), for QueryImageSurface,
+     * QueryImagePlanes, and the create-time check of a texture on a CPU-visible borrowed heap. */
     device->bc250_get_image_surface = (PFN_bc250_get_image_surface)
             instance->vk_global_procs.vkGetInstanceProcAddr(VK_NULL_HANDLE, BC250_IMAGE_SURFACE_QUERY_NAME);
+    device->bc250_get_image_plane_surface = (PFN_bc250_get_image_plane_surface)
+            instance->vk_global_procs.vkGetInstanceProcAddr(VK_NULL_HANDLE, BC250_IMAGE_PLANE_SURFACE_QUERY_NAME);
 
     {
         PFN_bc250GetRtasToolsVisualizationProcs query = (PFN_bc250GetRtasToolsVisualizationProcs)

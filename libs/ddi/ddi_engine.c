@@ -544,6 +544,7 @@ static HRESULT APIENTRY bc250_unmap_heap(void *heap)
 BC250_VKD3D_STATIC_ASSERT(surface_limits, BC250_VKD3D_SURFACE_EQUATION_BITS == BC250_SURFACE_EQUATION_BITS
         && BC250_VKD3D_SURFACE_EQUATION_TERMS == BC250_SURFACE_EQUATION_TERMS
         && BC250_VKD3D_SURFACE_MAX_LEVELS == BC250_SURFACE_MAX_LEVELS
+        && BC250_VKD3D_SURFACE_MAX_PLANES == BC250_SURFACE_MAX_PLANES
         && BC250_VKD3D_SURFACE_NO_EQUATION == BC250_SURFACE_NO_EQUATION);
 
 static void bc250_surface_equation(const struct bc250_surface_equation *in, BC250_VKD3D_SURFACE_EQUATION *out)
@@ -863,6 +864,41 @@ static HRESULT APIENTRY bc250_create_linear_placed_resource2(void *device, void 
     return hr;
 }
 
+static void bc250_copy_image_surface(const struct bc250_image_surface *answer, BC250_VKD3D_IMAGE_SURFACE *surface)
+{
+    UINT32 i;
+
+    surface->SwizzleMode = answer->swizzle_mode;
+    surface->ResourceType = answer->resource_type;
+    surface->ElementBytes = answer->bpe;
+    surface->ElementWidth = answer->element_width;
+    surface->ElementHeight = answer->element_height;
+    surface->EquationIndex = answer->equation_index;
+    surface->TileSwizzle = answer->tile_swizzle;
+    surface->BlockWidth = answer->block_width;
+    surface->BlockHeight = answer->block_height;
+    surface->BlockSlices = answer->block_slices;
+    surface->FirstMipInTail = answer->first_mip_in_tail;
+    surface->LevelCount = answer->level_count;
+    surface->SliceCount = answer->slice_count;
+    surface->Metadata = bc250_surface_metadata(answer->metadata);
+    surface->SurfaceSize = answer->surface_size;
+    surface->SliceSize = answer->slice_size;
+    surface->SurfaceOffset = answer->surface_offset;
+    for (i = 0; i < BC250_VKD3D_SURFACE_MAX_LEVELS; ++i)
+    {
+        surface->Levels[i].Offset = answer->levels[i].offset;
+        surface->Levels[i].MacroBlockOffset = answer->levels[i].macro_block_offset;
+        surface->Levels[i].Pitch = answer->levels[i].pitch;
+        surface->Levels[i].Height = answer->levels[i].height;
+        surface->Levels[i].Depth = answer->levels[i].depth;
+        surface->Levels[i].MipTailOffset = answer->levels[i].mip_tail_offset;
+        surface->Levels[i].MipTailX = answer->levels[i].mip_tail_x;
+        surface->Levels[i].MipTailY = answer->levels[i].mip_tail_y;
+        surface->Levels[i].MipTailZ = answer->levels[i].mip_tail_z;
+    }
+}
+
 /* 1.12, V16. A Size or Revision the engine does not know: nothing written. Otherwise surface keeps Size and
  * Revision and is zero on failure. */
 static HRESULT APIENTRY bc250_query_image_surface(void *device, const struct D3D12_RESOURCE_DESC1 *desc,
@@ -871,7 +907,6 @@ static HRESULT APIENTRY bc250_query_image_surface(void *device, const struct D3D
     const size_t first = offsetof(BC250_VKD3D_IMAGE_SURFACE, SwizzleMode);
     struct bc250_image_surface answer;
     HRESULT hr;
-    UINT32 i;
 
     if (!surface || surface->Size != sizeof(*surface) || surface->Revision != BC250_VKD3D_SURFACE_REVISION)
         return E_INVALIDARG;
@@ -882,36 +917,44 @@ static HRESULT APIENTRY bc250_query_image_surface(void *device, const struct D3D
     if (FAILED(hr = vkd3d_query_image_surface((ID3D12Device *)device, (const D3D12_RESOURCE_DESC1 *)desc, &answer)))
         return hr;
 
-    surface->SwizzleMode = answer.swizzle_mode;
-    surface->ResourceType = answer.resource_type;
-    surface->ElementBytes = answer.bpe;
-    surface->ElementWidth = answer.element_width;
-    surface->ElementHeight = answer.element_height;
-    surface->EquationIndex = answer.equation_index;
-    surface->TileSwizzle = answer.tile_swizzle;
-    surface->BlockWidth = answer.block_width;
-    surface->BlockHeight = answer.block_height;
-    surface->BlockSlices = answer.block_slices;
-    surface->FirstMipInTail = answer.first_mip_in_tail;
-    surface->LevelCount = answer.level_count;
-    surface->SliceCount = answer.slice_count;
-    surface->Metadata = bc250_surface_metadata(answer.metadata);
-    surface->SurfaceSize = answer.surface_size;
-    surface->SliceSize = answer.slice_size;
-    surface->SurfaceOffset = answer.surface_offset;
-    for (i = 0; i < BC250_VKD3D_SURFACE_MAX_LEVELS; ++i)
-    {
-        surface->Levels[i].Offset = answer.levels[i].offset;
-        surface->Levels[i].MacroBlockOffset = answer.levels[i].macro_block_offset;
-        surface->Levels[i].Pitch = answer.levels[i].pitch;
-        surface->Levels[i].Height = answer.levels[i].height;
-        surface->Levels[i].Depth = answer.levels[i].depth;
-        surface->Levels[i].MipTailOffset = answer.levels[i].mip_tail_offset;
-        surface->Levels[i].MipTailX = answer.levels[i].mip_tail_x;
-        surface->Levels[i].MipTailY = answer.levels[i].mip_tail_y;
-        surface->Levels[i].MipTailZ = answer.levels[i].mip_tail_z;
-    }
+    bc250_copy_image_surface(&answer, surface);
     return S_OK;
+}
+
+/* 1.14, V16 planar. A Size or Revision the engine does not know on any entry: nothing written. Otherwise
+ * *planeCount is zero and every planes[0..capacity-1] keeps Size and Revision with zeroed body on failure. */
+static HRESULT APIENTRY bc250_query_image_planes(void *device, const struct D3D12_RESOURCE_DESC1 *desc,
+        UINT32 capacity, UINT32 *planeCount, BC250_VKD3D_IMAGE_SURFACE *planes)
+{
+    const size_t first = offsetof(BC250_VKD3D_IMAGE_SURFACE, SwizzleMode);
+    struct bc250_image_surface answers[BC250_SURFACE_MAX_PLANES];
+    uint32_t actual = 0, copied, i;
+    HRESULT hr;
+
+    if (!planeCount || !planes || !capacity || capacity > BC250_VKD3D_SURFACE_MAX_PLANES)
+        return E_INVALIDARG;
+    for (i = 0; i < capacity; ++i)
+    {
+        if (planes[i].Size != sizeof(planes[i]) || planes[i].Revision != BC250_VKD3D_SURFACE_REVISION)
+            return E_INVALIDARG;
+    }
+    *planeCount = 0;
+    for (i = 0; i < capacity; ++i)
+        memset((BYTE *)&planes[i] + first, 0, sizeof(planes[i]) - first);
+    if (!device || !desc)
+        return E_INVALIDARG;
+
+    for (i = 0; i < capacity; ++i)
+        vkd3d_bc250_surface_init(&answers[i]);
+    if (FAILED(hr = vkd3d_query_image_planes((ID3D12Device *)device, (const D3D12_RESOURCE_DESC1 *)desc,
+            capacity, &actual, answers)))
+        return hr;
+
+    copied = actual < capacity ? actual : capacity;
+    for (i = 0; i < copied; ++i)
+        bc250_copy_image_surface(&answers[i], &planes[i]);
+    *planeCount = actual;
+    return actual > capacity ? S_FALSE : S_OK;
 }
 
 static HRESULT APIENTRY bc250_create_partial_graphics_library(void *device,
@@ -1046,6 +1089,8 @@ HRESULT APIENTRY Bc250Vkd3dEngineGetFuncs(UINT32 abiVersion, BC250_VKD3D_ENGINE_
     }
     if (minor >= 12)
         out.QueryImageSurface = bc250_query_image_surface;
+    if (minor >= 14)
+        out.QueryImagePlanes = bc250_query_image_planes;
     /* Fill at most Size bytes: a 1.0 structure ends before CreateCommandQueue, a 1.1 structure before
      * GetVulkanHandles, a 1.2 structure before QueryLinearImage, and a larger one keeps its zeroed tail. */
     memset(funcs, 0, size);
