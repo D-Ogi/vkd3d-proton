@@ -3281,7 +3281,7 @@ static void d3d12_pipeline_state_init_compile_arguments(struct d3d12_pipeline_st
     if (stage != VK_SHADER_STAGE_COMPUTE_BIT)
     {
         const VkShaderStageFlags active_pre_raster = state->graphics.stage_flags & ~VK_SHADER_STAGE_FRAGMENT_BIT;
-        compile_arguments->last_pre_rasterization =
+        compile_arguments->last_pre_rasterization = stage != VK_SHADER_STAGE_FRAGMENT_BIT &&
                 (active_pre_raster & ~(stage | (stage - 1))) == 0;
         compile_arguments->mirror_position_output_location =
                 !!(state->graphics.cached_desc.position_mirror_stages & stage);
@@ -4639,6 +4639,8 @@ vkd3d_dynamic_state_list[] =
     { VKD3D_DYNAMIC_STATE_PARTIAL_RASTER,        VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT },
     { VKD3D_DYNAMIC_STATE_PARTIAL_RASTER,        VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT },
     { VKD3D_DYNAMIC_STATE_PARTIAL_RASTER,        VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT },
+    { VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS,        VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT },
+    { VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE, VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT },
 };
 
 uint32_t vkd3d_init_dynamic_state_array(VkDynamicState *dynamic_states, uint32_t dynamic_state_flags)
@@ -5028,7 +5030,9 @@ uint32_t d3d12_graphics_pipeline_state_get_dynamic_state_flags(struct d3d12_pipe
      * unlike Vulkan.
      * Target Independent Rasterization (ForcedSampleCount) is not supported when this is used
      * so we don't need to worry about side effects when there are no render targets. */
-    if (d3d12_device_supports_variable_shading_rate_tier_1(state->device) && graphics->rt_count &&
+    if (d3d12_device_supports_variable_shading_rate_tier_1(state->device) &&
+            (graphics->rt_count || graphics->dsv_format ||
+            (graphics->stage_flags & VK_SHADER_STAGE_FRAGMENT_BIT)) &&
             !graphics->forced_sample_count)
     {
         /* If sample rate shading, ROVs are used, or depth stencil export is used force default VRS state.
@@ -5064,6 +5068,21 @@ uint32_t d3d12_graphics_pipeline_state_get_dynamic_state_flags(struct d3d12_pipe
             d3d12_graphics_pipeline_needs_dynamic_rasterization_samples(&state->graphics) &&
             state->device->device_info.extended_dynamic_state3_features.extendedDynamicState3RasterizationSamples)
         dynamic_state_flags |= VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES;
+
+    {
+        VkSampleCountFlagBits sample_count = (key && key->rasterization_samples)
+                ? key->rasterization_samples : graphics->ms_desc.rasterizationSamples;
+
+        if (!graphics->rs_desc.rasterizerDiscardEnable && !graphics->forced_sample_count &&
+                sample_count > VK_SAMPLE_COUNT_1_BIT &&
+                d3d12_device_determine_programmable_sample_positions_tier(state->device) !=
+                        D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED &&
+                (state->device->device_info.sample_locations_properties.sampleLocationSampleCounts & sample_count))
+        {
+            dynamic_state_flags |= VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS |
+                    VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE;
+        }
+    }
 
     return dynamic_state_flags;
 }
@@ -8865,7 +8884,7 @@ static VkPipeline d3d12_pipeline_state_create_pipeline_variant_internal(struct d
         /* A changed view mask needs newly compiled preraster pieces. Never
          * silently link an incompatible viewMask or compile a monolithic PSO. */
         if (key && ((graphics->multiview.draw_loop && !graphics->multiview.dynamic_data) ||
-                (graphics->multiview.dynamic_mask && key->view_mask != graphics->multiview.view_mask) ||
+                (graphics->multiview.dynamic_mask && key->view_mask != graphics->multiview.default_mask) ||
                 (key->rasterization_samples && key->rasterization_samples != graphics->ms_desc.rasterizationSamples)))
             return VK_NULL_HANDLE;
         if (d3d12_pipeline_state_link_pipeline_variant(state, key, dsv_format, vk_cache,

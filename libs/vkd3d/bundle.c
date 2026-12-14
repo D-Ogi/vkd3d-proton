@@ -1412,7 +1412,8 @@ static void STDMETHODCALLTYPE d3d12_bundle_SetSamplePositions(d3d12_command_list
             sizeof(*args) + sizeof(*sample_positions) * array_size);
     args->sample_count = sample_count;
     args->pixel_count = pixel_count;
-    memcpy(args->positions, sample_positions, sizeof(*sample_positions) * array_size);
+    if (array_size && sample_positions)
+        memcpy(args->positions, sample_positions, sizeof(*sample_positions) * array_size);
 }
 
 static void STDMETHODCALLTYPE d3d12_bundle_ResolveSubresourceRegion(d3d12_command_list_iface *iface,
@@ -1912,6 +1913,10 @@ HRESULT d3d12_bundle_create(struct d3d12_device *device,
 void d3d12_bundle_execute(struct d3d12_bundle *bundle, d3d12_command_list_iface *list)
 {
     struct d3d12_bundle_command *command = bundle->head;
+
+    /* Per D3D12 View Instancing spec, bundles do not inherit the caller's
+     * ViewInstanceMask; state starts at 0 and leaks back out to the caller. */
+    ID3D12GraphicsCommandList10_SetViewInstanceMask(list, 0);
 
     while (command)
     {

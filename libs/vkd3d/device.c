@@ -19,6 +19,7 @@
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #include "vkd3d_private.h"
+#include "vkd3d_bc250_vrs.h"
 #include "vkd3d_tir.h"
 #include "vkd3d_predicated_transfers.h"
 #include "vkd3d_sonames.h"
@@ -1932,6 +1933,35 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
     VK_CALL(vkGetPhysicalDeviceFeatures2(device->vk_physical_device, &info->features2));
     VK_CALL(vkGetPhysicalDeviceProperties2(device->vk_physical_device, &info->properties2));
 
+    if (vulkan_info->KHR_fragment_shading_rate &&
+            info->fragment_shading_rate_features.pipelineFragmentShadingRate)
+    {
+        PFN_bc250_query_vrs_provenance query = NULL;
+
+        if (device->vkd3d_instance->vk_global_procs.vkGetInstanceProcAddr)
+            query = (PFN_bc250_query_vrs_provenance)device->vkd3d_instance->vk_global_procs.vkGetInstanceProcAddr(
+                    VK_NULL_HANDLE, BC250_VRS_PROVENANCE_QUERY_NAME);
+        if (query)
+        {
+            enum bc250_vrs_mode mode = query(device->vk_physical_device);
+            if (mode == BC250_VRS_MODE_NATIVE_HW ||
+                    mode == BC250_VRS_MODE_SOFTWARE_TIER1 ||
+                    mode == BC250_VRS_MODE_NOOP_STUB)
+                info->bc250_vrs_mode = (uint32_t)mode;
+            else
+                info->bc250_vrs_mode = BC250_VRS_MODE_NONE;
+        }
+        else
+        {
+            /* Generic non-BC250 ICD advertising pipelineFragmentShadingRate: native HW. */
+            info->bc250_vrs_mode = BC250_VRS_MODE_NATIVE_HW;
+        }
+    }
+    else
+    {
+        info->bc250_vrs_mode = BC250_VRS_MODE_NONE;
+    }
+
     info->supports_opacity_micromap = info->opacity_micromap_features.micromap;
 
     /* if nonzero, this is a layered implementation */
@@ -2759,7 +2789,8 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
     extended_dynamic_state3->extendedDynamicState3ColorWriteMask = VK_FALSE;
     extended_dynamic_state3->extendedDynamicState3RasterizationStream = VK_FALSE;
     extended_dynamic_state3->extendedDynamicState3ExtraPrimitiveOverestimationSize = VK_FALSE;
-    extended_dynamic_state3->extendedDynamicState3SampleLocationsEnable = VK_FALSE;
+    if (!vulkan_info->EXT_sample_locations)
+        extended_dynamic_state3->extendedDynamicState3SampleLocationsEnable = VK_FALSE;
     extended_dynamic_state3->extendedDynamicState3ColorBlendAdvanced = VK_FALSE;
     extended_dynamic_state3->extendedDynamicState3ProvokingVertexMode = VK_FALSE;
     extended_dynamic_state3->extendedDynamicState3LineStippleEnable = VK_FALSE;
@@ -9937,14 +9968,31 @@ static void d3d12_device_caps_init_feature_options1(struct d3d12_device *device)
     FIXME("TotalLaneCount = %u, may be inaccurate.\n", options1->TotalLaneCount);
 }
 
+D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER d3d12_device_determine_programmable_sample_positions_tier(
+        const struct d3d12_device *device)
+{
+    const VkSampleCountFlags required_counts =
+            VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;
+    const VkPhysicalDeviceSampleLocationsPropertiesEXT *props =
+            &device->device_info.sample_locations_properties;
+
+    if (!device->vk_info.EXT_sample_locations ||
+            !props->variableSampleLocations ||
+            props->sampleLocationSubPixelBits < 4 ||
+            (props->sampleLocationSampleCounts & required_counts) != required_counts ||
+            !device->device_info.extended_dynamic_state3_features.extendedDynamicState3SampleLocationsEnable)
+        return D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
+
+    return D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
+}
+
 static void d3d12_device_caps_init_feature_options2(struct d3d12_device *device)
 {
     const VkPhysicalDeviceFeatures *features = &device->device_info.features2.features;
     D3D12_FEATURE_DATA_D3D12_OPTIONS2 *options2 = &device->d3d12_caps.options2;
 
     options2->DepthBoundsTestSupported = features->depthBounds;
-    /* Requires VK_EXT_sample_locations */
-    options2->ProgrammableSamplePositionsTier = D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
+    options2->ProgrammableSamplePositionsTier = d3d12_device_determine_programmable_sample_positions_tier(device);
 }
 
 static void d3d12_device_caps_init_feature_options3(struct d3d12_device *device)
@@ -12400,22 +12448,49 @@ HRESULT vkd3d_adapter_caps_get_vrs_contract(struct vkd3d_adapter_caps *caps,
     memset(contract, 0, sizeof(*contract));
     device = caps->device;
     info = &device->device_info;
-    if (device->vk_info.KHR_fragment_shading_rate)
+    switch ((enum bc250_vrs_mode)info->bc250_vrs_mode)
     {
-        contract->native_pipeline_shading_rate =
-                info->fragment_shading_rate_features.pipelineFragmentShadingRate ? 1u : 0u;
-        contract->native_primitive_shading_rate =
-                info->fragment_shading_rate_features.primitiveFragmentShadingRate ? 1u : 0u;
-        contract->native_attachment_shading_rate =
-                info->fragment_shading_rate_features.attachmentFragmentShadingRate ? 1u : 0u;
-        contract->non_trivial_combiner_ops =
-                info->fragment_shading_rate_properties.fragmentShadingRateNonTrivialCombinerOps ? 1u : 0u;
-        if (contract->native_attachment_shading_rate)
-            contract->shading_rate_image_tile_size = d3d12_determine_shading_rate_image_tile_size(device);
+        case BC250_VRS_MODE_NATIVE_HW:
+            if (device->vk_info.KHR_fragment_shading_rate)
+            {
+                contract->native_pipeline_shading_rate =
+                        info->fragment_shading_rate_features.pipelineFragmentShadingRate ? 1u : 0u;
+                contract->native_primitive_shading_rate =
+                        info->fragment_shading_rate_features.primitiveFragmentShadingRate ? 1u : 0u;
+                contract->native_attachment_shading_rate =
+                        info->fragment_shading_rate_features.attachmentFragmentShadingRate ? 1u : 0u;
+                contract->non_trivial_combiner_ops =
+                        info->fragment_shading_rate_properties.fragmentShadingRateNonTrivialCombinerOps ? 1u : 0u;
+                if (contract->native_attachment_shading_rate)
+                    contract->shading_rate_image_tile_size = d3d12_determine_shading_rate_image_tile_size(device);
+            }
+            contract->emulated_vrs = (!contract->native_pipeline_shading_rate &&
+                    device->d3d12_caps.options6.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
+                    ? 1u : 0u;
+            contract->provenance_flags = 0u;
+            break;
+
+        case BC250_VRS_MODE_SOFTWARE_TIER1:
+            contract->provenance_flags = VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER1;
+            /* Fail closed if VKD3D_FEATURE_LEVEL forced Tier 2 emulation above SW Tier 1. */
+            contract->emulated_vrs =
+                    (device->d3d12_caps.options6.VariableShadingRateTier > D3D12_VARIABLE_SHADING_RATE_TIER_1)
+                    ? 1u : 0u;
+            break;
+
+        case BC250_VRS_MODE_NOOP_STUB:
+            contract->emulated_vrs = 1u;
+            contract->provenance_flags = VKD3D_VRS_PROVENANCE_FLAG_NOOP_STUB;
+            break;
+
+        case BC250_VRS_MODE_NONE:
+        default:
+            contract->emulated_vrs =
+                    (device->d3d12_caps.options6.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
+                    ? 1u : 0u;
+            contract->provenance_flags = 0u;
+            break;
     }
-    contract->emulated_vrs = (!contract->native_pipeline_shading_rate &&
-            device->d3d12_caps.options6.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED)
-            ? 1u : 0u;
     return S_OK;
 }
 

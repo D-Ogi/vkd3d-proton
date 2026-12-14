@@ -539,23 +539,25 @@ typedef struct BC250_VKD3D_VIEW_INSTANCING_CONTRACT
  * know, or no Equations for a Capacity. */
 #define BC250_VKD3D_FEATURE_SURFACE_EQUATIONS 0x7f250002u
 
-/* 1.13, V17: Native Vulkan VRS provenance contract for QueryAdapterCaps (M922 guard).
- * Answered strictly from VkPhysicalDeviceFragmentShadingRateFeaturesKHR and
- * VkPhysicalDeviceFragmentShadingRatePropertiesKHR BEFORE any emulated VRS or
- * VKD3D_FEATURE_LEVEL override. Zero-initialized fields mean absent/unsupported. */
+/* 1.13, V17: Native Vulkan VRS provenance contract for QueryAdapterCaps (M922 guard, rev 2).
+ * Answered strictly from VkPhysicalDeviceFragmentShadingRateFeaturesKHR,
+ * VkPhysicalDeviceFragmentShadingRatePropertiesKHR, and optional bc250QueryVrsProvenance
+ * BEFORE any VKD3D_FEATURE_LEVEL override. Zero-initialized fields mean absent/unsupported. */
 #define BC250_VKD3D_FEATURE_VRS_CONTRACT 0xBC250003u
-#define BC250_VKD3D_VRS_CONTRACT_REVISION 1u
+#define BC250_VKD3D_VRS_CONTRACT_REVISION 2u
+#define BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER1 (1u << 0)
+#define BC250_VKD3D_VRS_FLAG_NOOP_STUB      (1u << 1)
 
 typedef struct BC250_VKD3D_VRS_CONTRACT
 {
-    UINT32 Revision;                    /* BC250_VKD3D_VRS_CONTRACT_REVISION (1) */
-    UINT32 NativePipelineShadingRate;   /* 1 iff VK_KHR_fragment_shading_rate && pipelineFragmentShadingRate */
-    UINT32 NativePrimitiveShadingRate;  /* 1 iff VK_KHR_fragment_shading_rate && primitiveFragmentShadingRate */
-    UINT32 NativeAttachmentShadingRate; /* 1 iff VK_KHR_fragment_shading_rate && attachmentFragmentShadingRate */
-    UINT32 NonTrivialCombinerOps;       /* 1 iff fragmentShadingRateNonTrivialCombinerOps */
-    UINT32 ShadingRateImageTileSize;    /* 8, 16, or 32 from attachment texel extent; 0 if none/invalid */
-    UINT32 EmulatedVrs;                 /* 1 iff engine VRS tier came from software emulation or env override */
-    UINT32 Reserved;                    /* 0 */
+    UINT32 Revision;                    /* BC250_VKD3D_VRS_CONTRACT_REVISION (2) */
+    UINT32 NativePipelineShadingRate;   /* 1 iff native HW VK_KHR_fragment_shading_rate && pipelineFragmentShadingRate */
+    UINT32 NativePrimitiveShadingRate;  /* 1 iff native HW VK_KHR_fragment_shading_rate && primitiveFragmentShadingRate */
+    UINT32 NativeAttachmentShadingRate; /* 1 iff native HW VK_KHR_fragment_shading_rate && attachmentFragmentShadingRate */
+    UINT32 NonTrivialCombinerOps;       /* 1 iff native HW fragmentShadingRateNonTrivialCombinerOps */
+    UINT32 ShadingRateImageTileSize;    /* 8, 16, or 32 from native attachment texel extent; 0 if none/invalid */
+    UINT32 EmulatedVrs;                 /* 1 iff engine VRS tier came from noop stub or env override */
+    UINT32 ProvenanceFlags;             /* BC250_VKD3D_VRS_FLAG_* bitmask */
 } BC250_VKD3D_VRS_CONTRACT;
 
 #define BC250_VKD3D_SURFACE_REVISION 1u
@@ -905,7 +907,8 @@ BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_12_tail,
         sizeof(BC250_VKD3D_ENGINE_FUNCS) == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 + sizeof(void *));
 BC250_VKD3D_STATIC_ASSERT(vrs_contract_layout,
         sizeof(BC250_VKD3D_VRS_CONTRACT) == 32
-        && offsetof(BC250_VKD3D_VRS_CONTRACT, EmulatedVrs) == 24);
+        && offsetof(BC250_VKD3D_VRS_CONTRACT, EmulatedVrs) == 24
+        && offsetof(BC250_VKD3D_VRS_CONTRACT, ProvenanceFlags) == 28);
 /* The surface structures have one layout on x86 and x64 (no pointer, 8-byte members at 8-byte offsets). */
 BC250_VKD3D_STATIC_ASSERT(surface_layout,
         sizeof(BC250_VKD3D_SURFACE_TERM) == 4 && sizeof(BC250_VKD3D_SURFACE_EQUATION) == 408

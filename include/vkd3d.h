@@ -175,9 +175,12 @@ struct bc250_surface_equation;
 HRESULT vkd3d_adapter_caps_get_surface_equations(struct vkd3d_adapter_caps *caps, uint32_t capacity,
         struct bc250_surface_equation *equations, uint32_t *count);
 
-/* Native Vulkan VRS provenance contract (amdgpu-wddm fork, engine ABI 1.13; M922 guard).
- * Answered strictly from VK_KHR_fragment_shading_rate physical-device features and properties
- * before any emulated VRS or VKD3D_FEATURE_LEVEL override. */
+/* Native Vulkan VRS provenance contract (amdgpu-wddm fork, engine ABI 1.13 rev 2; M922 guard).
+ * Answered strictly from VK_KHR_fragment_shading_rate physical-device features/properties
+ * and the optional ICD bc250QueryVrsProvenance query before any VKD3D_FEATURE_LEVEL override. */
+#define VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER1 (1u << 0)
+#define VKD3D_VRS_PROVENANCE_FLAG_NOOP_STUB      (1u << 1)
+
 struct vkd3d_vrs_contract
 {
     uint32_t native_pipeline_shading_rate;
@@ -186,6 +189,7 @@ struct vkd3d_vrs_contract
     uint32_t non_trivial_combiner_ops;
     uint32_t shading_rate_image_tile_size;
     uint32_t emulated_vrs;
+    uint32_t provenance_flags;
 };
 HRESULT vkd3d_adapter_caps_get_vrs_contract(struct vkd3d_adapter_caps *caps,
         struct vkd3d_vrs_contract *contract);

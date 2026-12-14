@@ -4212,7 +4212,7 @@ static void vrs_contract_checks(const BC250_VKD3D_ENGINE_FUNCS *funcs, const BC2
     hr = funcs->QueryAdapterCaps(&info, 2, queries);
     checkf(hr == S_OK && queries[0].Result == S_OK && queries[1].Result == S_OK
             && c.Revision == BC250_VKD3D_VRS_CONTRACT_REVISION
-            && c.EmulatedVrs == 0 && c.Reserved == 0
+            && c.EmulatedVrs == 0 && c.ProvenanceFlags == 0
             && (c.NativePipelineShadingRate != 0) == (vkw.saw_vrs_ext != 0),
             "%sVRS_CONTRACT native adapter: rev=%u pipe=%u prim=%u attach=%u comb=%u tile=%u emu=%u ext=%u (hr %08lx)",
             tag, c.Revision, c.NativePipelineShadingRate, c.NativePrimitiveShadingRate,
@@ -4235,7 +4235,7 @@ static void vrs_contract_checks(const BC250_VKD3D_ENGINE_FUNCS *funcs, const BC2
             && c.Revision == BC250_VKD3D_VRS_CONTRACT_REVISION
             && c.NativePipelineShadingRate == 0 && c.NativePrimitiveShadingRate == 0
             && c.NativeAttachmentShadingRate == 0 && c.NonTrivialCombinerOps == 0
-            && c.ShadingRateImageTileSize == 0 && c.EmulatedVrs == 0 && c.Reserved == 0
+            && c.ShadingRateImageTileSize == 0 && c.EmulatedVrs == 0 && c.ProvenanceFlags == 0
             && o6.VariableShadingRateTier == D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED,
             "%sVRS_CONTRACT without VK_KHR_fragment_shading_rate: all native=0, emu=0, o6 tier=%u (q0 %08lx)",
             tag, (unsigned int)o6.VariableShadingRateTier, (unsigned long)queries[0].Result);
@@ -4259,7 +4259,7 @@ static void vrs_contract_checks(const BC250_VKD3D_ENGINE_FUNCS *funcs, const BC2
             && c.Revision == BC250_VKD3D_VRS_CONTRACT_REVISION
             && c.NativePipelineShadingRate == 0 && c.NativePrimitiveShadingRate == 0
             && c.NativeAttachmentShadingRate == 0 && c.NonTrivialCombinerOps == 0
-            && c.ShadingRateImageTileSize == 0 && c.EmulatedVrs == 1 && c.Reserved == 0,
+            && c.ShadingRateImageTileSize == 0 && c.EmulatedVrs == 1 && c.ProvenanceFlags == 0,
             "%sVRS_CONTRACT with VKD3D_FEATURE_LEVEL=12_2 and no ext: native=0, emu=1 (pipe=%u emu=%u o6=%u q0 %08lx)",
             tag, c.NativePipelineShadingRate, c.EmulatedVrs, (unsigned int)o6.VariableShadingRateTier,
             (unsigned long)queries[0].Result);

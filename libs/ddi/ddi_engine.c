@@ -629,7 +629,7 @@ static HRESULT bc250_vrs_contract(struct vkd3d_adapter_caps *caps, const BC250_V
     value.NonTrivialCombinerOps = raw.non_trivial_combiner_ops;
     value.ShadingRateImageTileSize = raw.shading_rate_image_tile_size;
     value.EmulatedVrs = raw.emulated_vrs;
-    value.Reserved = 0u;
+    value.ProvenanceFlags = raw.provenance_flags;
     memcpy(query->pData, &value, sizeof(value));
     return S_OK;
 }

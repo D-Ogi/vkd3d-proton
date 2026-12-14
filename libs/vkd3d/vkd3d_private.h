@@ -2298,9 +2298,11 @@ enum vkd3d_dynamic_state_flag
     VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK    = (1 << 11),
     VKD3D_DYNAMIC_STATE_DEPTH_BIAS            = (1 << 12),
     VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES = (1 << 13),
-    VKD3D_DYNAMIC_STATE_PARTIAL_RASTER       = (1 << 14),
-    VKD3D_DYNAMIC_STATE_PARTIAL_DEPTH        = (1 << 15),
-    VKD3D_DYNAMIC_STATE_PARTIAL_LINE         = (1 << 16),
+    VKD3D_DYNAMIC_STATE_PARTIAL_RASTER          = (1 << 14),
+    VKD3D_DYNAMIC_STATE_PARTIAL_DEPTH           = (1 << 15),
+    VKD3D_DYNAMIC_STATE_PARTIAL_LINE            = (1 << 16),
+    VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS        = (1 << 17),
+    VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE = (1 << 18),
 };
 
 struct vkd3d_shader_debug_ring_spec_constants
@@ -2344,8 +2346,10 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
         const struct vkd3d_vertex_input_pipeline_desc *desc);
 void vkd3d_vertex_input_pipeline_free(struct hash_map_entry *entry, void *userdata);
 
-#define VKD3D_MAX_FRAGMENT_OUTPUT_DYNAMIC_STATES (1u)
-#define VKD3D_FRAGMENT_OUTPUT_DYNAMIC_STATE_MASK (VKD3D_DYNAMIC_STATE_BLEND_CONSTANTS)
+#define VKD3D_MAX_FRAGMENT_OUTPUT_DYNAMIC_STATES (3u)
+#define VKD3D_FRAGMENT_OUTPUT_DYNAMIC_STATE_MASK (VKD3D_DYNAMIC_STATE_BLEND_CONSTANTS |\
+                VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS |\
+                VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE)
 
 struct vkd3d_fragment_output_pipeline_desc
 {
@@ -3397,7 +3401,22 @@ struct vkd3d_dynamic_state
         VkFragmentShadingRateCombinerOpKHR combiner_ops[D3D12_RS_SET_SHADING_RATE_COMBINER_COUNT];
     } fragment_shading_rate;
 
+#define VKD3D_MAX_SAMPLE_LOCATIONS 16u
+    struct
+    {
+        uint32_t num_samples;
+        uint32_t num_pixels;
+        D3D12_SAMPLE_POSITION positions[VKD3D_MAX_SAMPLE_LOCATIONS];
+    } sample_positions;
+
     uint32_t pipeline_stack_size;
+};
+
+struct d3d12_dsv_sample_locations_tracking
+{
+    VkImage vk_image;
+    VkSampleLocationsInfoEXT info;
+    VkSampleLocationEXT locations[VKD3D_MAX_SAMPLE_LOCATIONS];
 };
 
 /* ID3D12CommandList */
@@ -4125,6 +4144,10 @@ struct d3d12_command_list
     struct d3d12_resource_tracking *dsv_resource_tracking;
     size_t dsv_resource_tracking_count;
     size_t dsv_resource_tracking_size;
+
+    struct d3d12_dsv_sample_locations_tracking *dsv_sample_locations;
+    size_t dsv_sample_locations_count;
+    size_t dsv_sample_locations_size;
 
     struct vkd3d_subresource_tracking *subresource_tracking;
     size_t subresource_tracking_count;
@@ -6346,6 +6369,8 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceFragmentShadingRatePropertiesKHR fragment_shading_rate_properties;
     VkPhysicalDeviceConservativeRasterizationPropertiesEXT conservative_rasterization_properties;
     VkPhysicalDeviceSampleLocationsPropertiesEXT sample_locations_properties;
+    /* Private ICD VRS provenance mode (enum bc250_vrs_mode from vkd3d_bc250_vrs.h). */
+    uint32_t bc250_vrs_mode;
     VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT device_generated_commands_properties;
     VkPhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties;
     VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT shader_module_identifier_properties;
@@ -7351,6 +7376,8 @@ static inline bool d3d12_device_use_ssbo_root_descriptors(struct d3d12_device *d
 
 bool d3d12_device_supports_variable_shading_rate_tier_1(struct d3d12_device *device);
 bool d3d12_device_supports_variable_shading_rate_tier_2(struct d3d12_device *device);
+D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER d3d12_device_determine_programmable_sample_positions_tier(
+        const struct d3d12_device *device);
 bool d3d12_device_supports_ray_tracing_tier_1_0(const struct d3d12_device *device);
 UINT d3d12_determine_shading_rate_image_tile_size(struct d3d12_device *device);
 bool d3d12_device_supports_required_subgroup_size_for_stage(

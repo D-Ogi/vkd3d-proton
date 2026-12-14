@@ -7633,6 +7633,7 @@ ULONG STDMETHODCALLTYPE d3d12_command_list_Release(d3d12_command_list_iface *ifa
         vkd3d_free(list->active_queries);
         vkd3d_free(list->pending_queries);
         vkd3d_free(list->dsv_resource_tracking);
+        vkd3d_free(list->dsv_sample_locations);
         vkd3d_free(list->subresource_tracking);
         vkd3d_free(list->query_resolves);
         vkd3d_free(list->dgc_batch.draws);
@@ -8222,6 +8223,7 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
     list->active_queries_count = 0;
     list->pending_queries_count = 0;
     list->dsv_resource_tracking_count = 0;
+    list->dsv_sample_locations_count = 0;
     list->deferred_clear_count = 0;
     list->deferred_discard_count = 0;
     list->deferred_read_barrier_count = 0;
@@ -8723,6 +8725,10 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
         if (new_active_flags & ~list->dynamic_state.active_flags & VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE)
             list->dynamic_state.dirty_vbos = ~0u;
         list->dynamic_state.dirty_flags |= new_active_flags & ~list->dynamic_state.active_flags;
+        if (new_active_flags & (VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS |
+                VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE))
+            list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS |
+                    VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE;
         list->command_buffer_pipeline = vk_pipeline;
     }
 
@@ -8730,7 +8736,9 @@ static bool d3d12_command_list_update_graphics_pipeline(struct d3d12_command_lis
      * not track this as part of command list state. This is only relevant if the PSO statically
      * enables any DSV or RTV but none are bound to the command list. */
     if (!list->dynamic_state.rasterization_samples)
-        list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES;
+        list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES |
+                VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS |
+                VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE;
 
     list->dynamic_state.active_flags = new_active_flags;
     list->current_pipeline = vk_pipeline;
@@ -9817,6 +9825,170 @@ static bool d3d12_pipeline_state_uses_viewport_array(const struct d3d12_pipeline
             (state->graphics.multiview.count || state->graphics.multiview.dynamic_data);
 }
 
+static float vkd3d_sample_position_to_float(INT8 pos)
+{
+    int clamped = pos < -8 ? -8 : (pos > 7 ? 7 : pos);
+    return (float)(clamped + 8) / 16.0f;
+}
+
+static void vkd3d_fill_sample_locations_info(VkSampleLocationsInfoEXT *info,
+        VkSampleLocationEXT *vk_locations, uint32_t num_samples, uint32_t num_pixels,
+        const D3D12_SAMPLE_POSITION *positions)
+{
+    uint32_t count = num_samples * num_pixels;
+    uint32_t grid_dim = num_pixels == 4 ? 2u : 1u;
+    uint32_t i;
+
+    assert(count > 0 && count <= VKD3D_MAX_SAMPLE_LOCATIONS);
+    for (i = 0; i < count; i++)
+    {
+        vk_locations[i].x = vkd3d_sample_position_to_float(positions[i].X);
+        vk_locations[i].y = vkd3d_sample_position_to_float(positions[i].Y);
+    }
+
+    memset(info, 0, sizeof(*info));
+    info->sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
+    info->sampleLocationsPerPixel = (VkSampleCountFlagBits)num_samples;
+    info->sampleLocationGridSize.width = grid_dim;
+    info->sampleLocationGridSize.height = grid_dim;
+    info->sampleLocationsCount = count;
+    info->pSampleLocations = vk_locations;
+}
+
+static void vkd3d_fill_center_sample_locations_info(VkSampleLocationsInfoEXT *info,
+        VkSampleLocationEXT *vk_locations, VkSampleCountFlagBits sample_count)
+{
+    uint32_t count = (uint32_t)sample_count;
+    uint32_t i;
+
+    assert(count > 1 && count <= VKD3D_MAX_SAMPLE_LOCATIONS);
+    for (i = 0; i < count; i++)
+    {
+        vk_locations[i].x = 0.5f;
+        vk_locations[i].y = 0.5f;
+    }
+
+    memset(info, 0, sizeof(*info));
+    info->sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT;
+    info->sampleLocationsPerPixel = sample_count;
+    info->sampleLocationGridSize.width = 1;
+    info->sampleLocationGridSize.height = 1;
+    info->sampleLocationsCount = count;
+    info->pSampleLocations = vk_locations;
+}
+
+static void d3d12_command_list_record_dsv_sample_locations(struct d3d12_command_list *list,
+        VkImage vk_image, const VkSampleLocationsInfoEXT *info, const VkSampleLocationEXT *locations)
+{
+    struct d3d12_dsv_sample_locations_tracking *entry = NULL;
+    size_t i;
+
+    if (!vk_image || !info || !info->sampleLocationsCount ||
+            info->sampleLocationsCount > VKD3D_MAX_SAMPLE_LOCATIONS)
+        return;
+
+    for (i = 0; i < list->dsv_sample_locations_count; i++)
+    {
+        if (list->dsv_sample_locations[i].vk_image == vk_image)
+        {
+            entry = &list->dsv_sample_locations[i];
+            break;
+        }
+    }
+
+    if (!entry)
+    {
+        if (!vkd3d_array_reserve((void **)&list->dsv_sample_locations, &list->dsv_sample_locations_size,
+                list->dsv_sample_locations_count + 1, sizeof(*list->dsv_sample_locations)))
+            return;
+        entry = &list->dsv_sample_locations[list->dsv_sample_locations_count++];
+        memset(entry, 0, sizeof(*entry));
+        entry->vk_image = vk_image;
+    }
+
+    entry->info = *info;
+    entry->info.pNext = NULL;
+    memcpy(entry->locations, locations, info->sampleLocationsCount * sizeof(*locations));
+    entry->info.pSampleLocations = entry->locations;
+}
+
+static void d3d12_command_list_clear_dsv_sample_locations(struct d3d12_command_list *list, VkImage vk_image)
+{
+    size_t i;
+
+    for (i = 0; i < list->dsv_sample_locations_count; i++)
+    {
+        if (list->dsv_sample_locations[i].vk_image == vk_image)
+        {
+            list->dsv_sample_locations[i] = list->dsv_sample_locations[--list->dsv_sample_locations_count];
+            return;
+        }
+    }
+}
+
+static const struct d3d12_dsv_sample_locations_tracking *d3d12_command_list_find_dsv_sample_locations(
+        const struct d3d12_command_list *list, VkImage vk_image)
+{
+    size_t i;
+
+    for (i = 0; i < list->dsv_sample_locations_count; i++)
+    {
+        if (list->dsv_sample_locations[i].vk_image == vk_image)
+            return &list->dsv_sample_locations[i];
+    }
+
+    return NULL;
+}
+
+static void d3d12_command_list_track_bound_dsv_sample_locations(struct d3d12_command_list *list,
+        bool emit_if_no_pipeline)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    const struct vkd3d_dynamic_state *dyn_state = &list->dynamic_state;
+    const struct d3d12_resource *dsv_res = list->dsv.resource;
+    const VkSampleCountFlags supported_counts =
+            list->device->device_info.sample_locations_properties.sampleLocationSampleCounts;
+    VkSampleCountFlagBits dsv_samples;
+    VkSampleLocationEXT sl_locs[VKD3D_MAX_SAMPLE_LOCATIONS];
+    VkSampleLocationsInfoEXT sl_info;
+    bool custom_enabled, center_enabled;
+
+    if (!dsv_res || !list->device->vk_info.EXT_sample_locations ||
+            !(dsv_res->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            dsv_res->desc.SampleDesc.Count <= 1)
+        return;
+
+    dsv_samples = (VkSampleCountFlagBits)dsv_res->desc.SampleDesc.Count;
+    if (!(supported_counts & dsv_samples))
+        return;
+
+    custom_enabled = dyn_state->sample_positions.num_samples == (uint32_t)dsv_samples &&
+            dyn_state->sample_positions.num_pixels != 0;
+    center_enabled = !custom_enabled && dyn_state->sample_positions.num_samples == 0 &&
+            list->state && d3d12_pipeline_state_is_graphics(list->state) &&
+            list->state->graphics.use_center_sample_locations &&
+            dsv_samples <= VK_SAMPLE_COUNT_16_BIT;
+
+    if (custom_enabled)
+    {
+        vkd3d_fill_sample_locations_info(&sl_info, sl_locs,
+                dyn_state->sample_positions.num_samples, dyn_state->sample_positions.num_pixels,
+                dyn_state->sample_positions.positions);
+        if (emit_if_no_pipeline && vk_procs->vkCmdSetSampleLocationsEXT)
+            VK_CALL(vkCmdSetSampleLocationsEXT(list->cmd.vk_command_buffer, &sl_info));
+        d3d12_command_list_record_dsv_sample_locations(list, dsv_res->res.vk_image, &sl_info, sl_locs);
+    }
+    else if (center_enabled)
+    {
+        vkd3d_fill_center_sample_locations_info(&sl_info, sl_locs, dsv_samples);
+        d3d12_command_list_record_dsv_sample_locations(list, dsv_res->res.vk_image, &sl_info, sl_locs);
+    }
+    else
+    {
+        d3d12_command_list_clear_dsv_sample_locations(list, dsv_res->res.vk_image);
+    }
+}
+
 static void d3d12_command_list_update_dynamic_state(struct d3d12_command_list *list)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
@@ -10075,6 +10247,52 @@ static void d3d12_command_list_update_dynamic_state(struct d3d12_command_list *l
             rasterization_samples = list->state->graphics.ms_desc.rasterizationSamples;
 
         VK_CALL(vkCmdSetRasterizationSamplesEXT(list->cmd.vk_command_buffer, rasterization_samples));
+    }
+
+    if (dyn_state->dirty_flags & (VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS |
+            VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE))
+    {
+        const struct d3d12_graphics_pipeline_state *graphics = &list->state->graphics;
+        const VkSampleCountFlags supported_counts =
+                list->device->device_info.sample_locations_properties.sampleLocationSampleCounts;
+        VkSampleCountFlagBits effective_samples = dyn_state->rasterization_samples
+                ? dyn_state->rasterization_samples : graphics->ms_desc.rasterizationSamples;
+        bool custom_enabled = dyn_state->sample_positions.num_samples == (uint32_t)effective_samples &&
+                dyn_state->sample_positions.num_pixels != 0 &&
+                (supported_counts & effective_samples) != 0;
+        bool center_enabled = !custom_enabled && dyn_state->sample_positions.num_samples == 0 &&
+                graphics->use_center_sample_locations &&
+                effective_samples > VK_SAMPLE_COUNT_1_BIT &&
+                effective_samples <= VK_SAMPLE_COUNT_16_BIT &&
+                (supported_counts & effective_samples) != 0;
+        bool enable = custom_enabled || center_enabled;
+
+        if (dyn_state->active_flags & VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE)
+            VK_CALL(vkCmdSetSampleLocationsEnableEXT(list->cmd.vk_command_buffer, enable ? VK_TRUE : VK_FALSE));
+
+        if (enable && (dyn_state->active_flags & VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS))
+        {
+            VkSampleLocationEXT sl_locs[VKD3D_MAX_SAMPLE_LOCATIONS];
+            VkSampleLocationsInfoEXT sl_info;
+
+            if (custom_enabled)
+                vkd3d_fill_sample_locations_info(&sl_info, sl_locs,
+                        dyn_state->sample_positions.num_samples, dyn_state->sample_positions.num_pixels,
+                        dyn_state->sample_positions.positions);
+            else
+                vkd3d_fill_center_sample_locations_info(&sl_info, sl_locs, effective_samples);
+
+            VK_CALL(vkCmdSetSampleLocationsEXT(list->cmd.vk_command_buffer, &sl_info));
+            if (list->dsv.resource && list->dsv.resource->desc.SampleDesc.Count == (UINT)effective_samples &&
+                    (list->dsv.resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+                d3d12_command_list_record_dsv_sample_locations(list, list->dsv.resource->res.vk_image,
+                        &sl_info, sl_locs);
+        }
+        else if (!enable && list->dsv.resource &&
+                (list->dsv.resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        {
+            d3d12_command_list_clear_dsv_sample_locations(list, list->dsv.resource->res.vk_image);
+        }
     }
 
     dyn_state->dirty_flags = 0;
@@ -10424,6 +10642,7 @@ static bool d3d12_command_list_begin_render_pass(struct d3d12_command_list *list
     /* Conditional rendering must be fully inside or fully outside a render pass. */
     d3d12_command_list_update_conditional_rendering_state(list, true);
     d3d12_command_list_upload_buffer_rtvs(list);
+    d3d12_command_list_track_bound_dsv_sample_locations(list, pipeline_type == VKD3D_PIPELINE_TYPE_NONE);
     d3d12_command_list_begin_rendering(list);
     d3d12_command_list_update_conditional_rendering_state(list, false);
 
@@ -13223,6 +13442,16 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
 
     d3d12_command_list_check_render_pass_validation(list, "CopyTextureRegion called within a render pass.\n", true);
     d3d12_command_list_flush_dgc_batch(list);
+    if (list->deferred_clear_count)
+    {
+        struct d3d12_resource *dst_resource = dst ? impl_from_ID3D12Resource(dst->pResource) : NULL;
+        struct d3d12_resource *src_resource = src ? impl_from_ID3D12Resource(src->pResource) : NULL;
+
+        if (dst_resource && d3d12_resource_is_texture(dst_resource))
+            d3d12_command_list_flush_clears(list, dst_resource, NULL);
+        if (src_resource && d3d12_resource_is_texture(src_resource))
+            d3d12_command_list_flush_clears(list, src_resource, NULL);
+    }
     d3d12_command_list_begin_transfer(list);
 
     if (src_box && !validate_d3d12_box(src_box))
@@ -13382,6 +13611,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
 
     d3d12_command_list_end_current_render_pass(list, false);
     d3d12_command_list_end_transfer_batch(list, false);
+    if (list->deferred_clear_count)
+    {
+        if (d3d12_resource_is_texture(dst_resource))
+            d3d12_command_list_flush_clears(list, dst_resource, NULL);
+        if (d3d12_resource_is_texture(src_resource))
+            d3d12_command_list_flush_clears(list, src_resource, NULL);
+    }
     d3d12_command_list_begin_transfer(list);
 
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
@@ -13869,6 +14105,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
             iface, tiled_resource, region_coord, region_size,
             buffer, buffer_offset, flags);
 
+    if (!region_size || region_size->NumTiles == 0)
+        return;
+
     d3d12_command_list_check_render_pass_validation(list, "CopyTiles called within a render pass.\n", true);
     d3d12_command_list_flush_dgc_batch(list);
 
@@ -13990,7 +14229,22 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
         for (i = 0; i < region_size->NumTiles; i++)
         {
             unsigned int tile_index = vkd3d_get_tile_index_from_region(&tiled_res->sparse, region_coord, region_size, i);
-            const struct d3d12_sparse_image_region *region = &tiled_res->sparse.tiles[tile_index].image;
+            const struct d3d12_sparse_image_region *region;
+
+            if (tile_index == VKD3D_INVALID_TILE_INDEX)
+            {
+                WARN("Skipping out-of-bounds tile %u in CopyTiles.\n", i);
+                continue;
+            }
+
+            if (tiled_res->sparse.packed_mips.NumPackedMips &&
+                    tile_index >= tiled_res->sparse.packed_mips.StartTileIndexInOverallResource)
+            {
+                WARN("Skipping packed mip tile %u (index %u) in CopyTiles.\n", i, tile_index);
+                continue;
+            }
+
+            region = &tiled_res->sparse.tiles[tile_index].image;
 
             buffer_image_copy.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
             buffer_image_copy.pNext = NULL;
@@ -15977,12 +16231,48 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
 
     if (dep_info.imageMemoryBarrierCount || dep_info.memoryBarrierCount)
     {
+        VkSampleLocationsInfoEXT barrier_sl_infos[MAX_BATCHED_IMAGE_BARRIERS];
+        const void *saved_image_pnext[MAX_BATCHED_IMAGE_BARRIERS];
+        bool attached_sl = false;
+        uint32_t sl_i;
+
         d3d12_command_list_check_end_of_command_list_cleanup(list);
 
         if (dep_info.memoryBarrierCount && vkd3d_barrier_stats_on())
             d3d12_command_list_barrier_batch_attach_names(list, batch, &dep_info, &names);
 
+        if (list->dsv_sample_locations_count && dep_info.imageMemoryBarrierCount)
+        {
+            for (sl_i = 0; sl_i < dep_info.imageMemoryBarrierCount; sl_i++)
+            {
+                VkImageMemoryBarrier2 *img_barrier = &batch->vk_image_barriers[sl_i];
+                saved_image_pnext[sl_i] = img_barrier->pNext;
+
+                if (img_barrier->oldLayout != img_barrier->newLayout &&
+                        (img_barrier->subresourceRange.aspectMask &
+                                (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)))
+                {
+                    const struct d3d12_dsv_sample_locations_tracking *tracked =
+                            d3d12_command_list_find_dsv_sample_locations(list, img_barrier->image);
+                    if (tracked)
+                    {
+                        barrier_sl_infos[sl_i] = tracked->info;
+                        barrier_sl_infos[sl_i].pNext = NULL;
+                        barrier_sl_infos[sl_i].pSampleLocations = tracked->locations;
+                        vk_prepend_struct(img_barrier, &barrier_sl_infos[sl_i]);
+                        attached_sl = true;
+                    }
+                }
+            }
+        }
+
         VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+
+        if (attached_sl)
+        {
+            for (sl_i = 0; sl_i < dep_info.imageMemoryBarrierCount; sl_i++)
+                batch->vk_image_barriers[sl_i].pNext = saved_image_pnext[sl_i];
+        }
         batch->recorded++;
         VKD3D_BARRIER_STAT(list, vk_batches);
 
@@ -16736,8 +17026,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                     list->rtas_batch.pending_rtas_work = false;
                 }
 
-                if (d3d12_resource_is_texture(preserve_resource) && (transition->StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET ||
-                        transition->StateBefore == D3D12_RESOURCE_STATE_DEPTH_WRITE))
+                if (list->deferred_clear_count && d3d12_resource_is_texture(preserve_resource))
                     d3d12_command_list_flush_clears(list, preserve_resource, NULL);
 
                 /* If the resource is a host-visible image and has been used as a UAV, schedule a
@@ -18054,7 +18343,9 @@ static void d3d12_command_list_recompute_fb_size(struct d3d12_command_list *list
     if (list->dynamic_state.rasterization_samples != sample_count)
     {
         list->dynamic_state.rasterization_samples = sample_count;
-        list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES;
+        list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES |
+                VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS |
+                VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE;
 
         if (!list->device->device_info.extended_dynamic_state3_features.extendedDynamicState3RasterizationSamples)
             d3d12_command_list_invalidate_current_pipeline(list, false);
@@ -22528,8 +22819,62 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetDepthBounds(d3d12_command_
 static void STDMETHODCALLTYPE d3d12_command_list_SetSamplePositions(d3d12_command_list_iface *iface,
         UINT sample_count, UINT pixel_count, D3D12_SAMPLE_POSITION *sample_positions)
 {
-    FIXME("iface %p, sample_count %u, pixel_count %u, sample_positions %p stub!\n",
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+    struct vkd3d_dynamic_state *dyn_state = &list->dynamic_state;
+    const VkPhysicalDeviceSampleLocationsPropertiesEXT *props =
+            &list->device->device_info.sample_locations_properties;
+    uint32_t total_positions, grid_dim;
+
+    TRACE("iface %p, sample_count %u, pixel_count %u, sample_positions %p.\n",
             iface, sample_count, pixel_count, sample_positions);
+
+    if (sample_count == 0 && pixel_count == 0)
+    {
+        if (dyn_state->sample_positions.num_samples != 0 || dyn_state->sample_positions.num_pixels != 0)
+        {
+            dyn_state->sample_positions.num_samples = 0;
+            dyn_state->sample_positions.num_pixels = 0;
+            dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS |
+                    VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE;
+        }
+        return;
+    }
+
+    if (!sample_positions || sample_count == 0 || sample_count > VKD3D_MAX_SAMPLE_LOCATIONS ||
+            (sample_count & (sample_count - 1)) != 0 ||
+            (pixel_count != 1 && pixel_count != 4) ||
+            sample_count * pixel_count > VKD3D_MAX_SAMPLE_LOCATIONS)
+    {
+        WARN("Invalid SetSamplePositions parameters (sample_count %u, pixel_count %u, sample_positions %p).\n",
+                sample_count, pixel_count, sample_positions);
+        return;
+    }
+
+    grid_dim = pixel_count == 4 ? 2u : 1u;
+    if (list->device->vk_info.EXT_sample_locations &&
+            (grid_dim > props->maxSampleLocationGridSize.width ||
+             grid_dim > props->maxSampleLocationGridSize.height))
+    {
+        WARN("Sample location grid %ux%u exceeds device max %ux%u.\n",
+                grid_dim, grid_dim,
+                props->maxSampleLocationGridSize.width,
+                props->maxSampleLocationGridSize.height);
+        return;
+    }
+
+    total_positions = sample_count * pixel_count;
+    if (dyn_state->sample_positions.num_samples != sample_count ||
+            dyn_state->sample_positions.num_pixels != pixel_count ||
+            memcmp(dyn_state->sample_positions.positions, sample_positions,
+                    total_positions * sizeof(*sample_positions)) != 0)
+    {
+        dyn_state->sample_positions.num_samples = sample_count;
+        dyn_state->sample_positions.num_pixels = pixel_count;
+        memcpy(dyn_state->sample_positions.positions, sample_positions,
+                total_positions * sizeof(*sample_positions));
+        dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS |
+                VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE;
+    }
 }
 
 static bool d3d12_command_list_validate_sampler_feedback_transcode(
@@ -23609,7 +23954,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetViewInstanceMask(d3d12_comma
 
     /* Currently implement view masking by using compiler variants.
      * This is the simplest approach we can get away with ... */
-    if (list->state && list->state->pipeline_type != VKD3D_PIPELINE_TYPE_COMPUTE &&
+    if (list->state && d3d12_pipeline_state_is_graphics(list->state) &&
             list->state->graphics.multiview.dynamic_mask &&
             mask != list->dynamic_state.view_mask)
     {
@@ -25723,10 +26068,21 @@ static void STDMETHODCALLTYPE d3d12_command_list_RSSetShadingRate(d3d12_command_
     fragment_size.width = vk_fragment_size_from_d3d12(D3D12_GET_COARSE_SHADING_RATE_X_AXIS(base));
     fragment_size.height = vk_fragment_size_from_d3d12(D3D12_GET_COARSE_SHADING_RATE_Y_AXIS(base));
 
-    for (i = 0; i < D3D12_RS_SET_SHADING_RATE_COMBINER_COUNT; i++)
+    if (!list->device->device_info.fragment_shading_rate_features.attachmentFragmentShadingRate &&
+            !list->device->device_info.fragment_shading_rate_features.primitiveFragmentShadingRate)
     {
-        combiner_ops[i] = combiners ?
-                vk_shading_rate_combiner_from_d3d12(combiners[i]) :
+        for (i = 0; i < D3D12_RS_SET_SHADING_RATE_COMBINER_COUNT; i++)
+            combiner_ops[i] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+    }
+    else
+    {
+        combiner_ops[0] = (combiners &&
+                list->device->device_info.fragment_shading_rate_features.primitiveFragmentShadingRate) ?
+                vk_shading_rate_combiner_from_d3d12(combiners[0]) :
+                VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+        combiner_ops[1] = (combiners &&
+                list->device->device_info.fragment_shading_rate_features.attachmentFragmentShadingRate) ?
+                vk_shading_rate_combiner_from_d3d12(combiners[1]) :
                 VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
     }
 

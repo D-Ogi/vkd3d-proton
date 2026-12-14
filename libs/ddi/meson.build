@@ -109,3 +109,12 @@ amdgpu_wddm_vkd3d_pipeline_stats1_test = executable('amdgpu_wddm_vkd3d_pipeline_
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-pipeline-stats1', amdgpu_wddm_vkd3d_pipeline_stats1_test, timeout : 30)
+
+# Batch 17 G5: Programmable Sample Positions Tier 1, View Instancing, deferred clears,
+# CopyTiles hardening, and SW VRS Tier 1 contract plumbing; no GPU.
+amdgpu_wddm_vkd3d_batch17_g5_test = executable('amdgpu_wddm_vkd3d_batch17_g5_test',
+  'batch17_g5_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-batch17-g5', amdgpu_wddm_vkd3d_batch17_g5_test, timeout : 30)
