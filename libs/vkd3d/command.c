@@ -14089,6 +14089,7 @@ static void d3d12_command_list_end_wbi_batch(struct d3d12_command_list *list)
             VK_CALL(vkCmdWriteBufferMarkerAMD(list->cmd.vk_command_buffer,
                     list->wbi_batch.stages[i], list->wbi_batch.buffers[i],
                     list->wbi_batch.offsets[i], list->wbi_batch.values[i]));
+            first = i + 1;
         }
     }
 
@@ -14139,12 +14140,16 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
 
     d3d12_command_list_end_current_render_pass(list, true);
     d3d12_command_list_end_transfer_batch(list, false);
-    d3d12_command_list_begin_transfer(list);
-
-    list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
 
     tiled_res = impl_from_ID3D12Resource(tiled_resource);
     linear_res = impl_from_ID3D12Resource(buffer);
+
+    if (list->deferred_clear_count && d3d12_resource_is_texture(tiled_res))
+        d3d12_command_list_flush_clears(list, tiled_res, NULL);
+
+    d3d12_command_list_begin_transfer(list);
+
+    list->cmd.estimated_cost += VKD3D_COMMAND_COST_LOW;
 
     if (list->type == D3D12_COMMAND_LIST_TYPE_COPY)
     {
@@ -17169,6 +17174,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                     d3d12_command_list_flush_rtas_batch(list);
                     list->rtas_batch.pending_rtas_work = false;
                 }
+
+                if (list->deferred_clear_count && (!preserve_resource || d3d12_resource_is_texture(preserve_resource)))
+                    d3d12_command_list_flush_clears(list, preserve_resource, NULL);
 
                 if (!preserve_resource || d3d12_resource_is_acceleration_structure(preserve_resource))
                     state_mask |= D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
@@ -24052,10 +24060,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_WriteBufferImmediate(d3d12_comm
             return;
         }
 
-        /* Avoid ending the active render pass instance, if any */
+        /* Avoid ending the active render pass instance, if any. When earlier
+         * writes are already queued in wbi_batch, include MARKER_IN in the batch
+         * so it cannot reorder ahead of earlier DEFAULT writes. */
         do_batch = mode == D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT
                 || !list->device->vk_info.AMD_buffer_marker
-                || (list->wbi_batch.batch_len && mode != D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN)
+                || list->wbi_batch.batch_len
                 || (list->query_resolve_count)
                 || (list->rtas_batch.build_info_count);
 
@@ -26776,14 +26786,14 @@ static void d3d12_command_list_process_enhanced_barrier_texture(struct d3d12_com
         }
     }
 
+    /* Flush deferred clears on this texture before any enhanced texture barrier
+     * (including split begin barriers) so subsequent operations see the cleared image. */
+    if (list->deferred_clear_count)
+        d3d12_command_list_flush_clears(list, resource, NULL);
+
     /* Split barrier. Defer this until SyncBefore = SPLIT. See notes in sync flag translation. */
     if (barrier->SyncAfter == D3D12_BARRIER_SYNC_SPLIT)
         return;
-
-    /* Technically, we can be a bit more conservative, but e.g. FH6 is completely broken here
-     * and expects clears to be synced without using appropriate stage flags or even layouts.
-     * There shouldn't be much of a concern to flushing clears here since it's per-resource. */
-    d3d12_command_list_flush_clears(list, resource, NULL);
 
     global_barrier.SyncBefore = barrier->SyncBefore;
     global_barrier.SyncAfter = barrier->SyncAfter;

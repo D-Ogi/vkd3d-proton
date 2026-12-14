@@ -96,6 +96,17 @@ static struct
     unsigned int last_copy_image_seq;
     unsigned int copy_image_to_buf_calls;
     unsigned int copy_buf_to_image_calls;
+
+    unsigned int wbi_op_count;
+    struct
+    {
+        bool is_marker;
+        VkPipelineStageFlagBits stage;
+        VkBuffer buffer;
+        VkDeviceSize offset;
+        VkDeviceSize size;
+        uint32_t values[8];
+    } wbi_ops[16];
 } g_mock;
 
 static void mock_reset(void)
@@ -279,6 +290,44 @@ static void VKAPI_CALL mock_vkCmdCopyBufferToImage2(VkCommandBuffer cmd,
     g_mock.copy_buf_to_image_calls++;
 }
 
+static void VKAPI_CALL mock_vkCmdUpdateBuffer(VkCommandBuffer cmd, VkBuffer dstBuffer,
+        VkDeviceSize dstOffset, VkDeviceSize dataSize, const void *pData)
+{
+    unsigned int idx;
+    (void)cmd;
+    if (g_mock.wbi_op_count < ARRAY_SIZE(g_mock.wbi_ops))
+    {
+        idx = g_mock.wbi_op_count;
+        g_mock.wbi_ops[idx].is_marker = false;
+        g_mock.wbi_ops[idx].stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        g_mock.wbi_ops[idx].buffer = dstBuffer;
+        g_mock.wbi_ops[idx].offset = dstOffset;
+        g_mock.wbi_ops[idx].size = dataSize;
+        if (pData && dataSize <= sizeof(g_mock.wbi_ops[idx].values))
+            memcpy(g_mock.wbi_ops[idx].values, pData, (size_t)dataSize);
+    }
+    g_mock.wbi_op_count++;
+}
+
+static void VKAPI_CALL mock_vkCmdWriteBufferMarkerAMD(VkCommandBuffer cmd,
+        VkPipelineStageFlagBits pipelineStage, VkBuffer dstBuffer,
+        VkDeviceSize dstOffset, uint32_t marker)
+{
+    unsigned int idx;
+    (void)cmd;
+    if (g_mock.wbi_op_count < ARRAY_SIZE(g_mock.wbi_ops))
+    {
+        idx = g_mock.wbi_op_count;
+        g_mock.wbi_ops[idx].is_marker = true;
+        g_mock.wbi_ops[idx].stage = pipelineStage;
+        g_mock.wbi_ops[idx].buffer = dstBuffer;
+        g_mock.wbi_ops[idx].offset = dstOffset;
+        g_mock.wbi_ops[idx].size = sizeof(uint32_t);
+        g_mock.wbi_ops[idx].values[0] = marker;
+    }
+    g_mock.wbi_op_count++;
+}
+
 static struct vkd3d_queue_family_info g_direct_qf;
 
 static struct d3d12_device *create_mock_device(void)
@@ -336,6 +385,8 @@ static struct d3d12_device *create_mock_device(void)
     device->vk_procs.vkCmdCopyImage2 = mock_vkCmdCopyImage2;
     device->vk_procs.vkCmdCopyImageToBuffer2 = mock_vkCmdCopyImageToBuffer2;
     device->vk_procs.vkCmdCopyBufferToImage2 = mock_vkCmdCopyBufferToImage2;
+    device->vk_procs.vkCmdUpdateBuffer = mock_vkCmdUpdateBuffer;
+    device->vk_procs.vkCmdWriteBufferMarkerAMD = mock_vkCmdWriteBufferMarkerAMD;
 
     return device;
 }
@@ -851,6 +902,97 @@ static void test_deferred_clear_flushes(void)
             "CopyTextureRegion with unrelated deferred clear must end active RP without flushing unrelated clear");
     list->deferred_clear_count = 0;
 
+    /* (f) UAV barrier with texture resource and with NULL resource both flush deferred clears. */
+    queue_mock_deferred_clear(list, &src_tex, &clear_view);
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.UAV.pResource = (ID3D12Resource *)&src_tex.ID3D12Resource_iface;
+    ID3D12GraphicsCommandList10_ResourceBarrier(&list->ID3D12GraphicsCommandList_iface, 1, &barrier);
+    CHECK(list->deferred_clear_count == 0 && g_mock.begin_rendering_calls == 5 &&
+            g_mock.last_begin_rendering_seq < g_mock.last_barrier_seq,
+            "UAV barrier on texture must flush deferred clear before barrier");
+
+    queue_mock_deferred_clear(list, &src_tex, &clear_view);
+    barrier.UAV.pResource = NULL;
+    ID3D12GraphicsCommandList10_ResourceBarrier(&list->ID3D12GraphicsCommandList_iface, 1, &barrier);
+    CHECK(list->deferred_clear_count == 0 && g_mock.begin_rendering_calls == 6 &&
+            g_mock.last_begin_rendering_seq < g_mock.last_barrier_seq,
+            "Global NULL UAV barrier must flush all deferred clears before barrier");
+
+    /* (g) CopyTiles on a tiled texture flushes deferred clear before transfer. */
+    {
+        struct d3d12_resource tiled_tex, lin_buf;
+        struct d3d12_sparse_tile tile;
+        D3D12_SUBRESOURCE_TILING tiling;
+        D3D12_TILED_RESOURCE_COORDINATE coord = { 0, 0, 0, 0 };
+        D3D12_TILE_REGION_SIZE size = { 1, FALSE, 0, 0, 0 };
+
+        init_mock_texture(&tiled_tex, (VkImage)(uintptr_t)0x6120u, &r32f_fmt, 1,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        tiled_tex.flags |= VKD3D_RESOURCE_RESERVED;
+        memset(&tile, 0, sizeof(tile));
+        tile.image.subresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        tile.image.extent.width = 64;
+        tile.image.extent.height = 64;
+        tile.image.extent.depth = 1;
+        memset(&tiling, 0, sizeof(tiling));
+        tiling.WidthInTiles = 1;
+        tiling.HeightInTiles = 1;
+        tiling.DepthInTiles = 1;
+        tiling.StartTileIndexInOverallResource = 0;
+        tiled_tex.sparse.tile_shape.WidthInTexels = 64;
+        tiled_tex.sparse.tile_shape.HeightInTexels = 64;
+        tiled_tex.sparse.tile_shape.DepthInTexels = 1;
+        tiled_tex.sparse.tile_count = 1;
+        tiled_tex.sparse.tiling_count = 1;
+        tiled_tex.sparse.tiles = &tile;
+        tiled_tex.sparse.tilings = &tiling;
+        tiled_tex.sparse.packed_mips.NumStandardMips = 1;
+        init_mock_buffer(&lin_buf, (VkBuffer)(uintptr_t)0x6121u, VKD3D_TILE_SIZE);
+
+        queue_mock_deferred_clear(list, &tiled_tex, &clear_view);
+        ID3D12GraphicsCommandList10_CopyTiles(&list->ID3D12GraphicsCommandList_iface,
+                (ID3D12Resource *)&tiled_tex.ID3D12Resource_iface, &coord, &size,
+                (ID3D12Resource *)&lin_buf.ID3D12Resource_iface, 0,
+                D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+        CHECK(list->deferred_clear_count == 0 && g_mock.begin_rendering_calls == 7 &&
+                g_mock.copy_image_to_buf_calls == 1,
+                "CopyTiles must flush deferred clear on tiled texture before transfer");
+    }
+
+    /* (h) Enhanced texture barrier (normal and split begin) flushes deferred clear. */
+    {
+        D3D12_TEXTURE_BARRIER tex_barrier;
+        D3D12_BARRIER_GROUP group;
+
+        memset(&tex_barrier, 0, sizeof(tex_barrier));
+        tex_barrier.SyncBefore = D3D12_BARRIER_SYNC_RENDER_TARGET;
+        tex_barrier.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+        tex_barrier.AccessBefore = D3D12_BARRIER_ACCESS_RENDER_TARGET;
+        tex_barrier.AccessAfter = D3D12_BARRIER_ACCESS_COPY_SOURCE;
+        tex_barrier.LayoutBefore = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+        tex_barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_SOURCE;
+        tex_barrier.pResource = (ID3D12Resource *)&src_tex.ID3D12Resource_iface;
+        tex_barrier.Subresources.IndexOrFirstMipLevel = 0xffffffffu;
+
+        memset(&group, 0, sizeof(group));
+        group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+        group.NumBarriers = 1;
+        group.pTextureBarriers = &tex_barrier;
+
+        queue_mock_deferred_clear(list, &src_tex, &clear_view);
+        ID3D12GraphicsCommandList10_Barrier(&list->ID3D12GraphicsCommandList_iface, 1, &group);
+        CHECK(list->deferred_clear_count == 0 && g_mock.begin_rendering_calls == 8 &&
+                g_mock.last_begin_rendering_seq < g_mock.last_barrier_seq,
+                "Enhanced texture barrier must flush deferred clear before barrier");
+
+        tex_barrier.SyncAfter = D3D12_BARRIER_SYNC_SPLIT;
+        queue_mock_deferred_clear(list, &src_tex, &clear_view);
+        ID3D12GraphicsCommandList10_Barrier(&list->ID3D12GraphicsCommandList_iface, 1, &group);
+        CHECK(list->deferred_clear_count == 0 && g_mock.begin_rendering_calls == 9,
+                "Enhanced split-begin texture barrier must also flush deferred clear");
+    }
+
     ID3D12GraphicsCommandList10_Release(&list->ID3D12GraphicsCommandList_iface);
     ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
     free(device);
@@ -1107,6 +1249,145 @@ static void test_sw_vrs_contract_plumbing(void)
     free(device);
 }
 
+/* --------------------------------------------------------------------------
+ * 6. WriteBufferImmediate batching and ordering (d3cc07b7)
+ * -------------------------------------------------------------------------- */
+static void test_wbi_batch_ordering(void)
+{
+    struct d3d12_device *device;
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list;
+    struct vkd3d_unique_resource ures;
+    const VkBuffer vk_buf = (VkBuffer)(uintptr_t)0x9001u;
+    const D3D12_GPU_VIRTUAL_ADDRESS base_va = 0x10000000ull;
+
+    mock_reset();
+    device = create_mock_device();
+    device->vk_info.AMD_buffer_marker = true;
+    vkd3d_va_map_init(&device->memory_allocator.va_map);
+
+    memset(&ures, 0, sizeof(ures));
+    ures.va = base_va;
+    ures.size = 4096;
+    ures.vk_buffer = vk_buf;
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &ures);
+
+    list = create_mock_direct_list(device, &alloc);
+
+    /* (a) DEFAULT -> MARKER_OUT -> DEFAULT (non-contiguous tail):
+     *     vkCmdWriteBufferMarkerAMD must advance `first = i + 1` so the following
+     *     DEFAULT entry writes to its own offset (252) rather than stale offset 4. */
+    {
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[3] = {
+            { base_va + 0,   0x11111111u },
+            { base_va + 4,   0x22222222u },
+            { base_va + 252, 0x1234567Fu },
+        };
+        const D3D12_WRITEBUFFERIMMEDIATE_MODE modes[3] = {
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
+        };
+        g_mock.wbi_op_count = 0;
+        ID3D12GraphicsCommandList10_WriteBufferImmediate(&list->ID3D12GraphicsCommandList_iface, 3, params, modes);
+        CHECK(g_mock.wbi_op_count == 3, "DEFAULT->MARKER_OUT->DEFAULT emits 3 ops (got %u)", g_mock.wbi_op_count);
+        CHECK(!g_mock.wbi_ops[0].is_marker && g_mock.wbi_ops[0].offset == 0 &&
+                g_mock.wbi_ops[0].size == 4 && g_mock.wbi_ops[0].values[0] == 0x11111111u,
+                "op0: UpdateBuffer(off=0, sz=4, 0x11111111)");
+        CHECK(g_mock.wbi_ops[1].is_marker && g_mock.wbi_ops[1].stage == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT &&
+                g_mock.wbi_ops[1].offset == 4 && g_mock.wbi_ops[1].values[0] == 0x22222222u,
+                "op1: WriteBufferMarkerAMD(BOTTOM_OF_PIPE, off=4, 0x22222222)");
+        CHECK(!g_mock.wbi_ops[2].is_marker && g_mock.wbi_ops[2].offset == 252 &&
+                g_mock.wbi_ops[2].size == 4 && g_mock.wbi_ops[2].values[0] == 0x1234567Fu,
+                "op2: UpdateBuffer(off=252, sz=4, 0x1234567F) (got off=%llu sz=%llu val=%#x)",
+                (unsigned long long)g_mock.wbi_ops[2].offset, (unsigned long long)g_mock.wbi_ops[2].size,
+                g_mock.wbi_ops[2].values[0]);
+    }
+
+    /* (b) DEFAULT -> MARKER_OUT -> DEFAULT + contiguous DEFAULT coalescing. */
+    {
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[4] = {
+            { base_va + 0,  0x01010101u },
+            { base_va + 4,  0x02020202u },
+            { base_va + 8,  0x03030303u },
+            { base_va + 12, 0x04040404u },
+        };
+        const D3D12_WRITEBUFFERIMMEDIATE_MODE modes[4] = {
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT,
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
+        };
+        g_mock.wbi_op_count = 0;
+        ID3D12GraphicsCommandList10_WriteBufferImmediate(&list->ID3D12GraphicsCommandList_iface, 4, params, modes);
+        CHECK(g_mock.wbi_op_count == 3, "DEFAULT->MARKER_OUT->2xDEFAULT emits 3 ops (got %u)", g_mock.wbi_op_count);
+        CHECK(!g_mock.wbi_ops[2].is_marker && g_mock.wbi_ops[2].offset == 8 && g_mock.wbi_ops[2].size == 8 &&
+                g_mock.wbi_ops[2].values[0] == 0x03030303u && g_mock.wbi_ops[2].values[1] == 0x04040404u,
+                "op2: coalesced UpdateBuffer(off=8, sz=8, {0x03030303, 0x04040404})");
+    }
+
+    /* (c) DEFAULT -> MARKER_IN -> DEFAULT: MARKER_IN must NOT reorder before earlier batched DEFAULT. */
+    {
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[3] = {
+            { base_va + 16, 0xAAAAAAAAu },
+            { base_va + 20, 0xBBBBBBBBu },
+            { base_va + 24, 0xCCCCCCCCu },
+        };
+        const D3D12_WRITEBUFFERIMMEDIATE_MODE modes[3] = {
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN,
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
+        };
+        g_mock.wbi_op_count = 0;
+        ID3D12GraphicsCommandList10_WriteBufferImmediate(&list->ID3D12GraphicsCommandList_iface, 3, params, modes);
+        CHECK(g_mock.wbi_op_count == 3, "DEFAULT->MARKER_IN->DEFAULT emits 3 ops (got %u)", g_mock.wbi_op_count);
+        CHECK(!g_mock.wbi_ops[0].is_marker && g_mock.wbi_ops[0].offset == 16 &&
+                g_mock.wbi_ops[0].values[0] == 0xAAAAAAAAu,
+                "op0: DEFAULT stays first (off=16)");
+        CHECK(g_mock.wbi_ops[1].is_marker && g_mock.wbi_ops[1].stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT &&
+                g_mock.wbi_ops[1].offset == 20 && g_mock.wbi_ops[1].values[0] == 0xBBBBBBBBu,
+                "op1: MARKER_IN stays second (TOP_OF_PIPE, off=20)");
+        CHECK(!g_mock.wbi_ops[2].is_marker && g_mock.wbi_ops[2].offset == 24 &&
+                g_mock.wbi_ops[2].size == 4 && g_mock.wbi_ops[2].values[0] == 0xCCCCCCCCu,
+                "op2: trailing DEFAULT stays third (off=24, sz=4)");
+    }
+
+    /* (d) Inside active render pass: standalone MARKER_IN (batch_len == 0) emits directly without ending RP;
+     *     DEFAULT followed by MARKER_IN preserves order and flushes cleanly. */
+    {
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p_in = { base_va + 32, 0x55555555u };
+        const D3D12_WRITEBUFFERIMMEDIATE_MODE m_in = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN;
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p_pair[2] = {
+            { base_va + 40, 0x66666666u },
+            { base_va + 44, 0x77777777u },
+        };
+        const D3D12_WRITEBUFFERIMMEDIATE_MODE m_pair[2] = {
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT,
+            D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN,
+        };
+
+        list->rendering_info.state_flags |= VKD3D_RENDERING_ACTIVE;
+        g_mock.wbi_op_count = 0;
+        ID3D12GraphicsCommandList10_WriteBufferImmediate(&list->ID3D12GraphicsCommandList_iface, 1, &p_in, &m_in);
+        CHECK((list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE) != 0 &&
+                g_mock.wbi_op_count == 1 && g_mock.wbi_ops[0].is_marker && g_mock.wbi_ops[0].offset == 32,
+                "standalone MARKER_IN inside active RP emits directly without ending RP");
+
+        g_mock.wbi_op_count = 0;
+        ID3D12GraphicsCommandList10_WriteBufferImmediate(&list->ID3D12GraphicsCommandList_iface, 2, p_pair, m_pair);
+        CHECK(!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE) &&
+                g_mock.wbi_op_count == 2 && !g_mock.wbi_ops[0].is_marker && g_mock.wbi_ops[0].offset == 40 &&
+                g_mock.wbi_ops[1].is_marker && g_mock.wbi_ops[1].offset == 44,
+                "DEFAULT->MARKER_IN inside active RP preserves order and ends RP to flush");
+    }
+
+    ID3D12GraphicsCommandList10_Release(&list->ID3D12GraphicsCommandList_iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    vkd3d_va_map_remove(&device->memory_allocator.va_map, &ures);
+    vkd3d_va_map_cleanup(&device->memory_allocator.va_map);
+    free(device);
+}
+
 int main(void)
 {
     test_programmable_sample_positions();
@@ -1114,6 +1395,7 @@ int main(void)
     test_deferred_clear_flushes();
     test_copy_tiles_hardening();
     test_sw_vrs_contract_plumbing();
+    test_wbi_batch_ordering();
 
     printf("batch17_g5_test: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
