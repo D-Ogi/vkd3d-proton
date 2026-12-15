@@ -6558,7 +6558,10 @@ static inline bool vkd3d_physical_device_info_apply_wmma_gate(struct vkd3d_physi
     info->cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2 = VK_FALSE;
     info->cooperative_matrix_maintenance1_features.cooperativeMatrixReductions = VK_FALSE;
     info->cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate = VK_FALSE;
-
+    /* The bfloat16 extension stays: it also carries the plain bfloat16 type and the dot product, which
+     * no cooperative matrix needs. Its cooperative matrix bit goes, because a device must not ask for a
+     * bfloat16 cooperative matrix without VK_KHR_cooperative_matrix beside it. */
+    info->shader_bfloat16_features.shaderBFloat16CooperativeMatrix = VK_FALSE;
     vulkan_info->KHR_cooperative_matrix = false;
     vulkan_info->EXT_shader_float8 = false;
     vulkan_info->NV_cooperative_matrix2 = false;

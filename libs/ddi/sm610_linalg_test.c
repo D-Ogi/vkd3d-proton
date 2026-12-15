@@ -722,6 +722,7 @@ static void set_every_cooperative_matrix_feature(struct d3d12_device *device)
     info->cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2 = VK_TRUE;
     info->cooperative_matrix_maintenance1_features.cooperativeMatrixReductions = VK_TRUE;
     info->cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate = VK_TRUE;
+    info->shader_bfloat16_features.shaderBFloat16CooperativeMatrix = VK_TRUE;
     device->vk_info.KHR_cooperative_matrix = true;
     device->vk_info.EXT_shader_float8 = true;
     device->vk_info.NV_cooperative_matrix2 = true;
@@ -772,7 +773,8 @@ static void check_every_cooperative_matrix_feature(const char *verdict, const st
             info->cooperative_matrix_maintenance1_features.cooperativeMatrixReductions);
     CHECK_FEATURE("maintenance1 cooperativeMatrixGetCoordinate",
             info->cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate);
-
+    CHECK_FEATURE("shaderBFloat16CooperativeMatrix",
+            info->shader_bfloat16_features.shaderBFloat16CooperativeMatrix);
     CHECK_FEATURE("KHR_cooperative_matrix", device->vk_info.KHR_cooperative_matrix);
     CHECK_FEATURE("EXT_shader_float8", device->vk_info.EXT_shader_float8);
     CHECK_FEATURE("NV_cooperative_matrix2", device->vk_info.NV_cooperative_matrix2);
