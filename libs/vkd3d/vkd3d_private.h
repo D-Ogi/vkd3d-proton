@@ -172,6 +172,7 @@ struct vkd3d_vulkan_info
     bool KHR_device_fault;
     bool KHR_shader_abort;
     bool KHR_shader_constant_data;
+    bool KHR_shader_bfloat16;
     /* EXT device extensions */
     bool EXT_conditional_rendering;
     bool EXT_conservative_rasterization;
@@ -6480,6 +6481,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceShaderAtomicFloatFeaturesEXT shader_atomic_float_features;
     VkPhysicalDeviceShaderAbortFeaturesKHR shader_abort_features;
     VkPhysicalDeviceShaderConstantDataFeaturesKHR shader_constant_data_features;
+    VkPhysicalDeviceShaderBfloat16FeaturesKHR shader_bfloat16_features;
 
     VkPhysicalDeviceFeatures2 features2;
 

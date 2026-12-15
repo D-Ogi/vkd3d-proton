@@ -473,6 +473,9 @@ enum vkd3d_shader_target_extension
     VKD3D_SHADER_TARGET_EXTENSION_SHADER_IMPLIED_SSBO_ALIGNMENT,
     VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_CONVERSIONS,
     VKD3D_SHADER_TARGET_EXTENSION_SAMPLE_COUNT_CENTER_PATTERN_BIT,
+    /* OpCooperativeMatrixGetCoordinateEXT, which SM 6.10 Linear Algebra needs to address the elements
+     * of a matrix. Independent of the conversions above: a driver can serve one and not the other. */
+    VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_GET_COORDINATE,
     VKD3D_SHADER_TARGET_EXTENSION_COUNT,
 };
 

@@ -867,6 +867,10 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
     dxil_spv_option_compute_shader_derivatives compute_shader_derivatives = {{ DXIL_SPV_OPTION_COMPUTE_SHADER_DERIVATIVES }};
     dxil_spv_option_denorm_preserve_support denorm_preserve = {{ DXIL_SPV_OPTION_DENORM_PRESERVE_SUPPORT }};
     dxil_spv_option_float8_support float8 = {{ DXIL_SPV_OPTION_FLOAT8_SUPPORT }};
+    /* One option carries every cooperative matrix maintenance1 sub-capability, so the target
+     * extensions accumulate into it and it is added once, as float8 above is. */
+    dxil_spv_option_cooperative_matrix_maintenance1_support coopmat_maintenance1 =
+            {{ DXIL_SPV_OPTION_COOPERATIVE_MATRIX_MAINTENANCE_1_SUPPORT }};
     unsigned int i, j, max_tess_factor;
 
     if (!vkd3d_dxil_converter_can_use_soft_float_fp16_conv(compiler_args))
@@ -1399,18 +1403,11 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
             }
             else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_CONVERSIONS)
             {
-                /* Only expose the conversions for now. We don't need the others at the moment,
-                 * but may become relevant in SM 6.10 linalg or something ... */
-                static const dxil_spv_option_cooperative_matrix_maintenance1_support coopmat = {
-                    { DXIL_SPV_OPTION_COOPERATIVE_MATRIX_MAINTENANCE_1_SUPPORT }, DXIL_SPV_FALSE, DXIL_SPV_TRUE,
-                    DXIL_SPV_FALSE, DXIL_SPV_FALSE,
-                };
-
-                if (dxil_spv_converter_add_option(converter, &coopmat.base) != DXIL_SPV_SUCCESS)
-                {
-                    ERR("dxil-spirv does not support COOPERATIVE_MATRIX_1_SUPPORT.\n");
-                    return VKD3D_ERROR_NOT_IMPLEMENTED;
-                }
+                coopmat_maintenance1.conversions = DXIL_SPV_TRUE;
+            }
+            else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_GET_COORDINATE)
+            {
+                coopmat_maintenance1.get_coordinate = DXIL_SPV_TRUE;
             }
             else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_SAMPLE_COUNT_CENTER_PATTERN_BIT)
             {
@@ -1586,6 +1583,12 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
     if (dxil_spv_converter_add_option(converter, &float8.base) != DXIL_SPV_SUCCESS)
     {
         ERR("dxil-spirv does not support FLOAT8_SUPPORT.\n");
+        return VKD3D_ERROR_NOT_IMPLEMENTED;
+    }
+
+    if (dxil_spv_converter_add_option(converter, &coopmat_maintenance1.base) != DXIL_SPV_SUCCESS)
+    {
+        ERR("dxil-spirv does not support COOPERATIVE_MATRIX_MAINTENANCE_1_SUPPORT.\n");
         return VKD3D_ERROR_NOT_IMPLEMENTED;
     }
 
