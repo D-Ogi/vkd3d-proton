@@ -8,11 +8,16 @@
  *
  * The FSR4 cases pin the verdict the engine gave before the cache existed, per synthetic per-IP
  * profile. No profile names a GPU: each is a set of Vulkan property entries and feature bits.
+ *
+ * Each later group of tests says in its own comment what it pins: the retail 1.621 IDL contract, the
+ * tier decision and the two capability answers of linear_algebra.c, and the destination of a matrix
+ * conversion.
  */
 
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #include "../vkd3d/vkd3d_private.h"
+#include "vkd3d_linear_algebra_layout.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -428,6 +433,117 @@ static void test_fsr4_gate(void)
             true);
 }
 
+static void check_destination(const char *name, uint32_t layout, uint32_t datatype, uint32_t num_rows,
+        uint32_t num_columns, uint32_t in_stride, bool expected_ok, uint32_t expected_stride,
+        uint32_t expected_size)
+{
+    uint32_t stride = in_stride;
+    uint32_t size = 0xdeadbeefu;
+    bool ok;
+
+    ok = vkd3d_linear_algebra_matrix_destination(layout, datatype, num_rows, num_columns, &stride, &size);
+    check_bool(name, ok, expected_ok);
+    if (!expected_ok)
+    {
+        /* A refusal writes nothing. */
+        check_uint("  refusal keeps the stride", stride, in_stride);
+        check_uint("  refusal keeps the size", size, 0xdeadbeefu);
+        return;
+    }
+    check_uint("  stride", stride, expected_stride);
+    check_uint("  size", size, expected_size);
+}
+
+static void test_destination_layout(void)
+{
+    /* Element sizes, which every size below is built out of. */
+    check_uint("datatype size SINT8", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_SINT8), 1);
+    check_uint("datatype size UINT8", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_UINT8), 1);
+    check_uint("datatype size FLOAT8_E4M3FN", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN), 1);
+    check_uint("datatype size FLOAT8_E5M2", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E5M2), 1);
+    check_uint("datatype size FLOAT16", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16), 2);
+    check_uint("datatype size BFLOAT16", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_BFLOAT16), 2);
+    check_uint("datatype size SINT16", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_SINT16), 2);
+    check_uint("datatype size UINT16", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_UINT16), 2);
+    check_uint("datatype size FLOAT32", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT32), 4);
+    check_uint("datatype size SINT32", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_SINT32), 4);
+    check_uint("datatype size UINT32", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_UINT32), 4);
+    check_uint("datatype size NONE", vkd3d_linear_algebra_datatype_size(
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_NONE), 0);
+    check_uint("datatype size 1 is not a datatype", vkd3d_linear_algebra_datatype_size(1), 0);
+    check_uint("datatype size 6 is not a datatype", vkd3d_linear_algebra_datatype_size(6), 0);
+    check_uint("datatype size 23 is not a datatype", vkd3d_linear_algebra_datatype_size(23), 0);
+
+    /* Row major: the stride spans a row of NumColumns elements, padded to 16, and there are NumRows of
+     * them. 16 columns of FLOAT16 is exactly 32 bytes, so nothing is padded. */
+    check_destination("row major 16x16 FLOAT16", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16, 16, 16, 0, true, 32, 512);
+    /* 5 columns of FLOAT16 is 10 bytes, padded to 16. */
+    check_destination("row major 4x5 FLOAT16 pads the row", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16, 4, 5, 0, true, 16, 64);
+    /* 16 columns of FLOAT32 is 64 bytes. */
+    check_destination("row major 3x16 FLOAT32", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT32, 3, 16, 0, true, 64, 192);
+    /* One column of UINT8 is 1 byte, padded to 16. */
+    check_destination("row major 7x1 UINT8 pads the row", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_UINT8, 7, 1, 0, true, 16, 112);
+
+    /* Column major: the stride spans a column of NumRows elements, and there are NumColumns of them. */
+    check_destination("column major 4x5 FLOAT16", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16, 4, 5, 0, true, 16, 80);
+    check_destination("column major 16x16 FLOAT32", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT32, 16, 16, 0, true, 64, 1024);
+
+    /* The two optimal layouts are laid out by row, as row major is. */
+    check_destination("mul optimal 16x16 FLOAT16", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_MUL_OPTIMAL,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16, 16, 16, 0, true, 32, 512);
+    check_destination("outer product optimal 2x8 FLOAT32",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT32, 2, 8, 0, true, 32, 64);
+
+    /* A stride the caller gives is kept when it is at least the minimum and a multiple of 16. */
+    check_destination("row major with a wider caller stride",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR, VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+            16, 16, 64, true, 64, 1024);
+    check_destination("row major with the minimum caller stride",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR, VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+            16, 16, 32, true, 32, 512);
+    check_destination("row major refuses a stride below the minimum",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR, VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+            16, 16, 16, false, 0, 0);
+    check_destination("row major refuses a misaligned stride",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR, VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+            16, 16, 40, false, 0, 0);
+
+    /* Refusals. */
+    check_destination("an unknown layout is refused", 4,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16, 16, 16, 0, false, 0, 0);
+    check_destination("datatype NONE is refused", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_NONE, 16, 16, 0, false, 0, 0);
+    check_destination("zero rows are refused", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16, 0, 16, 0, false, 0, 0);
+    check_destination("zero columns are refused", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16, 16, 0, 0, false, 0, 0);
+
+    /* A shape that would leave 32 bits is refused, not wrapped. */
+    check_destination("a row wider than 32 bits is refused", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT32, 2, 0x40000000u, 0, false, 0, 0);
+    check_destination("a matrix larger than 32 bits is refused",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR, VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT32,
+            0x10000000u, 16, 0, false, 0, 0);
+}
+
 /* The sizes the retail Agility SDK 1.621 d3d12.h fixes for these structures. The engine answers
  * CheckFeatureSupport by size, so a mismatch is an immediate E_INVALIDARG on every query. */
 static void test_idl_contract(void)
@@ -471,6 +587,433 @@ static void test_idl_contract(void)
     check_uint("D3D12_LINEAR_ALGEBRA_TIER_1_0", D3D12_LINEAR_ALGEBRA_TIER_1_0, 0x10);
 }
 
+/* The layout header mirrors the IDL values rather than including the generated header, so the two must
+ * agree. */
+static void test_layout_constants_mirror_the_idl(void)
+{
+    check_uint("mirrored datatype NONE", VKD3D_LINEAR_ALGEBRA_DATATYPE_NONE,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_NONE);
+    check_uint("mirrored datatype SINT16", VKD3D_LINEAR_ALGEBRA_DATATYPE_SINT16,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_SINT16);
+    check_uint("mirrored datatype UINT16", VKD3D_LINEAR_ALGEBRA_DATATYPE_UINT16,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_UINT16);
+    check_uint("mirrored datatype SINT32", VKD3D_LINEAR_ALGEBRA_DATATYPE_SINT32,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_SINT32);
+    check_uint("mirrored datatype UINT32", VKD3D_LINEAR_ALGEBRA_DATATYPE_UINT32,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_UINT32);
+    check_uint("mirrored datatype FLOAT16", VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16);
+    check_uint("mirrored datatype FLOAT32", VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT32,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32);
+    check_uint("mirrored datatype SINT8", VKD3D_LINEAR_ALGEBRA_DATATYPE_SINT8,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_SINT8);
+    check_uint("mirrored datatype UINT8", VKD3D_LINEAR_ALGEBRA_DATATYPE_UINT8,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_UINT8);
+    check_uint("mirrored datatype FLOAT8_E4M3FN", VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN);
+    check_uint("mirrored datatype FLOAT8_E5M2", VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E5M2,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E5M2);
+    check_uint("mirrored datatype BFLOAT16", VKD3D_LINEAR_ALGEBRA_DATATYPE_BFLOAT16,
+            D3D12_LINEAR_ALGEBRA_DATATYPE_BFLOAT16);
+    check_uint("mirrored layout ROW_MAJOR", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR,
+            D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR);
+    check_uint("mirrored layout COLUMN_MAJOR", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR,
+            D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR);
+    check_uint("mirrored layout MUL_OPTIMAL", VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_MUL_OPTIMAL,
+            D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_MUL_OPTIMAL);
+    check_uint("mirrored layout OUTER_PRODUCT_OPTIMAL",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL,
+            D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL);
+}
+
+/* The FSR4 / AGS WMMA gate as vkd3d_init_device_caps() applies it: a device that misses the minimum
+ * loses every cooperative matrix feature bit, so anything downstream of the gate sees a device without
+ * cooperative matrix at all. The tier predicate reads those post-gate bits, which is why the profiles
+ * below must pass through this and not set the bits directly. */
+static void apply_wmma_gate(struct d3d12_device *device)
+{
+    struct vkd3d_physical_device_info *info = &device->device_info;
+    bool undeclared_8bit_accumulator;
+
+    if (!info->cooperative_matrix_features.cooperativeMatrix)
+        return;
+
+    if (vkd3d_cooperative_matrix_supports_fsr4_minimum(&info->cooperative_matrix_caps,
+            info->shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE,
+            info->vulkan_1_2_properties.driverID, &undeclared_8bit_accumulator))
+        return;
+
+    info->cooperative_matrix_features.cooperativeMatrix = VK_FALSE;
+    info->shader_float8_features.shaderFloat8 = VK_FALSE;
+    info->shader_float8_features.shaderFloat8CooperativeMatrix = VK_FALSE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixConversions = VK_FALSE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2 = VK_FALSE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate = VK_FALSE;
+}
+
+/* A synthetic per-IP profile: only the fields the tier reads. No PCI id and no device name is ever
+ * set, because nothing in the decision looks at one. The driver id is AMD, which is what the gate's
+ * 8-bit accumulator allowance needs. */
+static void init_mock_device(struct d3d12_device *device, bool coopmat, bool maintenance1_conversions,
+        bool maintenance1_get_coordinate, bool long_vector, bool atomic_float_add, bool native_fp8,
+        bool native_bfloat16)
+{
+    struct vkd3d_cooperative_matrix_caps *caps = &device->device_info.cooperative_matrix_caps;
+
+    memset(device, 0, sizeof(*device));
+    device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_10;
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+
+    device->device_info.cooperative_matrix_features.cooperativeMatrix = coopmat ? VK_TRUE : VK_FALSE;
+    device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixConversions =
+            maintenance1_conversions ? VK_TRUE : VK_FALSE;
+    device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate =
+            maintenance1_get_coordinate ? VK_TRUE : VK_FALSE;
+    device->device_info.long_vector_features.longVector = long_vector ? VK_TRUE : VK_FALSE;
+    device->device_info.shader_atomic_float_features.shaderBufferFloat32AtomicAdd =
+            atomic_float_add ? VK_TRUE : VK_FALSE;
+    device->device_info.shader_atomic_float_features.shaderSharedFloat32AtomicAdd =
+            atomic_float_add ? VK_TRUE : VK_FALSE;
+    device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix =
+            native_fp8 ? VK_TRUE : VK_FALSE;
+    device->device_info.shader_bfloat16_features.shaderBFloat16CooperativeMatrix =
+            native_bfloat16 ? VK_TRUE : VK_FALSE;
+
+    if (!coopmat)
+        return;
+
+    caps->supported = true;
+    profile_wmma_without_fp8(caps);
+    if (native_fp8)
+    {
+        add_multiply(caps, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT,
+                VK_COMPONENT_TYPE_FLOAT32_KHR);
+    }
+    if (native_bfloat16)
+    {
+        add_multiply(caps, VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+                VK_COMPONENT_TYPE_FLOAT32_KHR);
+    }
+
+    apply_wmma_gate(device);
+}
+
+/* GFX10 / gfx1013 and GFX10_3: no cooperative matrix of any kind. */
+static void init_mock_device_gfx10(struct d3d12_device *device)
+{
+    init_mock_device(device, false, false, false, false, false, false, false);
+}
+
+/* GFX11 and GFX11_5: everything but native FP8 and native BF16. In the shipped build this profile does
+ * not survive the FSR4 WMMA gate, which is what test_tier_per_ip() pins. */
+static void init_mock_device_gfx11(struct d3d12_device *device)
+{
+    init_mock_device(device, true, true, true, true, true, false, false);
+}
+
+/* GFX11_7: the above plus native FP8. */
+static void init_mock_device_gfx11_7(struct d3d12_device *device)
+{
+    init_mock_device(device, true, true, true, true, true, true, false);
+}
+
+/* GFX12, GFX12_1 and GFX13: the above plus native BF16. */
+static void init_mock_device_gfx12(struct d3d12_device *device)
+{
+    init_mock_device(device, true, true, true, true, true, true, true);
+}
+
+static void test_tier_per_ip(void)
+{
+    struct d3d12_device *device;
+
+    if (!(device = vkd3d_calloc(1, sizeof(*device))))
+    {
+        check_bool("allocate the mock device", false, true);
+        return;
+    }
+
+    /* The Vulkan side of the decision, per profile. No part reaches it without passing the FSR4 WMMA
+     * gate first, because the gate clears the feature bits the decision reads. */
+    init_mock_device_gfx10(device);
+    check_bool("GFX10 has no Linear Algebra Vulkan capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
+    /* GFX11 and GFX11_5 serve no native FP8 cooperative matrix. The gate needs an 8-bit A and B type,
+     * which without native FP8 only the extended emulation build offers, so in the shipped build these
+     * parts lose cooperative matrix at the gate and cannot carry the tier whatever else they serve.
+     * This is the coupling the engine has today, not a property of the hardware. */
+    init_mock_device_gfx11(device);
+#ifdef VKD3D_ENABLE_EXTENDED_EMULATION
+    check_bool("GFX11 passes the gate with the extended emulation and has the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
+#else
+    check_bool("GFX11 loses cooperative matrix at the FSR4 gate in the shipped build",
+            device->device_info.cooperative_matrix_features.cooperativeMatrix == VK_TRUE, false);
+    check_bool("GFX11 therefore has no Linear Algebra Vulkan capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+#endif
+
+    init_mock_device_gfx11_7(device);
+    check_bool("GFX11_7 keeps cooperative matrix through the gate",
+            device->device_info.cooperative_matrix_features.cooperativeMatrix == VK_TRUE, true);
+    check_bool("GFX11_7 has the Linear Algebra Vulkan capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
+
+    init_mock_device_gfx12(device);
+    check_bool("GFX12 has the Linear Algebra Vulkan capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
+
+    /* Each capability on its own is necessary. The profiles below carry native FP8 so that they pass
+     * the gate, and the one dropped capability is the only reason for the answer. */
+    init_mock_device(device, true, false, true, true, true, true, false);
+    check_bool("no matrix conversions refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+    init_mock_device(device, true, true, false, true, true, true, false);
+    check_bool("no get coordinate refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+    init_mock_device(device, true, true, true, false, true, true, false);
+    check_bool("no long vector refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+    init_mock_device(device, true, true, true, true, false, true, false);
+    check_bool("no float32 atomic add refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
+    /* One atomic add of the pair is not enough. */
+    init_mock_device_gfx11_7(device);
+    device->device_info.shader_atomic_float_features.shaderSharedFloat32AtomicAdd = VK_FALSE;
+    check_bool("no shared float32 atomic add refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+    init_mock_device_gfx11_7(device);
+    device->device_info.shader_atomic_float_features.shaderBufferFloat32AtomicAdd = VK_FALSE;
+    check_bool("no buffer float32 atomic add refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
+    /* Shader Model 6.10 is the floor. */
+    init_mock_device_gfx11_7(device);
+    device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_9;
+    check_bool("Shader Model 6.9 refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
+    /* The 16x16x16 multiplies the decision requires, each dropped from the cache after the gate has
+     * run, so that the cache is the only thing that differs. */
+    init_mock_device_gfx11_7(device);
+    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
+            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16][VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16] &=
+            ~(1u << VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT32);
+    check_bool("no F16 into F32 multiply refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+    init_mock_device_gfx11_7(device);
+    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
+            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8][VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8] = 0;
+    check_bool("no U8 into U32 multiply refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+    init_mock_device_gfx11_7(device);
+    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
+            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8][VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8] = 0;
+    check_bool("no S8 into S32 multiply refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
+    /* The tier itself. The shader translator cannot emit DXIL 322..342 yet, so every profile answers
+     * NOT_SUPPORTED however complete its Vulkan capabilities are. These are the checks that flip when
+     * work package 2 lands. */
+    init_mock_device_gfx10(device);
+    check_uint("GFX10 tier", d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+    init_mock_device_gfx11(device);
+    check_uint("GFX11 tier without a translator", d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+    init_mock_device_gfx11_7(device);
+    check_uint("GFX11_7 tier without a translator", d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+    init_mock_device_gfx12(device);
+    check_uint("GFX12 tier without a translator", d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+
+    vkd3d_free(device);
+}
+
+static void test_feature_support(void)
+{
+    D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT support;
+    D3D12_FEATURE_DATA_LINEAR_ALGEBRA_OPERATION_ENUMERATION enumeration;
+    D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT tier;
+    struct d3d12_device *device;
+    unsigned int op;
+    HRESULT hr;
+
+    if (!(device = vkd3d_calloc(1, sizeof(*device))))
+    {
+        check_bool("allocate the mock device", false, true);
+        return;
+    }
+
+    /* A part with every Vulkan capability the decision asks for: the answers below are what it gets,
+     * and they are the answers of a device without the tier. */
+    init_mock_device_gfx11_7(device);
+    d3d12_device_caps_init_feature_linear_algebra_support(device);
+
+    /* All three features are answered without a VkDevice, so QueryAdapterCaps answers them too. */
+    check_bool("QueryAdapterCaps answers LINEAR_ALGEBRA_SUPPORT",
+            vkd3d_adapter_caps_answers(D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT), true);
+    check_bool("QueryAdapterCaps answers MATRIX_OPERATION_SUPPORT",
+            vkd3d_adapter_caps_answers(D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT), true);
+    check_bool("QueryAdapterCaps answers OPERATION_ENUMERATION",
+            vkd3d_adapter_caps_answers(D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION), true);
+
+    memset(&tier, 0, sizeof(tier));
+    hr = d3d12_device_check_feature_support(device, D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT,
+            &tier, sizeof(tier));
+    check_uint("feature 77 hr", (uint32_t)hr, (uint32_t)S_OK);
+    check_uint("feature 77 tier", tier.LinearAlgebraTier, D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+
+    /* Feature 78: every operation answers not supported, and an operation out of range is rejected. */
+    for (op = 0; op <= D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_ATOMIC_ACCUMULATE_STORE; op++)
+    {
+        memset(&support, 0xff, sizeof(support));
+        support.OperationType = op;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+        check_uint("feature 78 hr", (uint32_t)hr, (uint32_t)S_OK);
+
+        switch (op)
+        {
+            case D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_MATRIX_CONSTRUCTION:
+                check_uint("  construction is not supported",
+                        (uint32_t)support.MatrixConstruction.Supported, 0);
+                break;
+            case D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_WAVE_MATRIX_MULTIPLY:
+                check_uint("  wave multiply has no support flags",
+                        support.WaveMatrixMultiply.SupportFlags,
+                        D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE);
+                break;
+            case D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREADGROUP_MATRIX_MULTIPLY:
+                check_uint("  threadgroup multiply has no support flags",
+                        support.ThreadGroupMatrixMultiply.SupportFlags,
+                        D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE);
+                break;
+            case D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_VECTOR_MATRIX_MULTIPLY:
+                check_uint("  thread vector multiply has no support flags",
+                        support.ThreadVectorMatrixMultiply.SupportFlags,
+                        D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE);
+                break;
+            case D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_OUTER_PRODUCT:
+                check_uint("  outer product is not supported",
+                        (uint32_t)support.ThreadOuterProductSupport.Supported, 0);
+                break;
+            case D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_ATOMIC_ACCUMULATE_STORE:
+                check_uint("  accumulate store into a buffer is not supported",
+                        (uint32_t)support.AccumulateStore.RWByteAddressBufferSupported, 0);
+                check_uint("  accumulate store into group shared is not supported",
+                        (uint32_t)support.AccumulateStore.GroupSharedSupported, 0);
+                break;
+            default:
+                break;
+        }
+    }
+
+    memset(&support, 0, sizeof(support));
+    support.OperationType = (D3D12_LINEAR_ALGEBRA_OPERATION_TYPE)6;
+    hr = d3d12_device_check_feature_support(device,
+            D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+    check_uint("feature 78 rejects operation 6", (uint32_t)hr, (uint32_t)E_INVALIDARG);
+
+    memset(&support, 0, sizeof(support));
+    hr = d3d12_device_check_feature_support(device,
+            D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support) - 1);
+    check_uint("feature 78 rejects a short buffer", (uint32_t)hr, (uint32_t)E_INVALIDARG);
+
+    /* Feature 80: every operation enumerates no entries, and the pointer is left alone. */
+    for (op = 0; op <= D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_ATOMIC_ACCUMULATE_STORE; op++)
+    {
+        memset(&enumeration, 0, sizeof(enumeration));
+        enumeration.OperationType = op;
+        enumeration.NumEntries = 123;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("feature 80 hr", (uint32_t)hr, (uint32_t)S_OK);
+        check_uint("  no entries", enumeration.NumEntries, 0);
+    }
+
+    memset(&enumeration, 0, sizeof(enumeration));
+    enumeration.OperationType = (D3D12_LINEAR_ALGEBRA_OPERATION_TYPE)6;
+    hr = d3d12_device_check_feature_support(device,
+            D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+    check_uint("feature 80 rejects operation 6", (uint32_t)hr, (uint32_t)E_INVALIDARG);
+
+    memset(&enumeration, 0, sizeof(enumeration));
+    hr = d3d12_device_check_feature_support(device,
+            D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration) - 1);
+    check_uint("feature 80 rejects a short buffer", (uint32_t)hr, (uint32_t)E_INVALIDARG);
+
+    vkd3d_free(device);
+}
+
+static void test_conversion_destination_info(void)
+{
+    D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DEST_INFO desc;
+    struct d3d12_device *device;
+
+    if (!(device = vkd3d_calloc(1, sizeof(*device))))
+    {
+        check_bool("allocate the mock device", false, true);
+        return;
+    }
+
+    init_mock_device_gfx11_7(device);
+
+    /* The entry point reports the size the shared layout rule gives. */
+    memset(&desc, 0, sizeof(desc));
+    desc.DestLayout = D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR;
+    desc.DestDataType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
+    desc.NumRows = 16;
+    desc.NumColumns = 16;
+    d3d12_device_get_linear_algebra_matrix_conversion_destination_info(device, &desc);
+    check_uint("destination info size of a 16x16 FLOAT16 row major matrix", desc.DestSize, 512);
+    check_uint("destination info leaves the stride alone", desc.DestStride, 0);
+
+    /* A description the engine cannot lay out reports a size of zero. */
+    memset(&desc, 0, sizeof(desc));
+    desc.DestLayout = D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR;
+    desc.DestDataType = D3D12_LINEAR_ALGEBRA_DATATYPE_NONE;
+    desc.NumRows = 16;
+    desc.NumColumns = 16;
+    desc.DestSize = 999;
+    d3d12_device_get_linear_algebra_matrix_conversion_destination_info(device, &desc);
+    check_uint("destination info of datatype NONE is zero", desc.DestSize, 0);
+
+    memset(&desc, 0, sizeof(desc));
+    desc.DestLayout = D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR;
+    desc.DestDataType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
+    desc.NumRows = 0;
+    desc.NumColumns = 16;
+    desc.DestSize = 999;
+    d3d12_device_get_linear_algebra_matrix_conversion_destination_info(device, &desc);
+    check_uint("destination info of a matrix with no rows is zero", desc.DestSize, 0);
+
+    /* A stride the caller gives is honoured. */
+    memset(&desc, 0, sizeof(desc));
+    desc.DestLayout = D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR;
+    desc.DestDataType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
+    desc.NumRows = 16;
+    desc.NumColumns = 16;
+    desc.DestStride = 64;
+    d3d12_device_get_linear_algebra_matrix_conversion_destination_info(device, &desc);
+    check_uint("destination info honours a wider caller stride", desc.DestSize, 1024);
+
+    memset(&desc, 0, sizeof(desc));
+    desc.DestLayout = D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR;
+    desc.DestDataType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
+    desc.NumRows = 16;
+    desc.NumColumns = 16;
+    desc.DestStride = 16;
+    desc.DestSize = 999;
+    d3d12_device_get_linear_algebra_matrix_conversion_destination_info(device, &desc);
+    check_uint("destination info refuses a stride below the minimum", desc.DestSize, 0);
+
+    vkd3d_free(device);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--negative-control") == 0)
@@ -481,6 +1024,11 @@ int main(int argc, char **argv)
     test_cache_recording();
     test_fsr4_gate();
     test_idl_contract();
+    test_layout_constants_mirror_the_idl();
+    test_destination_layout();
+    test_tier_per_ip();
+    test_feature_support();
+    test_conversion_destination_info();
 
     printf("%s: %u checks, %u failures.\n", failures ? "FAILED" : "PASSED", checks, failures);
     return failures ? 1 : 0;

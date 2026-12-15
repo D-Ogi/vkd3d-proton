@@ -5826,6 +5826,32 @@ HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
             return S_OK;
         }
 
+        case D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT:
+        {
+            D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            return d3d12_device_check_linear_algebra_matrix_operation_support(device, data);
+        }
+
+        case D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION:
+        {
+            D3D12_FEATURE_DATA_LINEAR_ALGEBRA_OPERATION_ENUMERATION *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            return d3d12_device_check_linear_algebra_operation_enumeration(device, data);
+        }
+
         case D3D12_FEATURE_UAV_OF_DEPTH_STENCIL:
         {
             D3D12_FEATURE_DATA_UAV_OF_DEPTH_STENCIL *data = feature_data;
@@ -10390,19 +10416,8 @@ void d3d12_device_caps_init_feature_debug_break(struct d3d12_device *device)
     debug_break->CpuSupported = FALSE;
 }
 
-static D3D12_LINEAR_ALGEBRA_TIER d3d12_device_determine_linear_algebra_tier(const struct d3d12_device *device)
-{
-    /* Milestone 2A baseline: HLSL Linear Algebra Tier 1.0 (VK_KHR_cooperative_matrix WMMA lowering,
-     * operation enumeration, and matrix conversion) is enabled in Milestone 2B. */
-    (void)device;
-    return D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED;
-}
-
-void d3d12_device_caps_init_feature_linear_algebra_support(struct d3d12_device *device)
-{
-    device->d3d12_caps.linear_algebra_support.LinearAlgebraTier =
-            d3d12_device_determine_linear_algebra_tier(device);
-}
+/* d3d12_device_caps_init_feature_linear_algebra_support() and the tier it decides are in
+ * linear_algebra.c, with the rest of HLSL Linear Algebra. */
 
 void d3d12_device_caps_init_feature_uav_of_depth_stencil(struct d3d12_device *device)
 {
@@ -12575,6 +12590,8 @@ bool vkd3d_adapter_caps_answers(D3D12_FEATURE feature)
         case D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS:
         case D3D12_FEATURE_DEBUG_BREAK:
         case D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT:
+        case D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT:
+        case D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION:
         case D3D12_FEATURE_UAV_OF_DEPTH_STENCIL:
             return true;
 

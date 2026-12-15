@@ -7180,7 +7180,16 @@ void d3d12_device_caps_init_feature_options9(struct d3d12_device *device);
 void d3d12_device_caps_init_feature_options12(struct d3d12_device *device);
 void d3d12_device_caps_init_feature_variable_groupshared_limits(struct d3d12_device *device);
 void d3d12_device_caps_init_feature_debug_break(struct d3d12_device *device);
+/* HLSL Linear Algebra (linear_algebra.c). */
 void d3d12_device_caps_init_feature_linear_algebra_support(struct d3d12_device *device);
+bool d3d12_device_supports_linear_algebra_vulkan_caps(const struct d3d12_device *device);
+D3D12_LINEAR_ALGEBRA_TIER d3d12_device_determine_linear_algebra_tier(const struct d3d12_device *device);
+HRESULT d3d12_device_check_linear_algebra_matrix_operation_support(struct d3d12_device *device,
+        D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT *data);
+HRESULT d3d12_device_check_linear_algebra_operation_enumeration(struct d3d12_device *device,
+        D3D12_FEATURE_DATA_LINEAR_ALGEBRA_OPERATION_ENUMERATION *data);
+void d3d12_device_get_linear_algebra_matrix_conversion_destination_info(struct d3d12_device *device,
+        D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DEST_INFO *desc);
 void d3d12_device_caps_init_feature_uav_of_depth_stencil(struct d3d12_device *device);
 HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
         D3D12_FEATURE feature, void *feature_data, UINT feature_data_size);
