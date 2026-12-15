@@ -202,11 +202,13 @@ HRESULT d3d12_device_check_linear_algebra_operation_enumeration(struct d3d12_dev
     return E_NOTIMPL;
 }
 
-/* ID3D12Device17::GetLinearAlgebraMatrixConversionDestinationInfo and the DDI function of the same
- * name. DestSize is the only field written: everything else describes the destination the caller
- * wants. A description this engine cannot lay out leaves DestSize zero, which no conversion accepts.
+/* The answer to GetLinearAlgebraMatrixConversionDestinationInfo. The interface that carries the method
+ * is not in this tree, so the host test is the only caller for now.
  *
- * The rule itself is in vkd3d_linear_algebra_layout.h, so that the conversion writes exactly what this
+ * DestSize is the only field written: everything else describes the destination the caller wants. A
+ * description this engine cannot lay out leaves DestSize zero, which no conversion accepts.
+ *
+ * The rule itself is in vkd3d_linear_algebra_layout.h, so that a conversion can write exactly what this
  * reports. */
 void d3d12_device_get_linear_algebra_matrix_conversion_destination_info(struct d3d12_device *device,
         D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DEST_INFO *desc)

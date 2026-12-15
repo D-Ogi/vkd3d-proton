@@ -2,10 +2,11 @@
  *
  * The memory layout of a converted Linear Algebra matrix.
  *
- * GetLinearAlgebraMatrixConversionDestinationInfo on the API side and the matrix conversion on the
- * DDI side must agree byte for byte on where every element of the destination goes, so the rule lives
- * here once and both read it. The layout is deterministic: it depends on the destination layout, the
- * component type and the shape, and on nothing about the GPU.
+ * The answer to GetLinearAlgebraMatrixConversionDestinationInfo and a matrix conversion that writes the
+ * destination must agree byte for byte on where every element goes. Only the answer exists in this tree
+ * so far; the rule is kept here, apart from it, so that a conversion reads the same rule rather than a
+ * second copy of it. The layout is deterministic: it depends on the destination layout, the component
+ * type and the shape, and on nothing about the GPU.
  *
  * The values below mirror D3D12_LINEAR_ALGEBRA_DATATYPE and D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT of the
  * retail Agility SDK 1.621 d3d12.h, as vkd3d_blend_no_alpha.h mirrors the DXGI formats it needs: a
