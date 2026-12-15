@@ -26342,7 +26342,9 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
     if (sync & D3D12_BARRIER_SYNC_RENDER_TARGET)
         stages |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 
-    if (sync & (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW))
+    /* ConvertLinearAlgebraMatrix runs as a compute meta shader, so it synchronises as compute. */
+    if (sync & (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW |
+            D3D12_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX))
         stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
     if (sync & D3D12_BARRIER_SYNC_RAYTRACING)

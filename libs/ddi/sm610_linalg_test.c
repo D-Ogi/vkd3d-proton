@@ -428,6 +428,49 @@ static void test_fsr4_gate(void)
             true);
 }
 
+/* The sizes the retail Agility SDK 1.621 d3d12.h fixes for these structures. The engine answers
+ * CheckFeatureSupport by size, so a mismatch is an immediate E_INVALIDARG on every query. */
+static void test_idl_contract(void)
+{
+    check_uint("sizeof MATRIX_CONSTRUCTION_ENUMERATION_ENTRY",
+            (uint32_t)sizeof(D3D12_LINEAR_ALGEBRA_MATRIX_CONSTRUCTION_ENUMERATION_ENTRY), 36);
+    check_uint("sizeof WAVE_MATRIX_MULTIPLY_ENUMERATION_ENTRY",
+            (uint32_t)sizeof(D3D12_LINEAR_ALGEBRA_WAVE_MATRIX_MULTIPLY_ENUMERATION_ENTRY), 36);
+    check_uint("sizeof THREADGROUP_MATRIX_MULTIPLY_ENUMERATION_ENTRY",
+            (uint32_t)sizeof(D3D12_LINEAR_ALGEBRA_THREADGROUP_MATRIX_MULTIPLY_ENUMERATION_ENTRY), 48);
+    check_uint("sizeof THREAD_VECTOR_MATRIX_MULTIPLY_ENUMERATION_ENTRY",
+            (uint32_t)sizeof(D3D12_LINEAR_ALGEBRA_THREAD_VECTOR_MATRIX_MULTIPLY_ENUMERATION_ENTRY), 20);
+    check_uint("sizeof THREAD_OUTER_PRODUCT_ENUMERATION_ENTRY",
+            (uint32_t)sizeof(D3D12_LINEAR_ALGEBRA_THREAD_OUTER_PRODUCT_ENUMERATION_ENTRY), 8);
+    check_uint("sizeof ATOMIC_ACCUMULATE_STORE_ENUMERATION_ENTRY",
+            (uint32_t)sizeof(D3D12_LINEAR_ALGEBRA_ATOMIC_ACCUMULATE_STORE_ENUMERATION_ENTRY), 12);
+    /* This one holds a pointer union, so its size follows the pointer: the engine also has an x86
+     * (WoW64) build. */
+    check_uint("sizeof FEATURE_DATA_LINEAR_ALGEBRA_OPERATION_ENUMERATION",
+            (uint32_t)sizeof(D3D12_FEATURE_DATA_LINEAR_ALGEBRA_OPERATION_ENUMERATION),
+            sizeof(void *) == 8 ? 16 : 12);
+    check_uint("sizeof FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT",
+            (uint32_t)sizeof(D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT), 40);
+    check_uint("sizeof MATRIX_CONVERSION_DEST_INFO",
+            (uint32_t)sizeof(D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DEST_INFO), 24);
+    check_uint("sizeof MATRIX_CONVERSION_DATA",
+            (uint32_t)sizeof(D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DATA), 16);
+    check_uint("sizeof MATRIX_CONVERSION_SRC_INFO",
+            (uint32_t)sizeof(D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_SRC_INFO), 16);
+    check_uint("sizeof MATRIX_CONVERSION_INFO",
+            (uint32_t)sizeof(D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO), 56);
+
+    /* The feature ids and the barrier sync bit. */
+    check_uint("D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT", D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, 77);
+    check_uint("D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT",
+            D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, 78);
+    check_uint("D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION",
+            D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, 80);
+    check_uint("D3D12_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX",
+            D3D12_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX, 0x20000000u);
+    check_uint("D3D12_LINEAR_ALGEBRA_TIER_1_0", D3D12_LINEAR_ALGEBRA_TIER_1_0, 0x10);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--negative-control") == 0)
@@ -437,6 +480,7 @@ int main(int argc, char **argv)
     test_entry_normalisation();
     test_cache_recording();
     test_fsr4_gate();
+    test_idl_contract();
 
     printf("%s: %u checks, %u failures.\n", failures ? "FAILED" : "PASSED", checks, failures);
     return failures ? 1 : 0;
