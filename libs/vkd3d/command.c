@@ -16664,6 +16664,7 @@ static const char *vkd3d_barrier_sync_to_str(D3D12_BARRIER_SYNC sync)
             s(VIDEO_ENCODE);
             s(BUILD_RAYTRACING_ACCELERATION_STRUCTURE);
             s(COPY_RAYTRACING_ACCELERATION_STRUCTURE);
+            s(CONVERT_LINEAR_ALGEBRA_MATRIX);
             s(SPLIT);
             default: str = "???";
 #undef s
