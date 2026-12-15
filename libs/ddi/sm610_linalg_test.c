@@ -18,6 +18,7 @@
 
 #include "../vkd3d/vkd3d_private.h"
 #include "vkd3d_linear_algebra_layout.h"
+#include "vkd3d_coopmat_options.h"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -1101,6 +1102,36 @@ static void test_conversion_destination_info(void)
     vkd3d_free(device);
 }
 
+/* The engine gives dxil-spirv the cooperative matrix maintenance1 option only when a target extension
+ * asked for one of its four sub-capabilities. This covers the predicate over all sixteen combinations
+ * of the four fields.
+ *
+ * This is not a behavioural test of the call site. The converter in this tree accepts the option
+ * whether or not anything asked for it, so no host test can see the difference until the option is
+ * removed upstream, and the option set the engine builds is visible at no seam a test can reach. The
+ * test pins the rule; the report says what it does not pin. */
+static void test_coopmat_maintenance1_option(void)
+{
+    static const char *const names[16] = {
+        "nothing", "get_coordinate", "per_element_operations", "per_element_operations|get_coordinate",
+        "conversions", "conversions|get_coordinate", "conversions|per_element_operations",
+        "conversions|per_element_operations|get_coordinate",
+        "reductions", "reductions|get_coordinate", "reductions|per_element_operations",
+        "reductions|per_element_operations|get_coordinate",
+        "reductions|conversions", "reductions|conversions|get_coordinate",
+        "reductions|conversions|per_element_operations", "every field",
+    };
+    char name[128];
+    unsigned int i;
+
+    for (i = 0; i < 16; ++i)
+    {
+        snprintf(name, sizeof(name), "maintenance1 option is requested for %s", names[i]);
+        check_bool(name, vkd3d_coopmat_maintenance1_option_is_requested(!!(i & 8), !!(i & 4),
+                !!(i & 2), !!(i & 1)), i != 0);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--negative-control") == 0)
@@ -1116,6 +1147,7 @@ int main(int argc, char **argv)
     test_tier_per_ip();
     test_feature_support();
     test_conversion_destination_info();
+    test_coopmat_maintenance1_option();
 
     printf("%s: %u checks, %u failures.\n", failures ? "FAILED" : "PASSED", checks, failures);
     return failures ? 1 : 0;

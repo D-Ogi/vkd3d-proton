@@ -25,6 +25,7 @@
 #include "vkd3d_utf8.h"
 #include "vkd3d_string.h"
 #include "vkd3d_shader_diagnostics.h"
+#include "vkd3d_coopmat_options.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <dxil_spirv_c.h>
@@ -1586,7 +1587,10 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
         return VKD3D_ERROR_NOT_IMPLEMENTED;
     }
 
-    if (dxil_spv_converter_add_option(converter, &coopmat_maintenance1.base) != DXIL_SPV_SUCCESS)
+    if (vkd3d_coopmat_maintenance1_option_is_requested(coopmat_maintenance1.reductions,
+            coopmat_maintenance1.conversions, coopmat_maintenance1.per_element_operations,
+            coopmat_maintenance1.get_coordinate) &&
+            dxil_spv_converter_add_option(converter, &coopmat_maintenance1.base) != DXIL_SPV_SUCCESS)
     {
         ERR("dxil-spirv does not support COOPERATIVE_MATRIX_MAINTENANCE_1_SUPPORT.\n");
         return VKD3D_ERROR_NOT_IMPLEMENTED;
