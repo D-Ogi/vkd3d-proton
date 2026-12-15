@@ -63,21 +63,26 @@ bool d3d12_device_supports_linear_algebra_vulkan_caps(const struct d3d12_device 
             !info->shader_atomic_float_features.shaderSharedFloat32AtomicAdd)
         return false;
 
-    /* The multiplies the engine asks for before it claims the tier, at the shape HLSL Linear Algebra
-     * uses. No retail header or contract states a mandatory set for Tier 1.0, so this is the engine's
-     * own minimum: the integer and half float multiplies every part from GFX11 serves. A part that
-     * reports cooperative matrix but not these cannot run the shaders the tier promises. */
-    if (!vkd3d_cooperative_matrix_caps_has_multiply(&info->cooperative_matrix_caps,
-            VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16,
-            VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT32))
-        return false;
+    /* The multiplies Tier 1 requires, from the wave scope matrix by matrix table of the HLSL Linear
+     * Algebra specification (D3D12LinearAlgebraRuntimeFeatureSupport, the Tier 1 table): UInt8 by UInt8
+     * into SInt32 and SInt8 by SInt8 into SInt32 are Required, Fp16 by Fp16 into Fp16 is Optional. The
+     * accumulator of both integer rows is signed; an unsigned accumulator is in no row.
+     *
+     * The engine also asks for the Optional Fp16 row. The contract lets an implementation emulate an
+     * Optional format, but this engine has no emulation of a matrix multiply: it can only report what
+     * the part performs. So the row is a hard input here, and that is an engine limit, not the
+     * contract's. */
     if (!vkd3d_cooperative_matrix_caps_has_multiply(&info->cooperative_matrix_caps,
             VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8,
-            VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT32))
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32))
         return false;
     if (!vkd3d_cooperative_matrix_caps_has_multiply(&info->cooperative_matrix_caps,
             VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32, VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8,
             VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32))
+        return false;
+    if (!vkd3d_cooperative_matrix_caps_has_multiply(&info->cooperative_matrix_caps,
+            VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16,
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16))
         return false;
 
     return true;

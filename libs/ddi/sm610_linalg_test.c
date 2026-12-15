@@ -99,7 +99,11 @@ static void add_multiply(struct vkd3d_cooperative_matrix_caps *caps, VkComponent
 }
 
 /* No native 8-bit float: F16 -> F32, F16 -> F16 and the 8-bit integer dot products, which is what an
- * RDNA3 / RDNA3.5 class part exposes. */
+ * RDNA3 / RDNA3.5 class part exposes.
+ *
+ * The integer rows follow what RADV enumerates (radv_physical_device.c, the asigned / bsigned / csigned
+ * loop): every signedness of A and B against both a signed and an unsigned accumulator. So an unsigned
+ * 8-bit input appears with a signed accumulator as well, which is the row the tier requires. */
 static void profile_wmma_without_fp8(struct vkd3d_cooperative_matrix_caps *caps)
 {
     vkd3d_cooperative_matrix_caps_reset(caps);
@@ -113,6 +117,8 @@ static void profile_wmma_without_fp8(struct vkd3d_cooperative_matrix_caps *caps)
             VK_COMPONENT_TYPE_FLOAT16_KHR);
     add_multiply(caps, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
             VK_COMPONENT_TYPE_UINT32_KHR);
+    add_multiply(caps, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+            VK_COMPONENT_TYPE_SINT32_KHR);
     add_multiply(caps, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
             VK_COMPONENT_TYPE_SINT32_KHR);
 }
@@ -795,23 +801,62 @@ static void test_tier_per_ip(void)
     check_bool("Shader Model 6.9 refuses the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
 
-    /* The 16x16x16 multiplies the decision requires, each dropped from the cache after the gate has
-     * run, so that the cache is the only thing that differs. */
+    /* The multiplies the decision requires, each dropped from the cache after the gate has run, so that
+     * the cache is the only thing that differs.
+     *
+     * The Tier 1 table of the Linear Algebra specification requires two of them natively for wave scope
+     * matrix by matrix work: UInt8 by UInt8 into SInt32, and SInt8 by SInt8 into SInt32. The accumulator
+     * of the unsigned row is signed in both, which is the row to test. Fp16 by Fp16 into Fp16 is the
+     * third row of that table and is optional natively, but an implementation must still accept it; this
+     * engine has no path that emulates a matrix multiply, so it requires that row natively too and says
+     * so. Fp16 into Fp32 is in no row of the table and is not required.
+     *
+     * These checks are of the predicate alone. The FSR4 / AGS WMMA gate runs before it and demands Fp16
+     * by Fp16 into Fp32 of its own, and clears the whole cache when a device does not serve it. An
+     * implementation without that multiply is therefore still refused by the engine, through the gate,
+     * and the Fp16 into Fp32 check below describes what this predicate answers once the gate is split
+     * from the capability cache. The two 8-bit rows have no such second gate: the official build asks
+     * the gate for an E4M3 multiply, not for an 8-bit integer one. */
     init_mock_device_gfx11_7(device);
     device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
-            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16][VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16] &=
-            ~(1u << VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT32);
-    check_bool("no F16 into F32 multiply refuses the capabilities",
+            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8][VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8] &=
+            ~(1u << VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32);
+    check_bool("U8 into U32 without U8 into S32 refuses the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
+    init_mock_device_gfx11_7(device);
+    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
+            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8][VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8] &=
+            ~(1u << VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT32);
+    check_bool("U8 into S32 without U8 into U32 keeps the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
+
     init_mock_device_gfx11_7(device);
     device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
             .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8][VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8] = 0;
-    check_bool("no U8 into U32 multiply refuses the capabilities",
+    check_bool("no unsigned 8-bit multiply at all refuses the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
     init_mock_device_gfx11_7(device);
     device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
             .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8][VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8] = 0;
     check_bool("no S8 into S32 multiply refuses the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
+    /* Fp16 into Fp32 is not a row of the table, so a part without it still carries the capabilities. */
+    init_mock_device_gfx11_7(device);
+    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
+            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16][VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16] &=
+            ~(1u << VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT32);
+    check_bool("no F16 into F32 multiply keeps the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
+
+    /* Fp16 into Fp16 is a row of the table, and this engine cannot emulate it. */
+    init_mock_device_gfx11_7(device);
+    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
+            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16][VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16] &=
+            ~(1u << VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16);
+    check_bool("no F16 into F16 multiply refuses the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
 
     /* The tier itself. The shader translator cannot emit DXIL 322..342 yet, so every profile answers
