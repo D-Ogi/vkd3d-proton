@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * Offline host tests for Phase 2 Milestone 2A (Shader Model 6.10 baseline & Agility SDK 1.621):
+ * Offline host tests of the Shader Model 6.10 baseline and Agility SDK 1.621 support:
  * - Retail 1.621 IDL enum values, struct sizes, PSO/SO DebugBreak flags, and vkd3d_shader_meta layout.
  * - Multi-GPU SM 6.10 capability derivation (GFX10 without WMMA, GFX11+ with WMMA, GPUs without
  *   VK_KHR_ray_tracing_position_fetch, GPUs without mesh shaders) with zero PCI-ID hardcoding.
@@ -230,20 +230,20 @@ static void test_sm610_caps_derivation(void)
     CHECK(d3d12_device_check_feature_support(device, D3D12_FEATURE_UAV_OF_DEPTH_STENCIL, &uav_ds, 4) == E_INVALIDARG,
             "bad size for UAV_OF_DEPTH_STENCIL");
 
-    /* QueryAdapterCaps allowlist must include all Milestone 2A features. */
+    /* QueryAdapterCaps allowlist must include every Shader Model 6.10 baseline feature. */
     CHECK(vkd3d_adapter_caps_answers(D3D12_FEATURE_SHADER_MODEL), "adapter caps answers SHADER_MODEL");
     CHECK(vkd3d_adapter_caps_answers(D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS), "adapter caps answers 72");
     CHECK(vkd3d_adapter_caps_answers(D3D12_FEATURE_DEBUG_BREAK), "adapter caps answers 74");
     CHECK(vkd3d_adapter_caps_answers(D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT), "adapter caps answers 77");
     CHECK(vkd3d_adapter_caps_answers(D3D12_FEATURE_UAV_OF_DEPTH_STENCIL), "adapter caps answers 81");
 
-    /* Case 2: GFX11+ profile (position fetch YES, WMMA YES) -> SM 6.10, M2A LinearAlgebraTier still NOT_SUPPORTED. */
+    /* Case 2: GFX11+ profile (position fetch YES, WMMA YES) -> SM 6.10, LinearAlgebraTier still NOT_SUPPORTED. */
     init_mock_sm69_device(device, true, true, true, 65536u, 65536u, 28672u);
     init_all_sm610_caps(device);
     CHECK(device->d3d12_caps.max_shader_model == D3D_SHADER_MODEL_6_10,
             "GFX11+ should promote to SM 6.10, got %#x", device->d3d12_caps.max_shader_model);
     CHECK(device->d3d12_caps.linear_algebra_support.LinearAlgebraTier == D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED,
-            "M2A GFX11+ LinearAlgebraTier should stay NOT_SUPPORTED until M2B");
+            "GFX11+ LinearAlgebraTier should stay NOT_SUPPORTED without a Linear Algebra tier decision");
 
     /* Case 3: GPU without VK_KHR_ray_tracing_position_fetch -> stays at SM 6.9, var groupshared = {0,0,0}. */
     init_mock_sm69_device(device, false, true, true, 65536u, 65536u, 28672u);

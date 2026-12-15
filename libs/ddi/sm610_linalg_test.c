@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT
  *
  * Host test of the cooperative matrix capability cache that HLSL Linear Algebra and the FSR4 / AGS
- * WMMA gate both read (vkd3d_cooperative_matrix.h, Phase 2 Milestone 2B).
+ * WMMA gate both read (vkd3d_cooperative_matrix.h), and of the tier decision above it.
  * No GPU, no device. Prints PASSED or FAILED and returns 0 or 1.
  *
  *   amdgpu_wddm_vkd3d_sm610_linalg_test.exe [--negative-control]
@@ -882,7 +882,7 @@ static void test_tier_per_ip(void)
 
     /* The tier itself. The shader translator cannot emit DXIL 322..342 yet, so every profile answers
      * NOT_SUPPORTED however complete its Vulkan capabilities are. These are the checks that flip when
-     * work package 2 lands. */
+     * the translator can emit those opcodes. */
     init_mock_device_gfx10(device);
     check_uint("GFX10 tier", d3d12_device_determine_linear_algebra_tier(device),
             D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);

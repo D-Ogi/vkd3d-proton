@@ -4,8 +4,8 @@
  *
  * The Vulkan cooperative matrix property lists are queried once per physical device and distilled
  * here into a fixed-size, allocation-free form. Every consumer reads this cache instead of calling
- * Vulkan again: the FSR4 / AGS WMMA gate (vkd3d_cooperative_matrix_supports_fsr4_minimum) and, from
- * Milestone 2B on, HLSL Linear Algebra.
+ * Vulkan again: the FSR4 / AGS WMMA gate (vkd3d_cooperative_matrix_supports_fsr4_minimum) and the
+ * HLSL Linear Algebra tier.
  *
  * Nothing here knows about a GPU vendor, a PCI id or a board. The caller gives Vulkan properties and
  * reads capability answers.

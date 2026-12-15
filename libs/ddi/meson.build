@@ -127,8 +127,8 @@ amdgpu_wddm_vkd3d_batch18_planar_surface_test = executable('amdgpu_wddm_vkd3d_ba
   install             : false)
 test('ddi-batch18-planar-surface', amdgpu_wddm_vkd3d_batch18_planar_surface_test, timeout : 30)
 
-# Phase 2 Milestone 2A: SM 6.10 baseline & Agility SDK 1.621 caps, BLAS position fetch, DebugBreak,
-# and GroupSharedLimit validation; no GPU.
+# Shader Model 6.10 baseline and Agility SDK 1.621 caps, BLAS position fetch, DebugBreak, and
+# GroupSharedLimit validation; no GPU.
 amdgpu_wddm_vkd3d_sm610_m2a_test = executable('amdgpu_wddm_vkd3d_sm610_m2a_test',
   'sm610_m2a_test.c', vkd3d_build, vkd3d_version,
   include_directories : vkd3d_private_includes,
@@ -136,7 +136,7 @@ amdgpu_wddm_vkd3d_sm610_m2a_test = executable('amdgpu_wddm_vkd3d_sm610_m2a_test'
   install             : false)
 test('ddi-sm610-m2a', amdgpu_wddm_vkd3d_sm610_m2a_test, timeout : 30)
 
-# Phase 2 Milestone 2B: the cooperative matrix capability cache that HLSL Linear Algebra and the
+# HLSL Linear Algebra: the cooperative matrix capability cache that the tier decision and the
 # FSR4 / AGS WMMA gate read, the retail 1.621 Linear Algebra IDL contract, the per-IP tier decision,
 # the two capability queries and the conversion destination layout; no GPU, no device.
 amdgpu_wddm_vkd3d_sm610_linalg_test = executable('amdgpu_wddm_vkd3d_sm610_linalg_test',
