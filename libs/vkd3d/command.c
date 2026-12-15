@@ -20,6 +20,7 @@
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #include "vkd3d_private.h"
+#include "vkd3d_barrier_sync.h"
 #include "vkd3d_predicated_transfers.h"
 #include "vkd3d_d3dkmt.h"
 #include "vkd3d_swapchain_factory.h"
@@ -26343,11 +26344,9 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
     if (sync & D3D12_BARRIER_SYNC_RENDER_TARGET)
         stages |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 
-    /* The matrix conversion is compute work, so its sync bit waits on and signals the compute stage.
-     * The engine has no conversion of its own yet, and an application that sets the bit is synchronised
-     * against the compute work it did submit rather than against nothing. */
-    if (sync & (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW |
-            D3D12_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX))
+    /* Which scopes these are, and why the matrix conversion is one of them, is in the header beside
+     * the rule. */
+    if (vkd3d_barrier_sync_covers_compute(sync))
         stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
     if (sync & D3D12_BARRIER_SYNC_RAYTRACING)

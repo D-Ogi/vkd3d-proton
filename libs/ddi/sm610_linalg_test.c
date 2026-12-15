@@ -17,6 +17,7 @@
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #include "../vkd3d/vkd3d_private.h"
+#include "vkd3d_barrier_sync.h"
 #include "vkd3d_linear_algebra_layout.h"
 #include "vkd3d_coopmat_options.h"
 
@@ -688,6 +689,38 @@ static void test_layout_constants_mirror_the_idl(void)
     check_uint("mirrored layout OUTER_PRODUCT_OPTIMAL",
             VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL,
             D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL);
+}
+
+/* Which barrier sync scopes the engine maps to the Vulkan compute shader stage, the matrix conversion
+ * among them. The barrier mapping in command.c needs a command list, so the rule itself is a predicate
+ * in a header; this pins the predicate and the three constants it mirrors. */
+static void test_barrier_sync_compute_scopes(void)
+{
+    check_uint("mirrored sync COMPUTE_SHADING", VKD3D_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+    check_uint("mirrored sync CLEAR_UNORDERED_ACCESS_VIEW", VKD3D_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+            D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW);
+    check_uint("mirrored sync CONVERT_LINEAR_ALGEBRA_MATRIX", VKD3D_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX,
+            D3D12_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX);
+
+    check_bool("compute shading is compute work",
+            vkd3d_barrier_sync_covers_compute(D3D12_BARRIER_SYNC_COMPUTE_SHADING), true);
+    check_bool("a UAV clear is compute work",
+            vkd3d_barrier_sync_covers_compute(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW), true);
+    check_bool("the matrix conversion is compute work",
+            vkd3d_barrier_sync_covers_compute(D3D12_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX), true);
+    check_bool("the matrix conversion beside a graphics scope is still compute work",
+            vkd3d_barrier_sync_covers_compute(D3D12_BARRIER_SYNC_RENDER_TARGET |
+                    D3D12_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX), true);
+
+    check_bool("no scope is no compute work",
+            vkd3d_barrier_sync_covers_compute(D3D12_BARRIER_SYNC_NONE), false);
+    check_bool("a copy is no compute work",
+            vkd3d_barrier_sync_covers_compute(D3D12_BARRIER_SYNC_COPY), false);
+    check_bool("pixel shading is no compute work",
+            vkd3d_barrier_sync_covers_compute(D3D12_BARRIER_SYNC_PIXEL_SHADING), false);
+    check_bool("a render target is no compute work",
+            vkd3d_barrier_sync_covers_compute(D3D12_BARRIER_SYNC_RENDER_TARGET), false);
 }
 
 /* The FSR4 / AGS WMMA gate, exactly as vkd3d_init_device_caps() applies it: the same function, not a
@@ -1452,6 +1485,7 @@ int main(int argc, char **argv)
     test_wmma_gate_clear_list();
     test_idl_contract();
     test_layout_constants_mirror_the_idl();
+    test_barrier_sync_compute_scopes();
     test_destination_layout();
     test_tier_per_ip();
     test_tier_matrix_shapes();
