@@ -71,7 +71,15 @@ bool d3d12_device_supports_linear_algebra_vulkan_caps(const struct d3d12_device 
      * The engine also asks for the Optional Fp16 row. The contract lets an implementation emulate an
      * Optional format, but this engine has no emulation of a matrix multiply: it can only report what
      * the part performs. So the row is a hard input here, and that is an engine limit, not the
-     * contract's. */
+     * contract's.
+     *
+     * Every row is read at the 16x16x16 shape, which is the only shape the capability cache records.
+     * The specification guarantees that shape for a type of 16 bits or more, and 32x32x32 for an 8-bit
+     * type ("Native Matrix Dimensions"), so an implementation whose native 8-bit shape is 32x32x32 and
+     * nothing smaller meets the tier and is refused here. No such implementation is known, and the
+     * refusal is safe rather than wrong in the application's favour, but it is a refusal the engine has
+     * no right to make. Reading the 8-bit rows at their guaranteed shape needs a second shape in the
+     * cache, which is its own work. */
     if (!vkd3d_cooperative_matrix_caps_has_multiply(&info->cooperative_matrix_caps,
             VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8,
             VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32))
@@ -91,7 +99,8 @@ bool d3d12_device_supports_linear_algebra_vulkan_caps(const struct d3d12_device 
 /* The second input to the tier: whether the shader translator can emit the Linear Algebra opcodes at
  * all. DXIL 1.10 opcodes 322..342 have no translation in dxil-spirv yet, so answering anything above
  * NOT_SUPPORTED would advertise shaders this engine refuses to compile. The Vulkan predicate above is
- * complete and tested on its own; when the translator work lands, this is the one input that changes. */
+ * tested on its own and reads every type the tier requires, at the one shape the cache holds; when the
+ * translator work lands, this is the one input that changes. */
 static bool d3d12_device_supports_linear_algebra_translation(const struct d3d12_device *device)
 {
     (void)device;
