@@ -48,6 +48,60 @@ enum vkd3d_cooperative_matrix_use_flag
     VKD3D_COOPERATIVE_MATRIX_USE_FLAG_RESULT = 0x8u,
 };
 
+/* The square tile shapes the engine forms a matrix in. One per shape the HLSL Linear Algebra
+ * specification guarantees under Native Matrix Dimensions: an implementation reports at least one
+ * shape whose every component is 16 or less for a type of 16 bits or more, and 32 elements or less for
+ * a type narrower than 16 bits. Each component of a reported shape is a power of two, so a reported
+ * shape divides the guaranteed shape of its type in every dimension, and an application matrix of that
+ * shape is accepted. */
+enum vkd3d_cooperative_matrix_shape
+{
+    VKD3D_COOPERATIVE_MATRIX_SHAPE_16 = 0,
+    VKD3D_COOPERATIVE_MATRIX_SHAPE_32 = 1,
+    VKD3D_COOPERATIVE_MATRIX_SHAPE_COUNT,
+};
+
+static inline uint32_t vkd3d_cooperative_matrix_shape_size(enum vkd3d_cooperative_matrix_shape shape)
+{
+    return shape == VKD3D_COOPERATIVE_MATRIX_SHAPE_32 ? 32u : 16u;
+}
+
+/* The shape the specification guarantees for one component type. A narrower type packs more elements
+ * into the same register width, so its guaranteed tile is the larger one. */
+static inline enum vkd3d_cooperative_matrix_shape vkd3d_cooperative_matrix_component_shape(
+        enum vkd3d_cooperative_matrix_component component)
+{
+    switch (component)
+    {
+        case VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3:
+        case VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E5M2:
+        case VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8:
+        case VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8:
+            return VKD3D_COOPERATIVE_MATRIX_SHAPE_32;
+
+        default:
+            return VKD3D_COOPERATIVE_MATRIX_SHAPE_16;
+    }
+}
+
+/* The shape a whole multiply is guaranteed at. The guarantee of a type covers the shapes reported for
+ * that type, so a row with an 8-bit input is guaranteed only at the 8-bit shape, whatever the width of
+ * its accumulator. The engine therefore asks at the largest shape any of the row's types needs. */
+static inline enum vkd3d_cooperative_matrix_shape vkd3d_cooperative_matrix_multiply_shape(
+        enum vkd3d_cooperative_matrix_component a_type, enum vkd3d_cooperative_matrix_component b_type,
+        enum vkd3d_cooperative_matrix_component acc_type)
+{
+    enum vkd3d_cooperative_matrix_shape shape = vkd3d_cooperative_matrix_component_shape(a_type);
+    enum vkd3d_cooperative_matrix_shape b_shape = vkd3d_cooperative_matrix_component_shape(b_type);
+    enum vkd3d_cooperative_matrix_shape acc_shape = vkd3d_cooperative_matrix_component_shape(acc_type);
+
+    if (b_shape > shape)
+        shape = b_shape;
+    if (acc_shape > shape)
+        shape = acc_shape;
+    return shape;
+}
+
 /* The subgroup sizes the engine asks about. A Vulkan implementation without
  * VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT::cooperativeMatrixProperties2 serves one
  * list that is not specific to a subgroup size, so that list fills every bucket. */
@@ -87,8 +141,18 @@ struct vkd3d_cooperative_matrix_subgroup_caps
      * of component type a, matrix B of component type b, and the accumulator and the result both of
      * component type t. A Vulkan entry whose ResultType differs from its CType has no D3D12 form -
      * D3D12_LINEAR_ALGEBRA_WAVE_MATRIX_MULTIPLY_INPUTS carries one AccumulatorComponentType - and is
-     * not recorded here. */
+     * not recorded here.
+     *
+     * This record holds that one shape and no other. Only the FSR4 / AGS WMMA gate reads it, and it
+     * goes with that gate's own capability input. Every other consumer reads mul below. */
     uint32_t mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT][VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT];
+    /* Bit (1u << t) of mul[s][a][b] means: the implementation reports a subgroup-scope multiply with
+     * those three component types whose every component divides the size of shape s, so the engine can
+     * form a matrix of shape s out of it. A shape that divides 16 also divides 32, so a multiply
+     * recorded at VKD3D_COOPERATIVE_MATRIX_SHAPE_16 is recorded at SHAPE_32 as well, and one lookup at
+     * the shape the multiply is guaranteed at answers the question. */
+    uint32_t mul[VKD3D_COOPERATIVE_MATRIX_SHAPE_COUNT][VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT]
+            [VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT];
     /* Per component type, the vkd3d_cooperative_matrix_use_flag bits seen in a matrix of ANY shape and
      * ANY scope. The FSR4 gate reads it: a driver may expose an 8-bit type only in a shape the engine
      * does not use, and that still means the type works. */
@@ -170,25 +234,55 @@ static inline void vkd3d_cooperative_matrix_caps_add_entry(struct vkd3d_cooperat
         enum vkd3d_cooperative_matrix_subgroup subgroup, const struct vkd3d_cooperative_matrix_entry *entry)
 {
     struct vkd3d_cooperative_matrix_subgroup_caps *bucket = &caps->subgroup[subgroup];
+    unsigned int shape;
 
     bucket->any_shape_use_mask[entry->a_type] |= VKD3D_COOPERATIVE_MATRIX_USE_FLAG_A;
     bucket->any_shape_use_mask[entry->b_type] |= VKD3D_COOPERATIVE_MATRIX_USE_FLAG_B;
     bucket->any_shape_use_mask[entry->c_type] |= VKD3D_COOPERATIVE_MATRIX_USE_FLAG_C;
     bucket->any_shape_use_mask[entry->result_type] |= VKD3D_COOPERATIVE_MATRIX_USE_FLAG_RESULT;
 
-    if (!entry->subgroup_scope || entry->m != 16 || entry->n != 16 || entry->k != 16)
+    if (!entry->subgroup_scope)
         return;
     if (entry->c_type == VKD3D_COOPERATIVE_MATRIX_COMPONENT_UNKNOWN || entry->c_type != entry->result_type)
         return;
+    if (!entry->m || !entry->n || !entry->k)
+        return;
 
-    bucket->mul_16x16x16[entry->a_type][entry->b_type] |= 1u << entry->c_type;
+    for (shape = 0; shape < VKD3D_COOPERATIVE_MATRIX_SHAPE_COUNT; shape++)
+    {
+        uint32_t size = vkd3d_cooperative_matrix_shape_size(shape);
+
+        if (size % entry->m || size % entry->n || size % entry->k)
+            continue;
+
+        bucket->mul[shape][entry->a_type][entry->b_type] |= 1u << entry->c_type;
+    }
+
+    if (entry->m == 16 && entry->n == 16 && entry->k == 16)
+        bucket->mul_16x16x16[entry->a_type][entry->b_type] |= 1u << entry->c_type;
 }
 
+/* Whether the implementation performs the multiply at exactly 16x16x16. The FSR4 / AGS WMMA gate asks
+ * this and nothing else does: the shaders behind that gate are written for that one shape. */
 static inline bool vkd3d_cooperative_matrix_caps_has_multiply(const struct vkd3d_cooperative_matrix_caps *caps,
         enum vkd3d_cooperative_matrix_subgroup subgroup, enum vkd3d_cooperative_matrix_component a_type,
         enum vkd3d_cooperative_matrix_component b_type, enum vkd3d_cooperative_matrix_component acc_type)
 {
     return !!(caps->subgroup[subgroup].mul_16x16x16[a_type][b_type] & (1u << acc_type));
+}
+
+/* Whether the implementation performs the multiply at the shape the specification guarantees for it.
+ * This is the question a capability answer asks: an application names the matrix shape, and the engine
+ * may form any shape a reported shape divides. */
+static inline bool vkd3d_cooperative_matrix_caps_performs_multiply(
+        const struct vkd3d_cooperative_matrix_caps *caps, enum vkd3d_cooperative_matrix_subgroup subgroup,
+        enum vkd3d_cooperative_matrix_component a_type, enum vkd3d_cooperative_matrix_component b_type,
+        enum vkd3d_cooperative_matrix_component acc_type)
+{
+    enum vkd3d_cooperative_matrix_shape shape = vkd3d_cooperative_matrix_multiply_shape(a_type, b_type,
+            acc_type);
+
+    return !!(caps->subgroup[subgroup].mul[shape][a_type][b_type] & (1u << acc_type));
 }
 
 static inline uint8_t vkd3d_cooperative_matrix_caps_use_mask(const struct vkd3d_cooperative_matrix_caps *caps,

@@ -90,13 +90,50 @@ static void add_props(struct vkd3d_cooperative_matrix_caps *caps,
         vkd3d_cooperative_matrix_caps_add_entry(caps, subgroup, &entry);
 }
 
-static void add_multiply(struct vkd3d_cooperative_matrix_caps *caps, VkComponentTypeKHR a,
-        VkComponentTypeKHR b, VkComponentTypeKHR acc)
+static void add_multiply_at(struct vkd3d_cooperative_matrix_caps *caps, VkComponentTypeKHR a,
+        VkComponentTypeKHR b, VkComponentTypeKHR acc, uint32_t m, uint32_t n, uint32_t k)
 {
-    const VkCooperativeMatrixPropertiesKHR props = make_props(a, b, acc, acc, 16, 16, 16,
+    const VkCooperativeMatrixPropertiesKHR props = make_props(a, b, acc, acc, m, n, k,
             VK_SCOPE_SUBGROUP_KHR);
 
     add_props(caps, &props);
+}
+
+static void add_multiply(struct vkd3d_cooperative_matrix_caps *caps, VkComponentTypeKHR a,
+        VkComponentTypeKHR b, VkComponentTypeKHR acc)
+{
+    add_multiply_at(caps, a, b, acc, 16, 16, 16);
+}
+
+/* Take one multiply away from a device the mock built, in every shape and in both records, which is
+ * what an implementation that does not perform it reports. A test that cleared one record only would
+ * leave the other to answer, and would stop testing what its name says. */
+static void drop_multiply(struct vkd3d_cooperative_matrix_caps *caps,
+        enum vkd3d_cooperative_matrix_component a, enum vkd3d_cooperative_matrix_component b,
+        enum vkd3d_cooperative_matrix_component acc)
+{
+    unsigned int subgroup, shape;
+
+    for (subgroup = 0; subgroup < VKD3D_COOPERATIVE_MATRIX_SUBGROUP_COUNT; subgroup++)
+    {
+        caps->subgroup[subgroup].mul_16x16x16[a][b] &= ~(1u << acc);
+        for (shape = 0; shape < VKD3D_COOPERATIVE_MATRIX_SHAPE_COUNT; shape++)
+            caps->subgroup[subgroup].mul[shape][a][b] &= ~(1u << acc);
+    }
+}
+
+/* Every multiply with these two input types, whatever the accumulator. */
+static void drop_multiply_inputs(struct vkd3d_cooperative_matrix_caps *caps,
+        enum vkd3d_cooperative_matrix_component a, enum vkd3d_cooperative_matrix_component b)
+{
+    unsigned int subgroup, shape;
+
+    for (subgroup = 0; subgroup < VKD3D_COOPERATIVE_MATRIX_SUBGROUP_COUNT; subgroup++)
+    {
+        caps->subgroup[subgroup].mul_16x16x16[a][b] = 0;
+        for (shape = 0; shape < VKD3D_COOPERATIVE_MATRIX_SHAPE_COUNT; shape++)
+            caps->subgroup[subgroup].mul[shape][a][b] = 0;
+    }
 }
 
 /* No native 8-bit float: F16 -> F32, F16 -> F16 and the 8-bit integer dot products, which is what an
@@ -750,6 +787,182 @@ static void init_mock_device_gfx12(struct d3d12_device *device)
     init_mock_device(device, true, true, true, true, true, true, true);
 }
 
+/* A part that enumerates its 8-bit integer multiplies at one shape of its own. Everything else stays
+ * where a GFX11_7 class part has it, so that the FSR4 / AGS gate is satisfied and the only thing the
+ * tier decision sees is the shape of the two rows Tier 1 requires.
+ *
+ * The 8-bit float rows stay at 16x16x16 on purpose: the gate reads the E4M3 multiply at that exact
+ * shape, so a part whose float rows moved would lose cooperative matrix at the gate and never reach
+ * the decision. Hardware that serves 8-bit integer matrices at a longer K than its float matrices is
+ * the case this covers. */
+static void init_mock_device_8bit_integer_shape(struct d3d12_device *device,
+        uint32_t m, uint32_t n, uint32_t k)
+{
+    struct vkd3d_cooperative_matrix_caps *caps = &device->device_info.cooperative_matrix_caps;
+
+    memset(device, 0, sizeof(*device));
+    device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_10;
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+    device->device_info.cooperative_matrix_features.cooperativeMatrix = VK_TRUE;
+    device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixConversions = VK_TRUE;
+    device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate = VK_TRUE;
+    device->device_info.long_vector_features.longVector = VK_TRUE;
+    device->device_info.shader_atomic_float_features.shaderBufferFloat32AtomicAdd = VK_TRUE;
+    device->device_info.shader_atomic_float_features.shaderSharedFloat32AtomicAdd = VK_TRUE;
+    device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix = VK_TRUE;
+
+    vkd3d_cooperative_matrix_caps_reset(caps);
+    caps->supported = true;
+    caps->subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32].queried = true;
+    caps->subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_64].queried = true;
+
+    add_multiply(caps, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+            VK_COMPONENT_TYPE_FLOAT32_KHR);
+    add_multiply(caps, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+            VK_COMPONENT_TYPE_FLOAT16_KHR);
+    add_multiply(caps, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT, VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT,
+            VK_COMPONENT_TYPE_FLOAT32_KHR);
+
+    add_multiply_at(caps, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+            VK_COMPONENT_TYPE_SINT32_KHR, m, n, k);
+    add_multiply_at(caps, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+            VK_COMPONENT_TYPE_SINT32_KHR, m, n, k);
+
+    apply_wmma_gate(device);
+}
+
+/* The shape the two required 8-bit rows are enumerated at.
+ *
+ * The specification guarantees one tile shape per type under Native Matrix Dimensions: at least one
+ * reported shape has every component 16 or less for a type of 16 bits or more, and 32 elements or less
+ * for an 8-bit type. An application shape is accepted when it is an integer multiple of a reported
+ * shape in each dimension, and every component of a reported shape is a power of two. So the engine may
+ * use a 32x32x32 matrix of an 8-bit type whenever the reported shape divides it, and the two required
+ * rows must be read that way rather than at one fixed shape. */
+static void test_tier_matrix_shapes(void)
+{
+    struct d3d12_device *device;
+
+    if (!(device = vkd3d_calloc(1, sizeof(*device))))
+    {
+        check_bool("allocate the mock device", false, true);
+        return;
+    }
+
+    /* The control: the shape RADV reports for every type. */
+    init_mock_device_8bit_integer_shape(device, 16, 16, 16);
+    check_bool("8-bit rows at 16x16x16 carry the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
+
+    /* The shape the specification guarantees for an 8-bit type. */
+    init_mock_device_8bit_integer_shape(device, 32, 32, 32);
+    check_bool("8-bit rows at 32x32x32 carry the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
+
+    /* Smaller than the engine's matrix, and a divisor of it in every dimension. */
+    init_mock_device_8bit_integer_shape(device, 8, 8, 8);
+    check_bool("8-bit rows at 8x8x8 carry the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
+
+    /* A shape that is not square. Every component divides 32, so the engine can form the matrix. */
+    init_mock_device_8bit_integer_shape(device, 32, 16, 32);
+    check_bool("8-bit rows at 32x16x32 carry the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
+
+    /* Larger than the guaranteed shape in one dimension: the engine cannot form a matrix out of it, and
+     * a conformant implementation reports a smaller shape as well. */
+    init_mock_device_8bit_integer_shape(device, 32, 64, 32);
+    check_bool("8-bit rows at 32x64x32 refuse the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
+    init_mock_device_8bit_integer_shape(device, 64, 64, 64);
+    check_bool("8-bit rows at 64x64x64 refuse the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
+    /* A component that is not a power of two divides nothing the engine uses. */
+    init_mock_device_8bit_integer_shape(device, 16, 24, 16);
+    check_bool("8-bit rows at 16x24x16 refuse the capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+
+    /* The two records the cache keeps, read directly. The gate's record holds the one exact shape; the
+     * other holds every shape the reported one divides. */
+    {
+        struct vkd3d_cooperative_matrix_caps caps;
+
+        vkd3d_cooperative_matrix_caps_reset(&caps);
+        add_multiply_at(&caps, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+                VK_COMPONENT_TYPE_SINT32_KHR, 8, 8, 8);
+        check_bool("an 8x8x8 entry is not an exact 16x16x16 multiply",
+                vkd3d_cooperative_matrix_caps_has_multiply(&caps, VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32,
+                VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8,
+                VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32), false);
+        check_bool("an 8x8x8 entry performs the multiply",
+                vkd3d_cooperative_matrix_caps_performs_multiply(&caps, VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32,
+                VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8,
+                VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32), true);
+
+        vkd3d_cooperative_matrix_caps_reset(&caps);
+        add_multiply_at(&caps, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+                VK_COMPONENT_TYPE_FLOAT16_KHR, 32, 32, 32);
+        check_bool("a 32x32x32 entry does not perform a 16-bit multiply",
+                vkd3d_cooperative_matrix_caps_performs_multiply(&caps, VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32,
+                VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16,
+                VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16), false);
+
+        vkd3d_cooperative_matrix_caps_reset(&caps);
+        add_multiply_at(&caps, VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+                VK_COMPONENT_TYPE_SINT32_KHR, 32, 32, 32);
+        check_bool("a 32x32x32 entry performs an 8-bit multiply",
+                vkd3d_cooperative_matrix_caps_performs_multiply(&caps, VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32,
+                VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8,
+                VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32), true);
+    }
+
+    /* The shape each type and each multiply is guaranteed at. */
+    check_uint("shape size of SHAPE_16", vkd3d_cooperative_matrix_shape_size(
+            VKD3D_COOPERATIVE_MATRIX_SHAPE_16), 16);
+    check_uint("shape size of SHAPE_32", vkd3d_cooperative_matrix_shape_size(
+            VKD3D_COOPERATIVE_MATRIX_SHAPE_32), 32);
+    check_uint("FLOAT16 is guaranteed at 16", vkd3d_cooperative_matrix_component_shape(
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16), VKD3D_COOPERATIVE_MATRIX_SHAPE_16);
+    check_uint("FLOAT32 is guaranteed at 16", vkd3d_cooperative_matrix_component_shape(
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT32), VKD3D_COOPERATIVE_MATRIX_SHAPE_16);
+    check_uint("SINT16 is guaranteed at 16", vkd3d_cooperative_matrix_component_shape(
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT16), VKD3D_COOPERATIVE_MATRIX_SHAPE_16);
+    check_uint("UINT8 is guaranteed at 32", vkd3d_cooperative_matrix_component_shape(
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8), VKD3D_COOPERATIVE_MATRIX_SHAPE_32);
+    check_uint("SINT8 is guaranteed at 32", vkd3d_cooperative_matrix_component_shape(
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8), VKD3D_COOPERATIVE_MATRIX_SHAPE_32);
+    check_uint("FLOAT8_E4M3 is guaranteed at 32", vkd3d_cooperative_matrix_component_shape(
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3), VKD3D_COOPERATIVE_MATRIX_SHAPE_32);
+    check_uint("FLOAT8_E5M2 is guaranteed at 32", vkd3d_cooperative_matrix_component_shape(
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E5M2), VKD3D_COOPERATIVE_MATRIX_SHAPE_32);
+    check_uint("an 8-bit input decides the shape of the multiply",
+            vkd3d_cooperative_matrix_multiply_shape(VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8,
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32),
+            VKD3D_COOPERATIVE_MATRIX_SHAPE_32);
+    check_uint("a 16-bit multiply stays at 16",
+            vkd3d_cooperative_matrix_multiply_shape(VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16,
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT32),
+            VKD3D_COOPERATIVE_MATRIX_SHAPE_16);
+    check_uint("an 8-bit accumulator decides the shape as well",
+            vkd3d_cooperative_matrix_multiply_shape(VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3,
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3),
+            VKD3D_COOPERATIVE_MATRIX_SHAPE_32);
+
+    /* The gate is not loosened by any of this. It reads the 8-bit float multiply at exactly 16x16x16,
+     * so a part that moved that row loses cooperative matrix before the decision is reached. */
+    init_mock_device_gfx11_7(device);
+    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
+            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3]
+            [VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3] = 0;
+    apply_wmma_gate(device);
+    check_bool("a part whose E4M3 row is not at 16x16x16 loses cooperative matrix at the gate",
+            !!device->device_info.cooperative_matrix_features.cooperativeMatrix, false);
+
+    vkd3d_free(device);
+}
+
 static void test_tier_per_ip(void)
 {
     struct d3d12_device *device;
@@ -839,44 +1052,40 @@ static void test_tier_per_ip(void)
      * from the capability cache. The two 8-bit rows have no such second gate: the official build asks
      * the gate for an E4M3 multiply, not for an 8-bit integer one. */
     init_mock_device_gfx11_7(device);
-    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
-            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8][VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8] &=
-            ~(1u << VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32);
+    drop_multiply(&device->device_info.cooperative_matrix_caps, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8,
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32);
     check_bool("U8 into U32 without U8 into S32 refuses the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
 
     init_mock_device_gfx11_7(device);
-    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
-            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8][VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8] &=
-            ~(1u << VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT32);
+    drop_multiply(&device->device_info.cooperative_matrix_caps, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8,
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT32);
     check_bool("U8 into S32 without U8 into U32 keeps the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
 
     init_mock_device_gfx11_7(device);
-    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
-            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8][VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8] = 0;
+    drop_multiply_inputs(&device->device_info.cooperative_matrix_caps,
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8);
     check_bool("no unsigned 8-bit multiply at all refuses the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
 
     init_mock_device_gfx11_7(device);
-    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
-            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8][VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8] = 0;
+    drop_multiply_inputs(&device->device_info.cooperative_matrix_caps,
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT8);
     check_bool("no S8 into S32 multiply refuses the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
 
     /* Fp16 into Fp32 is not a row of the table, so a part without it still carries the capabilities. */
     init_mock_device_gfx11_7(device);
-    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
-            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16][VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16] &=
-            ~(1u << VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT32);
+    drop_multiply(&device->device_info.cooperative_matrix_caps, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16,
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT32);
     check_bool("no F16 into F32 multiply keeps the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
 
     /* Fp16 into Fp16 is a row of the table, and this engine cannot emulate it. */
     init_mock_device_gfx11_7(device);
-    device->device_info.cooperative_matrix_caps.subgroup[VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32]
-            .mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16][VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16] &=
-            ~(1u << VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16);
+    drop_multiply(&device->device_info.cooperative_matrix_caps, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16,
+            VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16, VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16);
     check_bool("no F16 into F16 multiply refuses the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
 
@@ -1145,6 +1354,7 @@ int main(int argc, char **argv)
     test_layout_constants_mirror_the_idl();
     test_destination_layout();
     test_tier_per_ip();
+    test_tier_matrix_shapes();
     test_feature_support();
     test_conversion_destination_info();
     test_coopmat_maintenance1_option();
