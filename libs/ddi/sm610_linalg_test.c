@@ -844,6 +844,22 @@ static void test_wmma_gate_clear_list(void)
     check_bool("a device with native FP8 passes the gate", apply_wmma_gate(device), true);
     check_every_cooperative_matrix_feature("a passing device keeps", device, true);
 
+    /* The extension taken away before the gate runs, which is what VKD3D_DISABLE_EXTENSIONS does: the
+     * cooperative matrix features are never chained into the query, so cooperativeMatrix reads false,
+     * while the bfloat16 and float8 extensions are chained on their own and keep their cooperative
+     * matrix bits. Those bits must go as well. A device that asks for a bfloat16 or float8 cooperative
+     * matrix without VK_KHR_cooperative_matrix beside it is the same fault the refusal path closed.
+     * The capability cache is filled with a profile that would pass, so that the only reason the gate
+     * refuses is the missing extension. */
+    memset(device, 0, sizeof(*device));
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+    profile_wmma_with_fp8(&device->device_info.cooperative_matrix_caps, true);
+    set_every_cooperative_matrix_feature(device);
+    device->device_info.cooperative_matrix_features.cooperativeMatrix = VK_FALSE;
+    device->vk_info.KHR_cooperative_matrix = false;
+    check_bool("a device without the extension fails the gate", apply_wmma_gate(device), false);
+    check_every_cooperative_matrix_feature("a device without the extension clears", device, false);
+
     vkd3d_free(device);
 }
 

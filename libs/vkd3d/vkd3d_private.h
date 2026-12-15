@@ -6511,37 +6511,18 @@ struct vkd3d_physical_device_info
     struct vkd3d_cooperative_matrix_caps cooperative_matrix_caps;
 };
 
-/* The FSR4 / AGS WMMA gate, as the device applies it: a device that misses the minimum keeps no
- * cooperative matrix feature and no cooperative matrix extension, so everything after the gate, HLSL
- * Linear Algebra included, sees a device without cooperative matrix at all.
+/* Everything a device without cooperative matrix must not keep.
  *
- * The decision and the list it clears are here, and not inside device.c, because the host test must
- * apply the same list. A second copy of the list in the test would keep passing after the list in the
- * device changed.
+ * The list is here, and not inside device.c, because the host test must apply the same list. A second
+ * copy of the list in the test would keep passing after the list in the device changed.
  *
- * Returns whether the device keeps cooperative matrix. */
-static inline bool vkd3d_physical_device_info_apply_wmma_gate(struct vkd3d_physical_device_info *info,
-        struct vkd3d_vulkan_info *vulkan_info)
+ * It runs for both reasons a device ends up without cooperative matrix: the gate refused it, and the
+ * extension was never there. Both leave the same hazard, because the bfloat16 and float8 extensions are
+ * queried on their own and carry cooperative matrix bits of their own: a device must not ask for a
+ * bfloat16 or float8 cooperative matrix without VK_KHR_cooperative_matrix beside it. */
+static inline void vkd3d_physical_device_info_clear_cooperative_matrix(
+        struct vkd3d_physical_device_info *info, struct vkd3d_vulkan_info *vulkan_info)
 {
-    bool undeclared_8bit_accumulator;
-
-    if (!info->cooperative_matrix_features.cooperativeMatrix)
-        return false;
-
-    if (vkd3d_cooperative_matrix_supports_fsr4_minimum(&info->cooperative_matrix_caps,
-            info->shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE,
-            info->vulkan_1_2_properties.driverID, &undeclared_8bit_accumulator))
-    {
-        if (undeclared_8bit_accumulator)
-        {
-            WARN("8-bit Accumulator type not exposed, but assuming it works anyway. "
-                 "This is required for FSR4 and happens to work in practice on AMD GPUs.\n");
-        }
-
-        return true;
-    }
-
-    WARN("Missing sufficient features to expose WMMA.\n");
     info->cooperative_matrix_features.cooperativeMatrix = VK_FALSE;
     info->cooperative_matrix_features.cooperativeMatrixRobustBufferAccess = VK_FALSE;
     info->shader_float8_features.shaderFloat8 = VK_FALSE;
@@ -6566,7 +6547,41 @@ static inline bool vkd3d_physical_device_info_apply_wmma_gate(struct vkd3d_physi
     vulkan_info->EXT_shader_float8 = false;
     vulkan_info->NV_cooperative_matrix2 = false;
     vulkan_info->EXT_cooperative_matrix_maintenance1 = false;
+}
 
+/* The FSR4 / AGS WMMA gate, as the device applies it: a device that misses the minimum keeps no
+ * cooperative matrix feature and no cooperative matrix extension, so everything after the gate, HLSL
+ * Linear Algebra included, sees a device without cooperative matrix at all.
+ *
+ * Returns whether the device keeps cooperative matrix. */
+static inline bool vkd3d_physical_device_info_apply_wmma_gate(struct vkd3d_physical_device_info *info,
+        struct vkd3d_vulkan_info *vulkan_info)
+{
+    bool undeclared_8bit_accumulator;
+
+    /* No cooperative matrix was reported at all, which is also what disabling the extension looks like
+     * from here. The dependent bits of the other extensions still have to go. */
+    if (!info->cooperative_matrix_features.cooperativeMatrix)
+    {
+        vkd3d_physical_device_info_clear_cooperative_matrix(info, vulkan_info);
+        return false;
+    }
+
+    if (vkd3d_cooperative_matrix_supports_fsr4_minimum(&info->cooperative_matrix_caps,
+            info->shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE,
+            info->vulkan_1_2_properties.driverID, &undeclared_8bit_accumulator))
+    {
+        if (undeclared_8bit_accumulator)
+        {
+            WARN("8-bit Accumulator type not exposed, but assuming it works anyway. "
+                 "This is required for FSR4 and happens to work in practice on AMD GPUs.\n");
+        }
+
+        return true;
+    }
+
+    WARN("Missing sufficient features to expose WMMA.\n");
+    vkd3d_physical_device_info_clear_cooperative_matrix(info, vulkan_info);
     return false;
 }
 
