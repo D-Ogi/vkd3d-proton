@@ -963,6 +963,20 @@ static void test_feature_support(void)
             D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
     check_uint("feature 78 rejects operation 6", (uint32_t)hr, (uint32_t)E_INVALIDARG);
 
+    /* The operation type is a C enum, which the Microsoft ABI makes a signed int. A value with the top
+     * bit set must be refused, not read as a negative number below the first operation. */
+    memset(&support, 0, sizeof(support));
+    support.OperationType = (D3D12_LINEAR_ALGEBRA_OPERATION_TYPE)0xffffffffu;
+    hr = d3d12_device_check_feature_support(device,
+            D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+    check_uint("feature 78 rejects operation 0xffffffff", (uint32_t)hr, (uint32_t)E_INVALIDARG);
+
+    memset(&support, 0, sizeof(support));
+    support.OperationType = (D3D12_LINEAR_ALGEBRA_OPERATION_TYPE)0x80000000u;
+    hr = d3d12_device_check_feature_support(device,
+            D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+    check_uint("feature 78 rejects operation 0x80000000", (uint32_t)hr, (uint32_t)E_INVALIDARG);
+
     memset(&support, 0, sizeof(support));
     hr = d3d12_device_check_feature_support(device,
             D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support) - 1);
@@ -985,6 +999,14 @@ static void test_feature_support(void)
     hr = d3d12_device_check_feature_support(device,
             D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
     check_uint("feature 80 rejects operation 6", (uint32_t)hr, (uint32_t)E_INVALIDARG);
+
+    memset(&enumeration, 0, sizeof(enumeration));
+    enumeration.OperationType = (D3D12_LINEAR_ALGEBRA_OPERATION_TYPE)0xffffffffu;
+    enumeration.NumEntries = 123;
+    hr = d3d12_device_check_feature_support(device,
+            D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+    check_uint("feature 80 rejects operation 0xffffffff", (uint32_t)hr, (uint32_t)E_INVALIDARG);
+    check_uint("  and writes no count", enumeration.NumEntries, 123);
 
     memset(&enumeration, 0, sizeof(enumeration));
     hr = d3d12_device_check_feature_support(device,

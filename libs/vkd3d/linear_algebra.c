@@ -114,9 +114,12 @@ void d3d12_device_caps_init_feature_linear_algebra_support(struct d3d12_device *
             d3d12_device_determine_linear_algebra_tier(device);
 }
 
+/* The enum is signed, and the caller fills the field. A signed compare accepts every negative value,
+ * so the compare is unsigned: a negative value becomes a large unsigned one and is refused with the
+ * values above the last operation. */
 static bool d3d12_linear_algebra_operation_type_is_valid(D3D12_LINEAR_ALGEBRA_OPERATION_TYPE type)
 {
-    return type <= D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_ATOMIC_ACCUMULATE_STORE;
+    return (uint32_t)type <= (uint32_t)D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_ATOMIC_ACCUMULATE_STORE;
 }
 
 /* D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT (78). The caller names an operation and fills
