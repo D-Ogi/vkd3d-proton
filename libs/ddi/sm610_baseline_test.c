@@ -816,10 +816,10 @@ int main(void)
 
     if (failures)
     {
-        fprintf(stderr, "FAIL: sm610_m2a_test (%u/%u failed)\n", failures, checks);
+        fprintf(stderr, "FAIL: sm610_baseline_test (%u/%u failed)\n", failures, checks);
         return 1;
     }
 
-    printf("PASS: sm610_m2a_test (%u checks, 0 failures)\n", checks);
+    printf("PASS: sm610_baseline_test (%u checks, 0 failures)\n", checks);
     return 0;
 }

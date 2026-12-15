@@ -129,12 +129,12 @@ test('ddi-batch18-planar-surface', amdgpu_wddm_vkd3d_batch18_planar_surface_test
 
 # Shader Model 6.10 baseline and Agility SDK 1.621 caps, BLAS position fetch, DebugBreak, and
 # GroupSharedLimit validation; no GPU.
-amdgpu_wddm_vkd3d_sm610_m2a_test = executable('amdgpu_wddm_vkd3d_sm610_m2a_test',
-  'sm610_m2a_test.c', vkd3d_build, vkd3d_version,
+amdgpu_wddm_vkd3d_sm610_baseline_test = executable('amdgpu_wddm_vkd3d_sm610_baseline_test',
+  'sm610_baseline_test.c', vkd3d_build, vkd3d_version,
   include_directories : vkd3d_private_includes,
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
-test('ddi-sm610-m2a', amdgpu_wddm_vkd3d_sm610_m2a_test, timeout : 30)
+test('ddi-sm610-baseline', amdgpu_wddm_vkd3d_sm610_baseline_test, timeout : 30)
 
 # HLSL Linear Algebra: the cooperative matrix capability cache that the tier decision and the
 # FSR4 / AGS WMMA gate read, the retail 1.621 Linear Algebra IDL contract, the per-IP tier decision,
