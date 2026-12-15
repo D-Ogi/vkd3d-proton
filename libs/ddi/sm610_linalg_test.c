@@ -996,13 +996,14 @@ static void test_tier_matrix_shapes(void)
     check_bool("8-bit rows at 8x8x8 carry the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
 
-    /* A shape that is not square. Every component divides 32, so the engine can form the matrix. */
+    /* A shape that is not square. Every component divides 32, so the engine will be able to form the
+     * matrix out of it. */
     init_mock_device_8bit_integer_shape(device, 32, 16, 32);
     check_bool("8-bit rows at 32x16x32 carry the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), true);
 
-    /* Larger than the guaranteed shape in one dimension: the engine cannot form a matrix out of it, and
-     * a conformant implementation reports a smaller shape as well. */
+    /* Larger than the guaranteed shape in one dimension: no matrix of the guaranteed shape can be
+     * formed out of it, and a conformant implementation reports a smaller shape as well. */
     init_mock_device_8bit_integer_shape(device, 32, 64, 32);
     check_bool("8-bit rows at 32x64x32 refuse the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), false);

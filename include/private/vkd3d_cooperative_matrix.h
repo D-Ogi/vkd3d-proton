@@ -48,8 +48,9 @@ enum vkd3d_cooperative_matrix_use_flag
     VKD3D_COOPERATIVE_MATRIX_USE_FLAG_RESULT = 0x8u,
 };
 
-/* The square tile shapes the engine forms a matrix in. One per shape the HLSL Linear Algebra
- * specification guarantees under Native Matrix Dimensions: an implementation reports at least one
+/* The square tile shapes the engine forms a matrix in. One per shape that
+ * D3D12LinearAlgebraRuntimeFeatureSupport, the DirectX-Specs runtime document, guarantees under
+ * Native Matrix Dimensions: an implementation reports at least one
  * shape whose every component is 16 or less for a type of 16 bits or more, and 32 elements or less for
  * a type narrower than 16 bits. Each component of a reported shape is a power of two, so a reported
  * shape divides the guaranteed shape of its type in every dimension, and an application matrix of that
@@ -147,10 +148,10 @@ struct vkd3d_cooperative_matrix_subgroup_caps
      * goes with that gate's own capability input. Every other consumer reads mul below. */
     uint32_t mul_16x16x16[VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT][VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT];
     /* Bit (1u << t) of mul[s][a][b] means: the implementation reports a subgroup-scope multiply with
-     * those three component types whose every component divides the size of shape s, so the engine can
-     * form a matrix of shape s out of it. A shape that divides 16 also divides 32, so a multiply
-     * recorded at VKD3D_COOPERATIVE_MATRIX_SHAPE_16 is recorded at SHAPE_32 as well, and one lookup at
-     * the shape the multiply is guaranteed at answers the question. */
+     * those three component types whose every component divides the size of shape s, so the engine
+     * will be able to form a matrix of shape s out of it. A shape that divides 16 also divides 32, so
+     * a multiply recorded at VKD3D_COOPERATIVE_MATRIX_SHAPE_16 is recorded at SHAPE_32 as well, and one
+     * lookup at the shape the multiply is guaranteed at answers the question. */
     uint32_t mul[VKD3D_COOPERATIVE_MATRIX_SHAPE_COUNT][VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT]
             [VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT];
     /* Per component type, the vkd3d_cooperative_matrix_use_flag bits seen in a matrix of ANY shape and
