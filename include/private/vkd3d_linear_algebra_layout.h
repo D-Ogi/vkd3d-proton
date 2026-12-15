@@ -86,8 +86,8 @@ static inline bool vkd3d_linear_algebra_matrix_layout_has_caller_stride(uint32_t
 }
 
 /* How many elements one stride spans: a row holds NumColumns elements, a column holds NumRows. The two
- * optimal layouts are the engine's own, and it lays them out by row, so a conversion shader writes one
- * row per workgroup whichever of the three it targets. */
+ * optimal layouts are the engine's own, and it lays them out by row, so a conversion shader will write
+ * one row per workgroup whichever of the three it targets. */
 static inline uint32_t vkd3d_linear_algebra_matrix_elements_per_stride(uint32_t layout,
         uint32_t num_rows, uint32_t num_columns)
 {

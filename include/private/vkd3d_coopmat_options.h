@@ -3,8 +3,9 @@
  * Which cooperative matrix options the shader translator is given.
  *
  * The engine hands dxil-spirv one option per capability the target Vulkan device has. An option the
- * converter does not know is a compile failure, so the engine asks for an option only when a shader
- * can use it. The decision is pure, and lives here so that a test can cover it.
+ * converter does not know is a compile failure, so the engine asks for an option only when the target
+ * extensions of the device carry the capability. The decision is per device, not per shader. It is
+ * pure, and lives here so that a test can cover it.
  */
 
 #ifndef __VKD3D_COOPMAT_OPTIONS_H

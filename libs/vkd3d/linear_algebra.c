@@ -120,9 +120,9 @@ void d3d12_device_caps_init_feature_linear_algebra_support(struct d3d12_device *
             d3d12_device_determine_linear_algebra_tier(device);
 }
 
-/* The enum is signed, and the caller fills the field. A signed compare accepts every negative value,
- * so the compare is unsigned: a negative value becomes a large unsigned one and is refused with the
- * values above the last operation. */
+/* The enum can be signed (it is in the MSVC ABI), and the caller fills the field. A signed compare
+ * accepts every negative value, so the compare is unsigned: a negative value becomes a large unsigned
+ * one and is refused with the values above the last operation. */
 static bool d3d12_linear_algebra_operation_type_is_valid(D3D12_LINEAR_ALGEBRA_OPERATION_TYPE type)
 {
     return (uint32_t)type <= (uint32_t)D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_ATOMIC_ACCUMULATE_STORE;
@@ -212,7 +212,7 @@ HRESULT d3d12_device_check_linear_algebra_operation_enumeration(struct d3d12_dev
  * is not in this tree, so the host test is the only caller for now.
  *
  * DestSize is the only field written: everything else describes the destination the caller wants. A
- * description this engine cannot lay out leaves DestSize zero, which no conversion accepts.
+ * description this engine cannot lay out leaves DestSize zero, which a conversion will refuse.
  *
  * The rule itself is in vkd3d_linear_algebra_layout.h, so that a conversion can write exactly what this
  * reports. */

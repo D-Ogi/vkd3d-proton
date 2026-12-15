@@ -1046,11 +1046,11 @@ static void test_tier_per_ip(void)
      * so. Fp16 into Fp32 is in no row of the table and is not required.
      *
      * These checks are of the predicate alone. The FSR4 / AGS WMMA gate runs before it and demands Fp16
-     * by Fp16 into Fp32 of its own, and clears the whole cache when a device does not serve it. An
-     * implementation without that multiply is therefore still refused by the engine, through the gate,
-     * and the Fp16 into Fp32 check below describes what this predicate answers once the gate is split
-     * from the capability cache. The two 8-bit rows have no such second gate: the official build asks
-     * the gate for an E4M3 multiply, not for an 8-bit integer one. */
+     * by Fp16 into Fp32 of its own, and clears the cooperative matrix features when a device does not
+     * serve it. An implementation without that multiply is therefore still refused by the engine,
+     * through the gate, and the Fp16 into Fp32 check below describes what this predicate answers once
+     * the gate is split from the cache. The two 8-bit rows have no such second gate: the official
+     * build asks the gate for an E4M3 multiply, not for an 8-bit integer one. */
     init_mock_device_gfx11_7(device);
     drop_multiply(&device->device_info.cooperative_matrix_caps, VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8,
             VKD3D_COOPERATIVE_MATRIX_COMPONENT_UINT8, VKD3D_COOPERATIVE_MATRIX_COMPONENT_SINT32);
@@ -1318,7 +1318,7 @@ static void test_conversion_destination_info(void)
  * This is not a behavioural test of the call site. The converter in this tree accepts the option
  * whether or not anything asked for it, so no host test can see the difference until the option is
  * removed upstream, and the option set the engine builds is visible at no seam a test can reach. The
- * test pins the rule; the report says what it does not pin. */
+ * test pins the rule. It does not pin the call site in libs/vkd3d-shader/dxil.c. */
 static void test_coopmat_maintenance1_option(void)
 {
     static const char *const names[16] = {
