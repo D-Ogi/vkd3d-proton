@@ -74,6 +74,16 @@ static inline bool vkd3d_linear_algebra_matrix_layout_is_valid(uint32_t layout)
     return layout <= VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL;
 }
 
+/* Whether the caller names the stride of the destination. The Linear Algebra specification defines
+ * DestStride as the distance between two rows of a row major destination or two columns of a column
+ * major one, and documents no meaning for it in an optimal layout, where the implementation decides the
+ * arrangement. The specification's own conversion example passes zero for that reason. */
+static inline bool vkd3d_linear_algebra_matrix_layout_has_caller_stride(uint32_t layout)
+{
+    return layout == VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR ||
+            layout == VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_COLUMN_MAJOR;
+}
+
 /* How many elements one stride spans: a row holds NumColumns elements, a column holds NumRows. The two
  * optimal layouts are the engine's own, and it lays them out by row, so a conversion shader writes one
  * row per workgroup whichever of the three it targets. */
@@ -100,10 +110,14 @@ static inline uint32_t vkd3d_linear_algebra_matrix_minimum_stride(uint32_t layou
     return (bytes + VKD3D_LINEAR_ALGEBRA_MATRIX_ALIGNMENT - 1u) & ~(VKD3D_LINEAR_ALGEBRA_MATRIX_ALIGNMENT - 1u);
 }
 
-/* The destination a conversion needs. stride is in and out: zero asks for the layout's own stride, and
- * any other value is the caller's, which must be at least the minimum and a multiple of the alignment.
- * Returns false when the description does not describe a matrix this engine can write, and then writes
- * nothing. The caller turns that into its own refusal.
+/* The destination a conversion needs. Returns false when the description does not describe a matrix
+ * this engine can write, and then writes nothing. The caller turns that into its own refusal.
+ *
+ * stride is in and out, and what an input value means depends on the layout. A row major or column
+ * major destination has a stride the caller may choose: zero asks for the layout's own, and any other
+ * value must be at least the minimum and a multiple of the alignment. The two optimal layouts have no
+ * caller stride at all, because the implementation decides how it lays them out, so whatever the caller
+ * left in the field is replaced by the stride this engine uses.
  *
  * Overflow is refused rather than wrapped: a shape and a stride are both caller input, and
  * num_rows * stride can leave 32 bits. */
@@ -128,11 +142,18 @@ static inline bool vkd3d_linear_algebra_matrix_destination(uint32_t layout, uint
     if (!minimum_stride)
         return false;
 
-    chosen_stride = *stride ? *stride : minimum_stride;
-    if (chosen_stride < minimum_stride)
-        return false;
-    if (chosen_stride % VKD3D_LINEAR_ALGEBRA_MATRIX_ALIGNMENT)
-        return false;
+    if (vkd3d_linear_algebra_matrix_layout_has_caller_stride(layout))
+    {
+        chosen_stride = *stride ? *stride : minimum_stride;
+        if (chosen_stride < minimum_stride)
+            return false;
+        if (chosen_stride % VKD3D_LINEAR_ALGEBRA_MATRIX_ALIGNMENT)
+            return false;
+    }
+    else
+    {
+        chosen_stride = minimum_stride;
+    }
 
     stride_count = vkd3d_linear_algebra_matrix_stride_count(layout, num_rows, num_columns);
     if (stride_count > UINT32_MAX / chosen_stride)

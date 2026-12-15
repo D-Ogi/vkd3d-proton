@@ -518,6 +518,26 @@ static void test_destination_layout(void)
             VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL,
             VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT32, 2, 8, 0, true, 32, 64);
 
+    /* An optimal layout takes no stride from the caller. The specification documents DestStride for the
+     * two major layouts alone, and its own conversion example passes zero because an optimal layout is
+     * implementation dependent. So the implementation picks the stride whatever the caller left in the
+     * field, and no caller value is refused for that reason. */
+    check_destination("mul optimal ignores a wider caller stride",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_MUL_OPTIMAL, VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+            16, 16, 64, true, 32, 512);
+    check_destination("mul optimal ignores a caller stride below the minimum",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_MUL_OPTIMAL, VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+            16, 16, 16, true, 32, 512);
+    check_destination("mul optimal ignores a misaligned caller stride",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_MUL_OPTIMAL, VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
+            16, 16, 40, true, 32, 512);
+    check_destination("outer product optimal ignores a wider caller stride",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT32, 2, 8, 64, true, 32, 64);
+    check_destination("outer product optimal ignores a misaligned caller stride",
+            VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL,
+            VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT32, 2, 8, 24, true, 32, 64);
+
     /* A stride the caller gives is kept when it is at least the minimum and a multiple of 16. */
     check_destination("row major with a wider caller stride",
             VKD3D_LINEAR_ALGEBRA_MATRIX_LAYOUT_ROW_MAJOR, VKD3D_LINEAR_ALGEBRA_DATATYPE_FLOAT16,
