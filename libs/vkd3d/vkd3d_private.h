@@ -6511,6 +6511,62 @@ struct vkd3d_physical_device_info
     struct vkd3d_cooperative_matrix_caps cooperative_matrix_caps;
 };
 
+/* The FSR4 / AGS WMMA gate, as the device applies it: a device that misses the minimum keeps no
+ * cooperative matrix feature and no cooperative matrix extension, so everything after the gate, HLSL
+ * Linear Algebra included, sees a device without cooperative matrix at all.
+ *
+ * The decision and the list it clears are here, and not inside device.c, because the host test must
+ * apply the same list. A second copy of the list in the test would keep passing after the list in the
+ * device changed.
+ *
+ * Returns whether the device keeps cooperative matrix. */
+static inline bool vkd3d_physical_device_info_apply_wmma_gate(struct vkd3d_physical_device_info *info,
+        struct vkd3d_vulkan_info *vulkan_info)
+{
+    bool undeclared_8bit_accumulator;
+
+    if (!info->cooperative_matrix_features.cooperativeMatrix)
+        return false;
+
+    if (vkd3d_cooperative_matrix_supports_fsr4_minimum(&info->cooperative_matrix_caps,
+            info->shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE,
+            info->vulkan_1_2_properties.driverID, &undeclared_8bit_accumulator))
+    {
+        if (undeclared_8bit_accumulator)
+        {
+            WARN("8-bit Accumulator type not exposed, but assuming it works anyway. "
+                 "This is required for FSR4 and happens to work in practice on AMD GPUs.\n");
+        }
+
+        return true;
+    }
+
+    WARN("Missing sufficient features to expose WMMA.\n");
+    info->cooperative_matrix_features.cooperativeMatrix = VK_FALSE;
+    info->cooperative_matrix_features.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+    info->shader_float8_features.shaderFloat8 = VK_FALSE;
+    info->shader_float8_features.shaderFloat8CooperativeMatrix = VK_FALSE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixBlockLoads = VK_FALSE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixConversions = VK_FALSE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixFlexibleDimensions = VK_FALSE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixPerElementOperations = VK_FALSE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixReductions = VK_FALSE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixTensorAddressing = VK_FALSE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixWorkgroupScope = VK_FALSE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixConversions = VK_FALSE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixPerElementOperations = VK_FALSE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2 = VK_FALSE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixReductions = VK_FALSE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate = VK_FALSE;
+
+    vulkan_info->KHR_cooperative_matrix = false;
+    vulkan_info->EXT_shader_float8 = false;
+    vulkan_info->NV_cooperative_matrix2 = false;
+    vulkan_info->EXT_cooperative_matrix_maintenance1 = false;
+
+    return false;
+}
+
 struct d3d12_caps
 {
     D3D12_FEATURE_DATA_D3D12_OPTIONS options;

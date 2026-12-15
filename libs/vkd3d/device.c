@@ -2849,45 +2849,9 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
 
     vkd3d_init_cooperative_matrix_caps(device);
 
-    if (physical_device_info->cooperative_matrix_features.cooperativeMatrix)
-    {
-        bool undeclared_8bit_accumulator;
-
-        if (vkd3d_cooperative_matrix_supports_fsr4_minimum(&physical_device_info->cooperative_matrix_caps,
-                physical_device_info->shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE,
-                physical_device_info->vulkan_1_2_properties.driverID, &undeclared_8bit_accumulator))
-        {
-            if (undeclared_8bit_accumulator)
-            {
-                WARN("8-bit Accumulator type not exposed, but assuming it works anyway. "
-                     "This is required for FSR4 and happens to work in practice on AMD GPUs.\n");
-            }
-        }
-        else
-        {
-            WARN("Missing sufficient features to expose WMMA.\n");
-            physical_device_info->cooperative_matrix_features.cooperativeMatrix = VK_FALSE;
-            physical_device_info->cooperative_matrix_features.cooperativeMatrixRobustBufferAccess = VK_FALSE;
-            physical_device_info->shader_float8_features.shaderFloat8 = VK_FALSE;
-            physical_device_info->shader_float8_features.shaderFloat8CooperativeMatrix = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixBlockLoads = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixConversions = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixFlexibleDimensions = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixPerElementOperations = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixReductions = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixTensorAddressing = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixWorkgroupScope = VK_FALSE;
-            physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixConversions = VK_FALSE;
-            physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixPerElementOperations = VK_FALSE;
-            physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2 = VK_FALSE;
-            physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixReductions = VK_FALSE;
-            physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate = VK_FALSE;
-            vulkan_info->KHR_cooperative_matrix = false;
-            vulkan_info->EXT_shader_float8 = false;
-            vulkan_info->NV_cooperative_matrix2 = false;
-            vulkan_info->EXT_cooperative_matrix_maintenance1 = false;
-        }
-    }
+    /* The gate and the list it clears are in vkd3d_private.h, so that the host test applies the same
+     * list this device applies. */
+    vkd3d_physical_device_info_apply_wmma_gate(physical_device_info, vulkan_info);
 
     if (physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixConversions)
         vulkan_info->NV_cooperative_matrix2 = false;

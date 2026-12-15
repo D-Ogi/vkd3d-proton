@@ -690,29 +690,126 @@ static void test_layout_constants_mirror_the_idl(void)
             D3D12_LINEAR_ALGEBRA_MATRIX_LAYOUT_OUTER_PRODUCT_OPTIMAL);
 }
 
-/* The FSR4 / AGS WMMA gate as vkd3d_init_device_caps() applies it: a device that misses the minimum
- * loses every cooperative matrix feature bit, so anything downstream of the gate sees a device without
- * cooperative matrix at all. The tier predicate reads those post-gate bits, which is why the profiles
- * below must pass through this and not set the bits directly. */
-static void apply_wmma_gate(struct d3d12_device *device)
+/* The FSR4 / AGS WMMA gate, exactly as vkd3d_init_device_caps() applies it: the same function, not a
+ * copy of its list. A device that misses the minimum loses every cooperative matrix feature bit, so
+ * anything after the gate sees a device without cooperative matrix at all. The tier predicate reads
+ * those post-gate bits, which is why the profiles below must pass through this and not set the bits
+ * directly. */
+static bool apply_wmma_gate(struct d3d12_device *device)
+{
+    return vkd3d_physical_device_info_apply_wmma_gate(&device->device_info, &device->vk_info);
+}
+
+/* Every cooperative matrix feature bit and extension flag the gate decides over, set at once. The
+ * capabilities are not touched: the caller fills them with a profile that passes or fails the gate. */
+static void set_every_cooperative_matrix_feature(struct d3d12_device *device)
 {
     struct vkd3d_physical_device_info *info = &device->device_info;
-    bool undeclared_8bit_accumulator;
 
-    if (!info->cooperative_matrix_features.cooperativeMatrix)
+    info->cooperative_matrix_features.cooperativeMatrix = VK_TRUE;
+    info->cooperative_matrix_features.cooperativeMatrixRobustBufferAccess = VK_TRUE;
+    info->shader_float8_features.shaderFloat8 = VK_TRUE;
+    info->shader_float8_features.shaderFloat8CooperativeMatrix = VK_TRUE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixBlockLoads = VK_TRUE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixConversions = VK_TRUE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixFlexibleDimensions = VK_TRUE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixPerElementOperations = VK_TRUE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixReductions = VK_TRUE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixTensorAddressing = VK_TRUE;
+    info->cooperative_matrix2_features_nv.cooperativeMatrixWorkgroupScope = VK_TRUE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixConversions = VK_TRUE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixPerElementOperations = VK_TRUE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2 = VK_TRUE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixReductions = VK_TRUE;
+    info->cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate = VK_TRUE;
+    device->vk_info.KHR_cooperative_matrix = true;
+    device->vk_info.EXT_shader_float8 = true;
+    device->vk_info.NV_cooperative_matrix2 = true;
+    device->vk_info.EXT_cooperative_matrix_maintenance1 = true;
+}
+
+/* Each field the gate decides over, by name. One call per verdict: after a refusal every field is
+ * false, after a pass every field keeps the value the device reported. A field dropped from the
+ * engine's list fails here under its own name. */
+static void check_every_cooperative_matrix_feature(const char *verdict, const struct d3d12_device *device,
+        bool expected)
+{
+    const struct vkd3d_physical_device_info *info = &device->device_info;
+    char name[160];
+
+#define CHECK_FEATURE(text, value) \
+    do { \
+        snprintf(name, sizeof(name), "%s %s", verdict, (text)); \
+        check_bool(name, (value) != 0, expected); \
+    } while (0)
+
+    CHECK_FEATURE("cooperativeMatrix", info->cooperative_matrix_features.cooperativeMatrix);
+    CHECK_FEATURE("cooperativeMatrixRobustBufferAccess",
+            info->cooperative_matrix_features.cooperativeMatrixRobustBufferAccess);
+    CHECK_FEATURE("shaderFloat8", info->shader_float8_features.shaderFloat8);
+    CHECK_FEATURE("shaderFloat8CooperativeMatrix", info->shader_float8_features.shaderFloat8CooperativeMatrix);
+    CHECK_FEATURE("NV cooperativeMatrixBlockLoads",
+            info->cooperative_matrix2_features_nv.cooperativeMatrixBlockLoads);
+    CHECK_FEATURE("NV cooperativeMatrixConversions",
+            info->cooperative_matrix2_features_nv.cooperativeMatrixConversions);
+    CHECK_FEATURE("NV cooperativeMatrixFlexibleDimensions",
+            info->cooperative_matrix2_features_nv.cooperativeMatrixFlexibleDimensions);
+    CHECK_FEATURE("NV cooperativeMatrixPerElementOperations",
+            info->cooperative_matrix2_features_nv.cooperativeMatrixPerElementOperations);
+    CHECK_FEATURE("NV cooperativeMatrixReductions",
+            info->cooperative_matrix2_features_nv.cooperativeMatrixReductions);
+    CHECK_FEATURE("NV cooperativeMatrixTensorAddressing",
+            info->cooperative_matrix2_features_nv.cooperativeMatrixTensorAddressing);
+    CHECK_FEATURE("NV cooperativeMatrixWorkgroupScope",
+            info->cooperative_matrix2_features_nv.cooperativeMatrixWorkgroupScope);
+    CHECK_FEATURE("maintenance1 cooperativeMatrixConversions",
+            info->cooperative_matrix_maintenance1_features.cooperativeMatrixConversions);
+    CHECK_FEATURE("maintenance1 cooperativeMatrixPerElementOperations",
+            info->cooperative_matrix_maintenance1_features.cooperativeMatrixPerElementOperations);
+    CHECK_FEATURE("maintenance1 cooperativeMatrixProperties2",
+            info->cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2);
+    CHECK_FEATURE("maintenance1 cooperativeMatrixReductions",
+            info->cooperative_matrix_maintenance1_features.cooperativeMatrixReductions);
+    CHECK_FEATURE("maintenance1 cooperativeMatrixGetCoordinate",
+            info->cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate);
+
+    CHECK_FEATURE("KHR_cooperative_matrix", device->vk_info.KHR_cooperative_matrix);
+    CHECK_FEATURE("EXT_shader_float8", device->vk_info.EXT_shader_float8);
+    CHECK_FEATURE("NV_cooperative_matrix2", device->vk_info.NV_cooperative_matrix2);
+    CHECK_FEATURE("EXT_cooperative_matrix_maintenance1",
+            device->vk_info.EXT_cooperative_matrix_maintenance1);
+
+#undef CHECK_FEATURE
+}
+
+/* The gate's effect on a device, which is what every consumer after it reads. A part that fails the
+ * gate must keep no cooperative matrix feature and no cooperative matrix extension: a bit left on
+ * would reach vkCreateDevice without VK_KHR_cooperative_matrix beside it. */
+static void test_wmma_gate_clear_list(void)
+{
+    struct d3d12_device *device;
+
+    if (!(device = vkd3d_calloc(1, sizeof(*device))))
+    {
+        check_bool("allocate the mock device", false, true);
         return;
+    }
 
-    if (vkd3d_cooperative_matrix_supports_fsr4_minimum(&info->cooperative_matrix_caps,
-            info->shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE,
-            info->vulkan_1_2_properties.driverID, &undeclared_8bit_accumulator))
-        return;
+    /* Cooperative matrix declared, nothing in the capability cache: the gate refuses the device. */
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+    set_every_cooperative_matrix_feature(device);
+    check_bool("a device with no capability entry fails the gate", apply_wmma_gate(device), false);
+    check_every_cooperative_matrix_feature("a refused device clears", device, false);
 
-    info->cooperative_matrix_features.cooperativeMatrix = VK_FALSE;
-    info->shader_float8_features.shaderFloat8 = VK_FALSE;
-    info->shader_float8_features.shaderFloat8CooperativeMatrix = VK_FALSE;
-    info->cooperative_matrix_maintenance1_features.cooperativeMatrixConversions = VK_FALSE;
-    info->cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2 = VK_FALSE;
-    info->cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate = VK_FALSE;
+    /* The same bits on a part that meets the minimum: the gate keeps every one of them. */
+    memset(device, 0, sizeof(*device));
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+    profile_wmma_with_fp8(&device->device_info.cooperative_matrix_caps, true);
+    set_every_cooperative_matrix_feature(device);
+    check_bool("a device with native FP8 passes the gate", apply_wmma_gate(device), true);
+    check_every_cooperative_matrix_feature("a passing device keeps", device, true);
+
+    vkd3d_free(device);
 }
 
 /* A synthetic per-IP profile: only the fields the tier reads. No PCI id and no device name is ever
@@ -1350,6 +1447,7 @@ int main(int argc, char **argv)
     test_entry_normalisation();
     test_cache_recording();
     test_fsr4_gate();
+    test_wmma_gate_clear_list();
     test_idl_contract();
     test_layout_constants_mirror_the_idl();
     test_destination_layout();
