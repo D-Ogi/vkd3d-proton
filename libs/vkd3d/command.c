@@ -8136,6 +8136,7 @@ static void d3d12_command_list_reset_api_state(struct d3d12_command_list *list,
     unsigned int i;
 
     list->index_buffer.dxgi_format = DXGI_FORMAT_UNKNOWN;
+    list->index_buffer.vk_type = VK_INDEX_TYPE_UINT16;
 
     list->is_inside_render_pass = false;
     list->render_pass_flags = 0;
@@ -9999,6 +10000,66 @@ static void d3d12_command_list_track_bound_dsv_sample_locations(struct d3d12_com
     }
 }
 
+static bool d3d12_command_list_has_primitive_restart_index(const struct d3d12_command_list *list)
+{
+    return list->device->device_info.primitive_restart_index_features.primitiveRestartIndex &&
+            list->device->vk_procs.vkCmdSetPrimitiveRestartIndexEXT != NULL;
+}
+
+static VkBool32 d3d12_command_list_resolve_primitive_restart(const struct d3d12_command_list *list,
+        uint32_t *restart_index, bool *emit_restart_index)
+{
+    const struct vkd3d_dynamic_state *dyn_state = &list->dynamic_state;
+    bool has_ib = list->index_buffer.buffer != VK_NULL_HANDLE;
+    VkIndexType index_type = list->index_buffer.vk_type;
+    bool has_ext = d3d12_command_list_has_primitive_restart_index(list);
+
+    *restart_index = 0xffffffffu;
+    *emit_restart_index = false;
+
+    if (!vk_primitive_topology_supports_restart(dyn_state->vk_primitive_topology))
+        return VK_FALSE;
+
+    switch (dyn_state->index_buffer_strip_cut_value)
+    {
+        case D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED:
+            return VK_FALSE;
+
+        case D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF:
+            if (!has_ib || index_type == VK_INDEX_TYPE_UINT16)
+            {
+                *restart_index = 0xffffu;
+                *emit_restart_index = has_ext;
+                return VK_TRUE;
+            }
+            if (index_type == VK_INDEX_TYPE_UINT32)
+            {
+                if (has_ext)
+                {
+                    *restart_index = 0xffffu;
+                    *emit_restart_index = true;
+                    return VK_TRUE;
+                }
+                FIXME_ONCE("Strip cut value 0xffff with R32_UINT requires VK_EXT_primitive_restart_index.\n");
+                return VK_FALSE;
+            }
+            return VK_FALSE;
+
+        case D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF:
+            if (!has_ib || index_type == VK_INDEX_TYPE_UINT32)
+            {
+                *restart_index = 0xffffffffu;
+                *emit_restart_index = has_ext;
+                return VK_TRUE;
+            }
+            /* 0xffffffff cannot occur in 16-bit indices; disable restart so Vulkan does not cut at 0xffff. */
+            return VK_FALSE;
+
+        default:
+            return VK_FALSE;
+    }
+}
+
 static void d3d12_command_list_update_dynamic_state(struct d3d12_command_list *list)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
@@ -10183,9 +10244,14 @@ static void d3d12_command_list_update_dynamic_state(struct d3d12_command_list *l
 
     if (dyn_state->dirty_flags & VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART)
     {
-        VK_CALL(vkCmdSetPrimitiveRestartEnable(list->cmd.vk_command_buffer,
-                dyn_state->index_buffer_strip_cut_value != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED &&
-                vk_primitive_topology_supports_restart(dyn_state->vk_primitive_topology)));
+        uint32_t restart_index;
+        bool emit_restart_index;
+        VkBool32 restart_enable = d3d12_command_list_resolve_primitive_restart(list,
+                &restart_index, &emit_restart_index);
+
+        VK_CALL(vkCmdSetPrimitiveRestartEnable(list->cmd.vk_command_buffer, restart_enable));
+        if (restart_enable && emit_restart_index)
+            VK_CALL(vkCmdSetPrimitiveRestartIndexEXT(list->cmd.vk_command_buffer, restart_index));
     }
 
     if (dyn_state->dirty_flags & VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE)
@@ -10686,30 +10752,13 @@ static bool d3d12_command_list_begin_render_pass(struct d3d12_command_list *list
 
 static void d3d12_command_list_check_index_buffer_strip_cut_value(struct d3d12_command_list *list)
 {
-    struct d3d12_graphics_pipeline_state *graphics = &list->state->graphics;
     if (TRACE_ON())
     {
-        /* In Vulkan, the strip cut value is derived from the index buffer format. */
-        switch (graphics->index_buffer_strip_cut_value)
+        if (list->dynamic_state.index_buffer_strip_cut_value == D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF &&
+                list->index_buffer.dxgi_format == DXGI_FORMAT_R32_UINT &&
+                !d3d12_command_list_has_primitive_restart_index(list))
         {
-        case D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF:
-            if (list->index_buffer.dxgi_format != DXGI_FORMAT_R16_UINT)
-            {
-                TRACE("Strip cut value 0xffff is not supported with index buffer format %#x.\n",
-                      list->index_buffer.dxgi_format);
-            }
-            break;
-
-        case D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF:
-            if (list->index_buffer.dxgi_format != DXGI_FORMAT_R32_UINT)
-            {
-                TRACE("Strip cut value 0xffffffff is not supported with index buffer format %#x.\n",
-                      list->index_buffer.dxgi_format);
-            }
-            break;
-
-        default:
-            break;
+            TRACE("Strip cut value 0xffff with R32_UINT requires VK_EXT_primitive_restart_index.\n");
         }
     }
 }
@@ -11134,6 +11183,11 @@ static bool d3d12_command_list_update_index_buffer(struct d3d12_command_list *li
             VK_CALL(vkCmdBindIndexBuffer2KHR(list->cmd.vk_command_buffer, VK_NULL_HANDLE, 0, 0, VK_INDEX_TYPE_UINT16));
         }
         list->index_buffer.is_dirty = false;
+        /* Re-evaluate primitive restart state after every index buffer bind:
+         * VK_EXT_primitive_restart_index implementations reset the restart index to the
+         * index type default inside vkCmdBindIndexBuffer2KHR / vkCmdBindIndexBuffer3KHR,
+         * and changing the index type can toggle restart enablement for 16-bit vs 32-bit cut values. */
+        list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
     }
 
     return true;
@@ -18121,8 +18175,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
     if (!view || view->SizeInBytes == 0)
     {
         list->index_buffer.buffer = VK_NULL_HANDLE;
+        list->index_buffer.dxgi_format = DXGI_FORMAT_UNKNOWN;
+        list->index_buffer.vk_type = VK_INDEX_TYPE_UINT16;
         if (old_buffer != VK_NULL_HANDLE)
+        {
             list->index_buffer.is_dirty = true;
+            list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
+        }
         VKD3D_BREADCRUMB_AUX32(0);
         VKD3D_BREADCRUMB_COMMAND_STATE(IBO);
         return;
@@ -18171,7 +18230,10 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
     if (list->index_buffer.buffer != old_buffer || (list->index_buffer.buffer != VK_NULL_HANDLE &&
             (list->index_buffer.offset != old_offset || list->index_buffer.size != old_size ||
             list->index_buffer.vk_type != old_type)))
+    {
         list->index_buffer.is_dirty = true;
+        list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
+    }
 
     VKD3D_BREADCRUMB_AUX32(index_type == VK_INDEX_TYPE_UINT32 ? 32 : 16);
     VKD3D_BREADCRUMB_AUX64(view->BufferLocation);
@@ -21719,8 +21781,11 @@ static void d3d12_command_list_clear_signature_state(
             case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
                 /* Null IBO */
                 list->index_buffer.buffer = VK_NULL_HANDLE;
+                list->index_buffer.dxgi_format = DXGI_FORMAT_UNKNOWN;
+                list->index_buffer.vk_type = VK_INDEX_TYPE_UINT16;
                 list->index_buffer.is_dirty = true;
                 list->index_buffer.view_valid = false;
+                list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
                 break;
 
             case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
@@ -22097,10 +22162,12 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
 
     if (!require_ibo_update &&
             signature->desc.pArgumentDescs[signature->desc.NumArgumentDescs - 1].Type ==
-                    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED &&
-            !d3d12_command_list_update_index_buffer(list))
+                    D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)
     {
-        return;
+        if (!d3d12_command_list_update_index_buffer(list))
+            return;
+        if (list->dynamic_state.dirty_flags && signature->pipeline_type == VKD3D_PIPELINE_TYPE_GRAPHICS)
+            d3d12_command_list_update_dynamic_state(list);
     }
 
     if (!preprocess_va)

@@ -308,6 +308,9 @@ VK_DEVICE_EXT_PFN(vkCmdSetPatchControlPointsEXT)
 VK_DEVICE_EXT_PFN(vkCmdSetRasterizationSamplesEXT)
 VK_DEVICE_EXT_PFN(vkCmdSetSampleLocationsEnableEXT)
 
+/* VK_EXT_primitive_restart_index */
+VK_DEVICE_EXT_PFN(vkCmdSetPrimitiveRestartIndexEXT)
+
 /* VK_EXT_sample_locations */
 VK_DEVICE_EXT_PFN(vkCmdSetSampleLocationsEXT)
 

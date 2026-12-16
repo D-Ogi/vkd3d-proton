@@ -144,3 +144,11 @@ amdgpu_wddm_vkd3d_root_cost_test = executable('amdgpu_wddm_vkd3d_root_cost_test'
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-root-cost', amdgpu_wddm_vkd3d_root_cost_test, timeout : 30)
+
+# BD-572: Index buffer format vs strip cut value and VK_EXT_primitive_restart_index ordering; no GPU.
+amdgpu_wddm_vkd3d_strip_cut_test = executable('amdgpu_wddm_vkd3d_strip_cut_test',
+  'strip_cut_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-strip-cut', amdgpu_wddm_vkd3d_strip_cut_test, timeout : 30)

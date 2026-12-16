@@ -152,6 +152,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(EXT_SHADER_LONG_VECTOR, EXT_shader_long_vector),
     VK_EXTENSION(EXT_SHADER_ATOMIC_FLOAT, EXT_shader_atomic_float),
     VK_EXTENSION(EXT_COOPERATIVE_MATRIX_MAINTENANCE_1, EXT_cooperative_matrix_maintenance1),
+    VK_EXTENSION(EXT_PRIMITIVE_RESTART_INDEX, EXT_primitive_restart_index),
     /* AMD extensions */
     VK_EXTENSION(AMD_BUFFER_MARKER, AMD_buffer_marker),
     VK_EXTENSION(AMD_DEVICE_COHERENT_MEMORY, AMD_device_coherent_memory),
@@ -1928,6 +1929,13 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
         info->cooperative_matrix_maintenance1_features.sType =
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT;
         vk_prepend_struct(&info->features2, &info->cooperative_matrix_maintenance1_features);
+    }
+
+    if (vulkan_info->EXT_primitive_restart_index)
+    {
+        info->primitive_restart_index_features.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_RESTART_INDEX_FEATURES_EXT;
+        vk_prepend_struct(&info->features2, &info->primitive_restart_index_features);
     }
 
     VK_CALL(vkGetPhysicalDeviceFeatures2(device->vk_physical_device, &info->features2));

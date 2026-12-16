@@ -54,6 +54,23 @@
 #include <limits.h>
 #include <stdbool.h>
 
+#ifndef VK_EXT_primitive_restart_index
+#define VK_EXT_primitive_restart_index 1
+#define VK_EXT_PRIMITIVE_RESTART_INDEX_SPEC_VERSION 1
+#define VK_EXT_PRIMITIVE_RESTART_INDEX_EXTENSION_NAME "VK_EXT_primitive_restart_index"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_RESTART_INDEX_FEATURES_EXT ((VkStructureType)1000678000)
+
+typedef struct VkPhysicalDevicePrimitiveRestartIndexFeaturesEXT
+{
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 primitiveRestartIndex;
+} VkPhysicalDevicePrimitiveRestartIndexFeaturesEXT;
+
+typedef void (VKAPI_PTR *PFN_vkCmdSetPrimitiveRestartIndexEXT)(VkCommandBuffer commandBuffer,
+        uint32_t primitiveRestartIndex);
+#endif
+
 #define VK_CALL(f) (vk_procs->f)
 
 #define MAKE_MAGIC(a,b,c,d) (((uint32_t)a) | (((uint32_t)b) << 8) | (((uint32_t)c) << 16) | (((uint32_t)d) << 24))
@@ -212,6 +229,7 @@ struct vkd3d_vulkan_info
     bool EXT_shader_long_vector;
     bool EXT_shader_atomic_float;
     bool EXT_cooperative_matrix_maintenance1;
+    bool EXT_primitive_restart_index;
     /* AMD device extensions */
     bool AMD_buffer_marker;
     bool AMD_device_coherent_memory;
@@ -6503,6 +6521,7 @@ struct vkd3d_physical_device_info
     VkPhysicalDeviceRobustness2FeaturesEXT robustness2_features;
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT extended_dynamic_state2_features;
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT extended_dynamic_state3_features;
+    VkPhysicalDevicePrimitiveRestartIndexFeaturesEXT primitive_restart_index_features;
     VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_descriptor_features;
     VkPhysicalDeviceRayTracingPipelineFeaturesKHR ray_tracing_pipeline_features;
     VkPhysicalDeviceAccelerationStructureFeaturesKHR acceleration_structure_features;
