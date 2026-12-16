@@ -6497,12 +6497,56 @@ cleanup:
     return result;
 }
 
-static bool vkd3d_check_subresource_overlap(struct d3d12_resource *a, const VkImageSubresourceRange *a_subresources,
-        struct d3d12_resource *b, const VkImageSubresourceRange *b_subresources)
+static bool vkd3d_subresource_span_overlaps(uint32_t a_base, uint32_t a_count,
+        uint32_t b_base, uint32_t b_count)
+{
+    bool a_unbounded = a_count == VK_REMAINING_MIP_LEVELS;
+    bool b_unbounded = b_count == VK_REMAINING_MIP_LEVELS;
+
+    if (!a_count || !b_count)
+        return false;
+    if (!a_unbounded && (uint64_t)a_base + a_count <= b_base)
+        return false;
+    if (!b_unbounded && (uint64_t)b_base + b_count <= a_base)
+        return false;
+    return true;
+}
+
+static bool vkd3d_subresource_span_is_subset(uint32_t inner_base, uint32_t inner_count,
+        uint32_t outer_base, uint32_t outer_count)
+{
+    bool inner_unbounded = inner_count == VK_REMAINING_MIP_LEVELS;
+    bool outer_unbounded = outer_count == VK_REMAINING_MIP_LEVELS;
+
+    if (inner_base < outer_base)
+        return false;
+    if (outer_unbounded)
+        return true;
+    if (inner_unbounded)
+        return false;
+    return (uint64_t)inner_base + inner_count <= (uint64_t)outer_base + outer_count;
+}
+
+static bool vkd3d_subresource_ranges_overlap(const VkImageSubresourceRange *a,
+        const VkImageSubresourceRange *b)
+{
+    return (a->aspectMask & b->aspectMask) &&
+            vkd3d_subresource_span_overlaps(a->baseMipLevel, a->levelCount,
+                    b->baseMipLevel, b->levelCount) &&
+            vkd3d_subresource_span_overlaps(a->baseArrayLayer, a->layerCount,
+                    b->baseArrayLayer, b->layerCount);
+}
+
+static bool vkd3d_check_subresource_overlap(const struct d3d12_resource *a, const VkImageSubresourceRange *a_subresources,
+        const struct d3d12_resource *b, const VkImageSubresourceRange *b_subresources)
 {
     /* NULL resource means all resources */
     if (!a || !b)
+    {
+        if (a_subresources && b_subresources)
+            return vkd3d_subresource_ranges_overlap(a_subresources, b_subresources);
         return true;
+    }
 
     if (a != b)
     {
@@ -6526,11 +6570,7 @@ static bool vkd3d_check_subresource_overlap(struct d3d12_resource *a, const VkIm
     if (!a_subresources || !b_subresources)
         return true;
 
-    return (a_subresources->aspectMask & b_subresources->aspectMask) &&
-            (a_subresources->baseMipLevel + a_subresources->levelCount > b_subresources->baseMipLevel) &&
-            (a_subresources->baseMipLevel < b_subresources->baseMipLevel + b_subresources->levelCount) &&
-            (a_subresources->baseArrayLayer + a_subresources->layerCount > b_subresources->baseArrayLayer) &&
-            (a_subresources->baseArrayLayer < b_subresources->baseArrayLayer + b_subresources->layerCount);
+    return vkd3d_subresource_ranges_overlap(a_subresources, b_subresources);
 }
 
 static void d3d12_command_list_fuse_attachment_clear(struct d3d12_command_list *list,
@@ -6781,9 +6821,84 @@ static void d3d12_command_list_flush_discards(struct d3d12_command_list *list,
     list->deferred_discard_count = dst;
 }
 
-static void d3d12_command_list_flush_clears(struct d3d12_command_list *list,
+static void vkd3d_clear_aspects_to_src_sync(VkImageAspectFlags flushed_aspects,
+        VkPipelineStageFlags2 *src_stages, VkAccessFlags2 *src_access)
+{
+    if (flushed_aspects & VK_IMAGE_ASPECT_COLOR_BIT)
+    {
+        *src_stages |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        *src_access |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    }
+    if (flushed_aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+    {
+        *src_stages |= VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        *src_access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
+}
+
+static void d3d12_command_list_emit_flushed_clear_barrier(struct d3d12_command_list *list,
+        VkImageAspectFlags flushed_aspects,
+        VkPipelineStageFlags2 dst_stages, VkAccessFlags2 dst_access)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+    VkMemoryBarrier2 barrier;
+    VkDependencyInfo dep_info;
+
+    if (!flushed_aspects)
+        return;
+
+    assert(!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE));
+
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    vkd3d_clear_aspects_to_src_sync(flushed_aspects, &barrier.srcStageMask, &barrier.srcAccessMask);
+    barrier.dstStageMask = dst_stages;
+    barrier.dstAccessMask = dst_access;
+
+    memset(&dep_info, 0, sizeof(dep_info));
+    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep_info.memoryBarrierCount = 1;
+    dep_info.pMemoryBarriers = &barrier;
+    VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+}
+
+static void d3d12_command_list_emit_flushed_clear_copy_barrier(struct d3d12_command_list *list,
+        VkImageAspectFlags flushed_aspects)
+{
+    VkPipelineStageFlags2 dst_stages;
+    VkAccessFlags2 dst_access;
+
+    if (!flushed_aspects)
+        return;
+
+    dst_stages = VK_PIPELINE_STAGE_2_COPY_BIT;
+    dst_access = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    if (list->vk_queue_flags & VK_QUEUE_GRAPHICS_BIT)
+    {
+        dst_stages |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        dst_access |= VK_ACCESS_2_SHADER_READ_BIT |
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
+    if (list->vk_queue_flags & VK_QUEUE_COMPUTE_BIT)
+    {
+        dst_stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        dst_access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    }
+    d3d12_command_list_emit_flushed_clear_barrier(list, flushed_aspects, dst_stages, dst_access);
+}
+
+static VkImageAspectFlags d3d12_command_list_flush_clears(struct d3d12_command_list *list,
         struct d3d12_resource *resource, const VkImageSubresourceRange *subresources)
 {
+    VkImageAspectFlags flushed_aspects = 0, uncovered_aspects = 0;
     VkImageSubresourceRange clear_subresources;
     unsigned int src, dst;
 
@@ -6792,7 +6907,7 @@ static void d3d12_command_list_flush_clears(struct d3d12_command_list *list,
 
     for (src = 0, dst = 0; src < list->deferred_clear_count; src++)
     {
-        const struct vkd3d_deferred_clear *clear = &list->deferred_clears[src];
+        struct vkd3d_deferred_clear *clear = &list->deferred_clears[src];
         clear_subresources = vk_subresource_range_from_view(clear->view);
 
         if (clear_subresources.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
@@ -6801,7 +6916,44 @@ static void d3d12_command_list_flush_clears(struct d3d12_command_list *list,
         if (vkd3d_check_subresource_overlap(resource, subresources,
                 clear->resource, &clear_subresources))
         {
-            d3d12_command_list_execute_deferred_clear(list, clear);
+            VkImageAspectFlags match_aspects = clear->clear_aspects;
+
+            if (subresources && (!resource || clear->resource == resource))
+                match_aspects &= subresources->aspectMask;
+
+            if (match_aspects && match_aspects != clear->clear_aspects)
+            {
+                struct vkd3d_deferred_clear partial_clear = *clear;
+
+                partial_clear.clear_aspects = match_aspects;
+                d3d12_command_list_execute_deferred_clear(list, &partial_clear);
+                flushed_aspects |= match_aspects;
+
+                clear->clear_aspects &= ~match_aspects;
+                if (dst < src)
+                    list->deferred_clears[dst] = *clear;
+                dst++;
+            }
+            else
+            {
+                d3d12_command_list_execute_deferred_clear(list, clear);
+                flushed_aspects |= clear->clear_aspects;
+                match_aspects = clear->clear_aspects;
+            }
+
+            if (resource && subresources)
+            {
+                if (clear->resource != resource ||
+                        !vkd3d_subresource_span_is_subset(clear_subresources.baseMipLevel,
+                                clear_subresources.levelCount,
+                                subresources->baseMipLevel, subresources->levelCount) ||
+                        !vkd3d_subresource_span_is_subset(clear_subresources.baseArrayLayer,
+                                clear_subresources.layerCount,
+                                subresources->baseArrayLayer, subresources->layerCount))
+                {
+                    uncovered_aspects |= match_aspects;
+                }
+            }
         }
         else
         {
@@ -6814,7 +6966,15 @@ static void d3d12_command_list_flush_clears(struct d3d12_command_list *list,
 
     list->deferred_clear_count = dst;
 
+    if (uncovered_aspects)
+    {
+        d3d12_command_list_emit_flushed_clear_barrier(list, uncovered_aspects,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    }
+
     d3d12_command_list_flush_discards(list, resource, subresources);
+    return flushed_aspects;
 }
 
 static void d3d12_command_list_flush_clears_for_rendering(struct d3d12_command_list *list)
@@ -7844,7 +8004,8 @@ void d3d12_command_list_decay_tracked_state(struct d3d12_command_list *list)
     /* If we have some pending copy barriers, need to resolve those now, since we cannot track across command lists. */
     d3d12_command_list_resolve_transfer_waw(list);
 
-    /* If there are pending subresource updates, execute them now that all other operations have completed */
+    /* If there are pending subresource updates, execute them now that all other operations have completed.
+     * d3d12_command_list_flush_subresource_updates already emits ALL_COMMANDS/MEMORY_WRITE -> COPY. */
     d3d12_command_list_flush_subresource_updates(list);
 }
 
@@ -13491,7 +13652,7 @@ static bool vk_image_copy_subresource_can_fuse_aspects(
 }
 
 static bool d3d12_command_list_has_deferred_clear(const struct d3d12_command_list *list,
-        const struct d3d12_resource *resource)
+        struct d3d12_resource *resource)
 {
     unsigned int i;
 
@@ -13532,12 +13693,15 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
 
         if (flush_dst || flush_src)
         {
+            VkImageAspectFlags flushed = 0;
+
             d3d12_command_list_end_current_render_pass(list, false);
             d3d12_command_list_end_transfer_batch(list, false);
             if (flush_dst)
-                d3d12_command_list_flush_clears(list, dst_resource, NULL);
+                flushed |= d3d12_command_list_flush_clears(list, dst_resource, NULL);
             if (flush_src)
-                d3d12_command_list_flush_clears(list, src_resource, NULL);
+                flushed |= d3d12_command_list_flush_clears(list, src_resource, NULL);
+            d3d12_command_list_emit_flushed_clear_copy_barrier(list, flushed);
         }
     }
     d3d12_command_list_begin_transfer(list);
@@ -13701,10 +13865,13 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyResource(d3d12_command_list
     d3d12_command_list_end_transfer_batch(list, false);
     if (list->deferred_clear_count)
     {
+        VkImageAspectFlags flushed = 0;
+
         if (d3d12_resource_is_texture(dst_resource))
-            d3d12_command_list_flush_clears(list, dst_resource, NULL);
+            flushed |= d3d12_command_list_flush_clears(list, dst_resource, NULL);
         if (d3d12_resource_is_texture(src_resource))
-            d3d12_command_list_flush_clears(list, src_resource, NULL);
+            flushed |= d3d12_command_list_flush_clears(list, src_resource, NULL);
+        d3d12_command_list_emit_flushed_clear_copy_barrier(list, flushed);
     }
     d3d12_command_list_begin_transfer(list);
 
@@ -14207,7 +14374,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTiles(d3d12_command_list_if
     linear_res = impl_from_ID3D12Resource(buffer);
 
     if (list->deferred_clear_count && d3d12_resource_is_texture(tiled_res))
-        d3d12_command_list_flush_clears(list, tiled_res, NULL);
+    {
+        VkImageAspectFlags flushed = d3d12_command_list_flush_clears(list, tiled_res, NULL);
+        d3d12_command_list_emit_flushed_clear_barrier(list, flushed,
+                VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
 
     d3d12_command_list_begin_transfer(list);
 
@@ -15498,6 +15670,28 @@ static void d3d12_command_list_resolve_subresource(struct d3d12_command_list *li
     d3d12_command_list_end_current_render_pass(list, false);
     d3d12_command_list_end_transfer_batch(list, false);
 
+    if (list->deferred_clear_count)
+    {
+        VkImageAspectFlags flushed = 0;
+
+        flushed |= d3d12_command_list_flush_clears(list, dst_resource, NULL);
+        flushed |= d3d12_command_list_flush_clears(list, src_resource, NULL);
+        if (flushed)
+        {
+            d3d12_command_list_emit_flushed_clear_barrier(list, flushed,
+                    VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        }
+    }
+
     /* If there are WAW hazards on RESOLVE_DEST, handle those. */
     d3d12_command_list_barrier_batch_init(&batch);
     d3d12_command_list_check_and_resolve_pending_transfer_image_write(list, &batch,
@@ -16211,6 +16405,36 @@ static void vk_image_memory_barrier_subresources_from_d3d12_texture_barrier(
         vk_range->layerCount = VK_REMAINING_ARRAY_LAYERS;
 }
 
+static void vk_image_subresource_range_from_d3d12_subresource(
+        const struct d3d12_resource *resource, UINT subresource_idx,
+        VkImageSubresourceRange *vk_range)
+{
+    if (subresource_idx != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+    {
+        VkImageSubresource subresource;
+
+        subresource = d3d12_resource_get_vk_subresource(resource, subresource_idx, false);
+        vk_range->aspectMask = subresource.aspectMask;
+        vk_range->baseMipLevel = subresource.mipLevel;
+        vk_range->baseArrayLayer = subresource.arrayLayer;
+        vk_range->levelCount = 1;
+        vk_range->layerCount = 1;
+
+        /* maint9 quirk. If enabled, and the 3D image is 2D_ARRAY compatible,
+         * layerCount is in terms of slices, so the compatible thing to do is REMAINING_ARRAY_LAYERS. */
+        if (resource->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+            vk_range->layerCount = VK_REMAINING_ARRAY_LAYERS;
+    }
+    else
+    {
+        vk_range->aspectMask = vkd3d_format_get_vk_image_aspect_mask(resource->format);
+        vk_range->baseMipLevel = 0;
+        vk_range->baseArrayLayer = 0;
+        vk_range->levelCount = VK_REMAINING_MIP_LEVELS;
+        vk_range->layerCount = VK_REMAINING_ARRAY_LAYERS;
+    }
+}
+
 static void vk_image_memory_barrier_for_transition(
         VkImageMemoryBarrier2 *image_barrier, const struct d3d12_resource *resource,
         UINT subresource_idx, VkImageLayout old_layout, VkImageLayout new_layout,
@@ -16832,6 +17056,8 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
             return false;
         if (barrier->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
             return false;
+        if (list->deferred_clear_count && d3d12_command_list_has_deferred_clear(list, preserve_resource))
+            return false;
 
         if (barrier->Transition.StateBefore == D3D12_RESOURCE_STATE_COPY_DEST &&
                 barrier->Transition.StateAfter != D3D12_RESOURCE_STATE_COMMON &&
@@ -16947,6 +17173,9 @@ static bool d3d12_command_list_defer_read_barriers(struct d3d12_command_list *li
     {
         if (!d3d12_command_list_is_deferrable_read_barrier(&barriers[i]))
             return false;
+        if (list->deferred_clear_count &&
+                d3d12_command_list_has_deferred_clear(list, impl_from_ID3D12Resource(barriers[i].Transition.pResource)))
+            return false;
     }
 
     count = list->deferred_read_barrier_count;
@@ -17044,23 +17273,39 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
         {
             if (list->deferred_clear_count)
             {
+                VkImageAspectFlags flushed = 0;
+
                 if (current->Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
                 {
                     preserve_resource = impl_from_ID3D12Resource(current->Transition.pResource);
                     if (preserve_resource && d3d12_resource_is_texture(preserve_resource))
-                        d3d12_command_list_flush_clears(list, preserve_resource, NULL);
+                    {
+                        VkImageSubresourceRange flush_range;
+                        vk_image_subresource_range_from_d3d12_subresource(preserve_resource,
+                                current->Transition.Subresource, &flush_range);
+                        flushed = d3d12_command_list_flush_clears(list, preserve_resource, &flush_range);
+                    }
                 }
                 else if (current->Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
                 {
                     struct d3d12_resource *before = impl_from_ID3D12Resource(current->Aliasing.pResourceBefore);
                     if (!before || d3d12_resource_is_texture(before))
-                        d3d12_command_list_flush_clears(list, before, NULL);
+                        flushed = d3d12_command_list_flush_clears(list, before, NULL);
                 }
                 else if (current->Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
                 {
                     preserve_resource = impl_from_ID3D12Resource(current->UAV.pResource);
                     if (!preserve_resource || d3d12_resource_is_texture(preserve_resource))
-                        d3d12_command_list_flush_clears(list, preserve_resource, NULL);
+                        flushed = d3d12_command_list_flush_clears(list, preserve_resource, NULL);
+                }
+                if (flushed)
+                {
+                    vkd3d_clear_aspects_to_src_sync(flushed,
+                            &batch.vk_memory_barrier.srcStageMask, &batch.vk_memory_barrier.srcAccessMask);
+                    batch.vk_memory_barrier.dstStageMask |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    batch.vk_memory_barrier.dstAccessMask |=
+                            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                    batch.bc250_incomplete = true;
                 }
             }
             continue;
@@ -17076,6 +17321,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                 VkPipelineStageFlags2 transition_dst_stage_mask = 0;
                 VkImageLayout old_layout = VK_IMAGE_LAYOUT_UNDEFINED;
                 VkImageLayout new_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                VkImageAspectFlags flushed_clears = 0;
                 uint32_t dsv_decay_mask = 0;
 
                 /* If we have not observed any transition to INDIRECT_ARGUMENT it means
@@ -17143,7 +17389,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                 }
 
                 if (list->deferred_clear_count && d3d12_resource_is_texture(preserve_resource))
-                    d3d12_command_list_flush_clears(list, preserve_resource, NULL);
+                {
+                    VkImageSubresourceRange flush_range;
+                    vk_image_subresource_range_from_d3d12_subresource(preserve_resource,
+                            transition->Subresource, &flush_range);
+                    flushed_clears = d3d12_command_list_flush_clears(list, preserve_resource, &flush_range);
+                }
 
                 /* If the resource is a host-visible image and has been used as a UAV, schedule a
                  * subresource update since we cannot know when it is being written in a shader. */
@@ -17179,6 +17430,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                 vk_access_and_stage_flags_from_d3d12_resource_state(list, preserve_resource,
                         transition->StateBefore, list->vk_queue_flags, &transition_src_stage_mask,
                         &transition_src_access);
+                if (flushed_clears)
+                    vkd3d_clear_aspects_to_src_sync(flushed_clears, &transition_src_stage_mask, &transition_src_access);
                 if (d3d12_resource_is_texture(preserve_resource))
                     old_layout = vk_image_layout_from_d3d12_resource_state(list, preserve_resource, transition->StateBefore);
 
@@ -17239,6 +17492,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                 const D3D12_RESOURCE_UAV_BARRIER *uav = &current->UAV;
                 VkPipelineStageFlags2 uav_src_stages, uav_dst_stages;
                 VkAccessFlags2 uav_src_access, uav_dst_access;
+                VkImageAspectFlags flushed_clears = 0;
                 uint32_t state_mask;
 
                 preserve_resource = impl_from_ID3D12Resource(uav->pResource);
@@ -17261,7 +17515,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                 }
 
                 if (list->deferred_clear_count && (!preserve_resource || d3d12_resource_is_texture(preserve_resource)))
-                    d3d12_command_list_flush_clears(list, preserve_resource, NULL);
+                    flushed_clears = d3d12_command_list_flush_clears(list, preserve_resource, NULL);
 
                 if (preserve_resource && (preserve_resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY))
                 {
@@ -17293,6 +17547,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                         state_mask, list->vk_queue_flags, &uav_src_stages, &uav_src_access);
                 vk_access_and_stage_flags_from_d3d12_resource_state(list, preserve_resource,
                         state_mask, list->vk_queue_flags, &uav_dst_stages, &uav_dst_access);
+                if (flushed_clears)
+                {
+                    vkd3d_clear_aspects_to_src_sync(flushed_clears, &uav_src_stages, &uav_src_access);
+                    uav_dst_stages |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    uav_dst_access |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                }
                 if (list->subresource_tracking_count &&
                         (!preserve_resource || (preserve_resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY)))
                 {
@@ -18770,8 +19030,12 @@ static void d3d12_command_list_defer_attachment_clear(struct d3d12_command_list 
 
         if (vkd3d_check_subresource_overlap(resource, &subresources, clear->resource, &clear_subresources))
         {
+            VkImageAspectFlags flushed;
             d3d12_command_list_end_current_render_pass(list, true);
-            d3d12_command_list_flush_clears(list, resource, &subresources);
+            flushed = d3d12_command_list_flush_clears(list, resource, &subresources);
+            d3d12_command_list_emit_flushed_clear_barrier(list, flushed,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
             break;
         }
     }
@@ -18798,8 +19062,12 @@ static void d3d12_command_list_defer_attachment_clear(struct d3d12_command_list 
 
     if (list->deferred_clear_count == ARRAY_SIZE(list->deferred_clears))
     {
+        VkImageAspectFlags flushed;
         d3d12_command_list_end_current_render_pass(list, true);
-        d3d12_command_list_flush_clears(list, NULL, NULL);
+        flushed = d3d12_command_list_flush_clears(list, NULL, NULL);
+        d3d12_command_list_emit_flushed_clear_barrier(list, flushed,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     }
 
     clear = &list->deferred_clears[list->deferred_clear_count++];
@@ -19039,10 +19307,33 @@ static void d3d12_command_list_clear_attachment(struct d3d12_command_list *list,
         }
         else
         {
+            VkImageAspectFlags flushed;
+            VkPipelineStageFlags2 dst_stages = 0;
+            VkAccessFlags2 dst_access = 0;
+
             d3d12_command_list_end_current_render_pass(list, false);
 
             vk_subresource_range = vk_subresource_range_from_view(view);
-            d3d12_command_list_flush_clears(list, resource, &vk_subresource_range);
+            if (vk_subresource_range.aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+                vk_subresource_range.aspectMask &= clear_aspects;
+            flushed = d3d12_command_list_flush_clears(list, resource, &vk_subresource_range);
+            if (flushed)
+            {
+                if (flushed & VK_IMAGE_ASPECT_COLOR_BIT)
+                {
+                    dst_stages |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    dst_access |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                }
+                if (flushed & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+                {
+                    dst_stages |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                    dst_access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                }
+                d3d12_command_list_emit_flushed_clear_barrier(list, flushed, dst_stages, dst_access);
+            }
 
             d3d12_command_list_load_attachment(list, resource, view,
                     clear_aspects, clear_value, rect_count, rects,
@@ -20566,6 +20857,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewUint(d3
     if (!vkd3d_clear_uav_info_from_metadata(&args, metadata.view))
         return;
 
+    if (list->deferred_clear_count && d3d12_command_list_has_deferred_clear(list, resource_impl))
+    {
+        VkImageAspectFlags flushed;
+
+        d3d12_command_list_end_current_render_pass(list, false);
+        d3d12_command_list_end_transfer_batch(list, false);
+        flushed = d3d12_command_list_flush_clears(list, resource_impl, NULL);
+        d3d12_command_list_emit_flushed_clear_barrier(list, flushed,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    }
+
     /* We may be able to implement the clear trivially with vkCmdClearColorImage or vkCmdFillBuffer.
      * Do so if possible since it's expected to be much more efficient than spamming shaders. */
     if (d3d12_command_list_clear_uav_builtin(list, resource_impl, &args, values, rect_count, rects, false))
@@ -20741,6 +21045,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewFloat(d
     {
         WARN("Attempting to clear float UAV without format.\n");
         return;
+    }
+
+    if (list->deferred_clear_count && d3d12_command_list_has_deferred_clear(list, resource_impl))
+    {
+        VkImageAspectFlags flushed;
+
+        d3d12_command_list_end_current_render_pass(list, false);
+        d3d12_command_list_end_transfer_batch(list, false);
+        flushed = d3d12_command_list_flush_clears(list, resource_impl, NULL);
+        d3d12_command_list_emit_flushed_clear_barrier(list, flushed,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     }
 
     /* We may be able to implement the clear trivially with vkCmdClearColorImage or vkCmdFillBuffer.
@@ -21483,8 +21800,12 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
     d3d12_command_list_flush_dgc_batch(list);
     if (list->deferred_clear_count)
     {
+        VkImageAspectFlags flushed;
         d3d12_command_list_end_current_render_pass(list, true);
-        d3d12_command_list_flush_clears(list, NULL, NULL);
+        flushed = d3d12_command_list_flush_clears(list, NULL, NULL);
+        d3d12_command_list_emit_flushed_clear_barrier(list, flushed,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     }
     d3d12_command_list_end_transfer_batch(list, false);
 
@@ -22783,7 +23104,12 @@ static void d3d12_command_list_atomic_copy_buffer(struct d3d12_command_list *lis
     d3d12_command_list_flush_rtas_batch(list);
     d3d12_command_list_end_current_render_pass(list, true);
     if (list->deferred_clear_count)
-        d3d12_command_list_flush_clears(list, NULL, NULL);
+    {
+        VkImageAspectFlags flushed = d3d12_command_list_flush_clears(list, NULL, NULL);
+        d3d12_command_list_emit_flushed_clear_barrier(list, flushed,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    }
     d3d12_command_list_end_transfer_batch(list, false);
     d3d12_command_list_flush_subresource_updates(list);
 
@@ -24055,6 +24381,17 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResolveSubresourceRegion(d3d12_
         /* In place DECOMPRESS. No-op. */
         if (overlapping_subresource && memcmp(&src_offset, &dst_offset, sizeof(VkOffset3D)) == 0)
             return;
+
+        d3d12_command_list_end_current_render_pass(list, false);
+        d3d12_command_list_end_transfer_batch(list, false);
+        if (list->deferred_clear_count)
+        {
+            VkImageAspectFlags flushed = 0;
+
+            flushed |= d3d12_command_list_flush_clears(list, dst_resource, NULL);
+            flushed |= d3d12_command_list_flush_clears(list, src_resource, NULL);
+            d3d12_command_list_emit_flushed_clear_copy_barrier(list, flushed);
+        }
 
         /* Resolves don't count as placed resource init. */
         d3d12_command_list_track_resource_usage(list, src_resource, true);
@@ -26694,12 +27031,14 @@ static VkPipelineStageFlags2 vk_sanitize_stage_flags_for_access(struct d3d12_com
 #undef HANDLE_ACCESS
 }
 
-static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_command_list *list,
-        struct d3d12_command_list_barrier_batch *batch, const D3D12_GLOBAL_BARRIER *barrier)
+static void d3d12_command_list_process_enhanced_barrier_global_impl(struct d3d12_command_list *list,
+        struct d3d12_command_list_barrier_batch *batch, const D3D12_GLOBAL_BARRIER *barrier,
+        bool is_buffer_barrier)
 {
     VkQueueFlags queue_flags = d3d12_command_list_effective_queue_flags(list);
     VkPipelineStageFlags2 src_stages, dst_stages;
     VkAccessFlags2 src_access, dst_access;
+    VkImageAspectFlags flushed_clears = 0;
 
     if (barrier->SyncBefore == D3D12_BARRIER_SYNC_SPLIT || barrier->SyncAfter == D3D12_BARRIER_SYNC_SPLIT)
     {
@@ -26727,6 +27066,37 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
     dst_stages = vk_stage_flags_from_d3d12_barrier(list, barrier->SyncAfter, barrier->AccessAfter);
     src_access = vk_access_flags_from_d3d12_barrier(list, barrier->SyncBefore, barrier->AccessBefore);
     dst_access = vk_access_flags_from_d3d12_barrier(list, barrier->SyncAfter, barrier->AccessAfter);
+
+    /* Flush matching deferred texture clears on true GLOBAL barriers (never on pure BUFFER barriers)
+     * BEFORE stage/access sanitization so flushed clear writes are made available and visible to any
+     * subsequent consumer even when SyncAfter/AccessAfter is narrow. */
+    if (!is_buffer_barrier && list->deferred_clear_count)
+    {
+        VkImageAspectFlags sync_clear_aspects = 0;
+
+        if (barrier->SyncBefore & (D3D12_BARRIER_SYNC_ALL | D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DRAW))
+            sync_clear_aspects |= VK_IMAGE_ASPECT_COLOR_BIT;
+        if (barrier->SyncBefore & (D3D12_BARRIER_SYNC_ALL | D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_DRAW))
+            sync_clear_aspects |= VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+
+        if (sync_clear_aspects)
+        {
+            VkImageSubresourceRange aspect_range;
+            aspect_range.aspectMask = sync_clear_aspects;
+            aspect_range.baseMipLevel = 0;
+            aspect_range.levelCount = VK_REMAINING_MIP_LEVELS;
+            aspect_range.baseArrayLayer = 0;
+            aspect_range.layerCount = VK_REMAINING_ARRAY_LAYERS;
+
+            flushed_clears = d3d12_command_list_flush_clears(list, NULL, &aspect_range);
+            if (flushed_clears)
+            {
+                vkd3d_clear_aspects_to_src_sync(flushed_clears, &src_stages, &src_access);
+                dst_stages |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                dst_access |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            }
+        }
+    }
 
     /* Buffer RTVs synchronize their shadow image via transfer copies; global barriers
      * referencing RENDER_TARGET access (or COMMON with RENDER_TARGET/DRAW sync) must
@@ -26795,15 +27165,15 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
         list->rtas_batch.pending_rtas_work = false;
     }
 
-    if (barrier->SyncBefore & (D3D12_BARRIER_SYNC_ALL | D3D12_BARRIER_SYNC_RENDER_TARGET |
-        D3D12_BARRIER_SYNC_DEPTH_STENCIL | D3D12_BARRIER_SYNC_DRAW))
-    {
-        d3d12_command_list_flush_clears(list, NULL, NULL);
-    }
-
     d3d12_command_list_merge_copy_tracking_global_barrier(list, barrier, batch);
     d3d12_command_list_barrier_batch_add_global_transition(list, batch,
             src_stages, src_access, dst_stages, dst_access);
+}
+
+static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_command_list *list,
+        struct d3d12_command_list_barrier_batch *batch, const D3D12_GLOBAL_BARRIER *barrier)
+{
+    d3d12_command_list_process_enhanced_barrier_global_impl(list, batch, barrier, false);
 }
 
 static void d3d12_command_list_process_enhanced_barrier_buffer(struct d3d12_command_list *list,
@@ -26823,7 +27193,7 @@ static void d3d12_command_list_process_enhanced_barrier_buffer(struct d3d12_comm
         global.AccessBefore |= D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST;
     if (global.AccessAfter & D3D12_BARRIER_ACCESS_RENDER_TARGET)
         global.AccessAfter |= D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST;
-    d3d12_command_list_process_enhanced_barrier_global(list, batch, &global);
+    d3d12_command_list_process_enhanced_barrier_global_impl(list, batch, &global, true);
 
     if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
     {
@@ -26843,6 +27213,7 @@ static void d3d12_command_list_process_enhanced_barrier_texture(struct d3d12_com
     VkImageMemoryBarrier2 vk_transition;
     D3D12_GLOBAL_BARRIER global_barrier;
     struct d3d12_resource *resource;
+    VkImageAspectFlags flushed_clears = 0;
     uint32_t dsv_decay_mask = 0;
     bool discarding_transition;
     unsigned int i;
@@ -26906,14 +27277,31 @@ static void d3d12_command_list_process_enhanced_barrier_texture(struct d3d12_com
         }
     }
 
-    /* Flush deferred clears on this texture before any enhanced texture barrier
-     * (including split begin barriers) so subsequent operations see the cleared image. */
+    /* Flush overlapping deferred clears on this texture's subresource range before any
+     * enhanced texture barrier (including split begin barriers) so subsequent operations
+     * see the cleared subresources while untouched slices/aspects remain deferred. */
     if (list->deferred_clear_count)
-        d3d12_command_list_flush_clears(list, resource, NULL);
+    {
+        VkImageSubresourceRange flush_range;
+        vk_image_memory_barrier_subresources_from_d3d12_texture_barrier(list, resource,
+                &barrier->Subresources, 0, &flush_range);
+        flushed_clears = d3d12_command_list_flush_clears(list, resource, &flush_range);
+    }
 
     /* Split barrier. Defer this until SyncBefore = SPLIT. See notes in sync flag translation. */
     if (barrier->SyncAfter == D3D12_BARRIER_SYNC_SPLIT)
+    {
+        if (flushed_clears)
+        {
+            vkd3d_clear_aspects_to_src_sync(flushed_clears,
+                    &batch->vk_memory_barrier.srcStageMask, &batch->vk_memory_barrier.srcAccessMask);
+            batch->vk_memory_barrier.dstStageMask |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            batch->vk_memory_barrier.dstAccessMask |=
+                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            batch->bc250_incomplete = true;
+        }
         return;
+    }
 
     global_barrier.SyncBefore = barrier->SyncBefore;
     global_barrier.SyncAfter = barrier->SyncAfter;
@@ -26959,6 +27347,8 @@ static void d3d12_command_list_process_enhanced_barrier_texture(struct d3d12_com
     vk_transition.dstStageMask = vk_stage_flags_from_d3d12_barrier(list, barrier->SyncAfter, barrier->AccessAfter);
     vk_transition.srcAccessMask = vk_access_flags_from_d3d12_barrier(list, barrier->SyncBefore, barrier->AccessBefore);
     vk_transition.dstAccessMask = vk_access_flags_from_d3d12_barrier(list, barrier->SyncAfter, barrier->AccessAfter);
+    if (flushed_clears)
+        vkd3d_clear_aspects_to_src_sync(flushed_clears, &vk_transition.srcStageMask, &vk_transition.srcAccessMask);
     vk_transition.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     vk_transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     vk_transition.image = resource->res.vk_image;

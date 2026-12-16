@@ -152,3 +152,11 @@ amdgpu_wddm_vkd3d_strip_cut_test = executable('amdgpu_wddm_vkd3d_strip_cut_test'
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-strip-cut', amdgpu_wddm_vkd3d_strip_cut_test, timeout : 30)
+
+# 4a5f233e: Deferred clear flush and post-flush synchronization across copies, resolves, and barriers; no GPU.
+amdgpu_wddm_vkd3d_deferred_clear_sync_test = executable('amdgpu_wddm_vkd3d_deferred_clear_sync_test',
+  'deferred_clear_sync_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-deferred-clear-sync', amdgpu_wddm_vkd3d_deferred_clear_sync_test, timeout : 30)
