@@ -3549,11 +3549,12 @@ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, st
             if (!state->graphics.partial_mesh_input)
                 vkd3d_shader_stage_io_map_free(&state->graphics.cached_desc.stage_io_map_ms_ps);
         }
-        else if (stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)
-        {
-            /* Needed to properly link Hull / Domain together. */
-            state->graphics.cached_desc.patch_location_offset = spirv_code->meta.patch_location_offset;
-        }
+    }
+
+    if (stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)
+    {
+        /* Needed to properly link Hull / Domain together (including on shader-cache hits). */
+        state->graphics.cached_desc.patch_location_offset = spirv_code->meta.patch_location_offset;
     }
 
     /* Debug compare SPIR-V we got from cache, and SPIR-V we got from compilation. */
