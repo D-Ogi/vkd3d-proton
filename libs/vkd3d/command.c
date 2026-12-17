@@ -10257,6 +10257,12 @@ static bool d3d12_command_list_has_primitive_restart_index(const struct d3d12_co
             list->device->vk_procs.vkCmdSetPrimitiveRestartIndexEXT != NULL;
 }
 
+static inline bool d3d12_command_list_needs_primitive_restart_update(const struct d3d12_command_list *list)
+{
+    return list->dynamic_state.index_buffer_strip_cut_value != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED &&
+            vk_primitive_topology_supports_restart(list->dynamic_state.vk_primitive_topology);
+}
+
 static VkBool32 d3d12_command_list_resolve_primitive_restart(const struct d3d12_command_list *list,
         uint32_t *restart_index, bool *emit_restart_index)
 {
@@ -11434,11 +11440,13 @@ static bool d3d12_command_list_update_index_buffer(struct d3d12_command_list *li
             VK_CALL(vkCmdBindIndexBuffer2KHR(list->cmd.vk_command_buffer, VK_NULL_HANDLE, 0, 0, VK_INDEX_TYPE_UINT16));
         }
         list->index_buffer.is_dirty = false;
-        /* Re-evaluate primitive restart state after every index buffer bind:
-         * VK_EXT_primitive_restart_index implementations reset the restart index to the
-         * index type default inside vkCmdBindIndexBuffer2KHR / vkCmdBindIndexBuffer3KHR,
-         * and changing the index type can toggle restart enablement for 16-bit vs 32-bit cut values. */
-        list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
+        /* Re-evaluate primitive restart state after index buffer bind only when strip cut is
+         * active for a strip topology: VK_EXT_primitive_restart_index implementations reset the
+         * restart index to the index type default inside vkCmdBindIndexBuffer2KHR /
+         * vkCmdBindIndexBuffer3KHR, and changing the index type can toggle restart enablement
+         * for 16-bit vs 32-bit cut values. */
+        if (d3d12_command_list_needs_primitive_restart_update(list))
+            list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
     }
 
     return true;
@@ -18537,7 +18545,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
         if (old_buffer != VK_NULL_HANDLE)
         {
             list->index_buffer.is_dirty = true;
-            list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
+            if (d3d12_command_list_needs_primitive_restart_update(list))
+                list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
         }
         VKD3D_BREADCRUMB_AUX32(0);
         VKD3D_BREADCRUMB_COMMAND_STATE(IBO);
@@ -18589,7 +18598,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
             list->index_buffer.vk_type != old_type)))
     {
         list->index_buffer.is_dirty = true;
-        list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
+        if (d3d12_command_list_needs_primitive_restart_update(list))
+            list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
     }
 
     VKD3D_BREADCRUMB_AUX32(index_type == VK_INDEX_TYPE_UINT32 ? 32 : 16);
@@ -22203,7 +22213,8 @@ static void d3d12_command_list_clear_signature_state(
                 list->index_buffer.vk_type = VK_INDEX_TYPE_UINT16;
                 list->index_buffer.is_dirty = true;
                 list->index_buffer.view_valid = false;
-                list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
+                if (d3d12_command_list_needs_primitive_restart_update(list))
+                    list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
                 break;
 
             case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:

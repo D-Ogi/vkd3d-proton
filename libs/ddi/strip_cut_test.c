@@ -743,12 +743,109 @@ static void test_dgc_and_null_ib_strip_cut(void)
     destroy_mock_device(device);
 }
 
+static void test_no_redundant_dirty_when_disabled_or_non_strip(void)
+{
+    struct d3d12_device *device;
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list;
+    struct d3d12_pipeline_state pso_disabled, pso_dyn, pso_ffff;
+    struct vkd3d_unique_resource ib_res_a, ib_res_b;
+    D3D12_INDEX_BUFFER_VIEW ibv_r16, ibv_r32_a, ibv_r32_b;
+    unsigned int prev_enable_calls, prev_index_calls;
+
+    mock_reset();
+    device = create_mock_device(true, false);
+    list = create_mock_direct_list(device, &alloc);
+
+    register_mock_ib(device, &ib_res_a, (VkBuffer)(uintptr_t)0x3051u, 0x70000000ull, 4096);
+    register_mock_ib(device, &ib_res_b, (VkBuffer)(uintptr_t)0x3052u, 0x80000000ull, 4096);
+
+    ibv_r16.BufferLocation = ib_res_a.va;
+    ibv_r16.SizeInBytes = 256;
+    ibv_r16.Format = DXGI_FORMAT_R16_UINT;
+
+    ibv_r32_a.BufferLocation = ib_res_a.va;
+    ibv_r32_a.SizeInBytes = 512;
+    ibv_r32_a.Format = DXGI_FORMAT_R32_UINT;
+
+    ibv_r32_b.BufferLocation = ib_res_b.va;
+    ibv_r32_b.SizeInBytes = 512;
+    ibv_r32_b.Format = DXGI_FORMAT_R32_UINT;
+
+    init_mock_pso(&pso_disabled, device, (VkPipeline)(uintptr_t)0x9050u,
+            D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED, false);
+    init_mock_pso(&pso_dyn, device, (VkPipeline)(uintptr_t)0x9051u,
+            D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED, true);
+    init_mock_pso(&pso_ffff, device, (VkPipeline)(uintptr_t)0x9052u,
+            D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF, false);
+
+    /* 1. Static DISABLED PSO + TRIANGLESTRIP: IB binds must not dirty PRIMITIVE_RESTART. */
+    ID3D12GraphicsCommandList10_SetPipelineState(&list->ID3D12GraphicsCommandList_iface,
+            &pso_disabled.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(&list->ID3D12GraphicsCommandList_iface,
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(&list->ID3D12GraphicsCommandList_iface, &ibv_r16);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(&list->ID3D12GraphicsCommandList_iface, 4, 1, 0, 0, 0);
+
+    prev_enable_calls = g_mock.set_restart_enable_calls;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(&list->ID3D12GraphicsCommandList_iface, &ibv_r32_a);
+    CHECK((list->dynamic_state.dirty_flags & VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART) == 0,
+            "Static DISABLED PSO: IASetIndexBuffer must not dirty PRIMITIVE_RESTART");
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(&list->ID3D12GraphicsCommandList_iface, 4, 1, 0, 0, 0);
+    CHECK(g_mock.set_restart_enable_calls == prev_enable_calls,
+            "Static DISABLED PSO: DrawIndexedInstanced must not emit redundant SetPrimitiveRestartEnable");
+
+    /* 2. Dynamic strip-cut PSO currently DISABLED + TRIANGLESTRIP: IB rebinds must emit zero extra calls. */
+    ID3D12GraphicsCommandList10_SetPipelineState(&list->ID3D12GraphicsCommandList_iface,
+            &pso_dyn.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(&list->ID3D12GraphicsCommandList_iface, 4, 1, 0, 0, 0);
+    prev_enable_calls = g_mock.set_restart_enable_calls;
+    prev_index_calls = g_mock.set_restart_index_calls;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(&list->ID3D12GraphicsCommandList_iface, &ibv_r32_b);
+    CHECK((list->dynamic_state.dirty_flags & VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART) == 0,
+            "Dynamic DISABLED PSO: IASetIndexBuffer must not dirty PRIMITIVE_RESTART");
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(&list->ID3D12GraphicsCommandList_iface, 4, 1, 0, 0, 0);
+    CHECK(g_mock.set_restart_enable_calls == prev_enable_calls &&
+            g_mock.set_restart_index_calls == prev_index_calls,
+            "Dynamic DISABLED PSO: IB rebind must not emit redundant SetPrimitiveRestartEnable/Index");
+
+    /* 3. Active 0xFFFF PSO with TRIANGLELIST (non-strip): IB rebinds skip restart updates,
+     * and switching back to TRIANGLESTRIP restores VK_TRUE + 0xFFFF. */
+    ID3D12GraphicsCommandList10_SetPipelineState(&list->ID3D12GraphicsCommandList_iface,
+            &pso_ffff.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(&list->ID3D12GraphicsCommandList_iface,
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(&list->ID3D12GraphicsCommandList_iface, 3, 1, 0, 0, 0);
+    CHECK(g_mock.last_restart_enable == VK_FALSE, "PSO(0xFFFF) + TRIANGLELIST disables restart");
+    prev_enable_calls = g_mock.set_restart_enable_calls;
+    prev_index_calls = g_mock.set_restart_index_calls;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(&list->ID3D12GraphicsCommandList_iface, &ibv_r32_a);
+    CHECK((list->dynamic_state.dirty_flags & VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART) == 0,
+            "PSO(0xFFFF) + TRIANGLELIST: IASetIndexBuffer must not dirty PRIMITIVE_RESTART");
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(&list->ID3D12GraphicsCommandList_iface, 3, 1, 0, 0, 0);
+    CHECK(g_mock.set_restart_enable_calls == prev_enable_calls &&
+            g_mock.set_restart_index_calls == prev_index_calls,
+            "PSO(0xFFFF) + TRIANGLELIST: IB rebind must not emit redundant restart calls");
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(&list->ID3D12GraphicsCommandList_iface,
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(&list->ID3D12GraphicsCommandList_iface, 4, 1, 0, 0, 0);
+    CHECK(g_mock.last_restart_enable == VK_TRUE && g_mock.effective_restart_index == 0xffffu,
+            "PSO(0xFFFF): switching back to TRIANGLESTRIP after non-strip IB rebind must restore 0xFFFF");
+
+    ID3D12GraphicsCommandList10_Release(&list->ID3D12GraphicsCommandList_iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    vkd3d_va_map_remove(&device->memory_allocator.va_map, &ib_res_a);
+    vkd3d_va_map_remove(&device->memory_allocator.va_map, &ib_res_b);
+    destroy_mock_device(device);
+}
+
 int main(void)
 {
     test_six_combinations_and_ordering(false);
     test_six_combinations_and_ordering(true);
     test_fallback_without_extension();
     test_dgc_and_null_ib_strip_cut();
+    test_no_redundant_dirty_when_disabled_or_non_strip();
 
     printf("strip_cut_test: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
