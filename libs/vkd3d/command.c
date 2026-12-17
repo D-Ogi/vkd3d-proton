@@ -2603,11 +2603,14 @@ HRESULT d3d12_fence_iface_set_native_sync_handle_on_completion_explicit(ID3D12Fe
 static void d3d12_command_list_mark_as_invalid(struct d3d12_command_list *list,
         const char *message, ...)
 {
-    va_list args;
+    if (list->is_valid)
+    {
+        va_list args;
 
-    va_start(args, message);
-    WARN("Command list %p is invalid: \"%s\".\n", list, vkd3d_dbg_vsprintf(message, args));
-    va_end(args);
+        va_start(args, message);
+        ERR("Command list %p is invalid: \"%s\".\n", list, vkd3d_dbg_vsprintf(message, args));
+        va_end(args);
+    }
 
     list->is_valid = false;
 }
