@@ -176,3 +176,11 @@ amdgpu_wddm_vkd3d_aliasing_barrier_test = executable('amdgpu_wddm_vkd3d_aliasing
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-aliasing-barrier', amdgpu_wddm_vkd3d_aliasing_barrier_test, timeout : 30)
+
+# BD-558: CopyTiles and GetResourceTiling on non-reserved Placed/Committed 64KB-swizzled 2D/3D textures; no GPU.
+amdgpu_wddm_vkd3d_placed_copy_tiles_test = executable('amdgpu_wddm_vkd3d_placed_copy_tiles_test',
+  'placed_copy_tiles_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-placed-copy-tiles', amdgpu_wddm_vkd3d_placed_copy_tiles_test, timeout : 30)

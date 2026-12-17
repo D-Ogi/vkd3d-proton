@@ -2066,6 +2066,13 @@ void vkd3d_sampler_state_free_descriptor_set(struct vkd3d_sampler_state *state,
     pthread_mutex_unlock(&state->mutex);
 }
 
+static bool d3d12_resource_needs_tiling_info(const D3D12_RESOURCE_DESC1 *desc)
+{
+    return desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+            (desc->Layout == D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE ||
+             desc->Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE);
+}
+
 static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_resource *resource,
         UINT *total_tile_count, D3D12_PACKED_MIP_INFO *packed_mip_info, D3D12_TILE_SHAPE *tile_shape,
         D3D12_SUBRESOURCE_TILING *tilings, VkSparseImageMemoryRequirements *vk_info)
@@ -2187,13 +2194,13 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
     }
     else
     {
-        /* 33.4.3 in Vulkan spec, assuming D3D12 is same. */
-        static const struct standard_sizes
+        /* Standard 64KB tile shapes (D3D12 / Vulkan 33.4.3). */
+        static const struct standard_sizes_2d
         {
             unsigned int byte_count;
             unsigned int samples;
             unsigned int width, height;
-        } size_table[] = {
+        } size_table_2d[] = {
             { 1, 1, 256, 256 },
             { 1, 2, 128, 128 },
             { 1, 4, 128, 256 },
@@ -2224,41 +2231,85 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
             { 16, 8, 16, 32 },
             { 16, 16, 16, 16 },
         };
+        static const struct standard_sizes_3d
+        {
+            unsigned int byte_count;
+            unsigned int width, height, depth;
+        } size_table_3d[] = {
+            { 1, 64, 32, 32 },
+            { 2, 32, 32, 32 },
+            { 4, 32, 32, 16 },
+            { 8, 32, 16, 16 },
+            { 16, 16, 16, 16 },
+        };
 
-        const struct standard_sizes *sizes = NULL;
+        unsigned int block_byte_count = format->byte_count * format->block_byte_count;
 
-        for (i = 0; i < ARRAY_SIZE(size_table) && !sizes; i++)
-            if (size_table[i].byte_count == format->byte_count && desc->SampleDesc.Count == size_table[i].samples)
-                sizes = &size_table[i];
-
-        /* Just have to hallucinate something reasonable. Pretend every LOD is standard layout.
-         * We only attempt this for 2D images, ignore 3D cases. */
-        assert(desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D);
         packed_mip_info->NumStandardMips = desc->MipLevels;
         packed_mip_info->NumTilesForPackedMips = 0;
         packed_mip_info->NumPackedMips = 0;
         packed_mip_info->StartTileIndexInOverallResource = 0;
 
-        if (sizes)
+        if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
         {
-            block_extent.width = sizes->width * format->block_width;
-            block_extent.height = sizes->height * format->block_height;
+            const struct standard_sizes_3d *sizes = NULL;
+
+            for (i = 0; i < ARRAY_SIZE(size_table_3d) && !sizes; i++)
+                if (size_table_3d[i].byte_count == block_byte_count)
+                    sizes = &size_table_3d[i];
+
+            if (sizes)
+            {
+                block_extent.width = sizes->width * format->block_width;
+                block_extent.height = sizes->height * format->block_height;
+                block_extent.depth = sizes->depth;
+            }
+            else
+            {
+                WARN("Unrecognized 3D block_byte_count %u.\n", block_byte_count);
+                block_extent.width = 32 * format->block_width;
+                block_extent.height = 32 * format->block_height;
+                block_extent.depth = 16;
+            }
+        }
+        else if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+        {
+            unsigned int blocks_per_tile = block_byte_count ? max(1u, VKD3D_TILE_SIZE / block_byte_count) : 256u;
+            block_extent.width = blocks_per_tile * format->block_width;
+            block_extent.height = 1;
+            block_extent.depth = 1;
         }
         else
         {
-            WARN("Unrecognized byte_size %u, samples %u pair.\n", format->byte_count, desc->SampleDesc.Count);
-            /* Just hallucinate something so we don't crash. */
-            block_extent.width = 256;
-            block_extent.height = 256;
+            const struct standard_sizes_2d *sizes = NULL;
+
+            assert(desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+
+            for (i = 0; i < ARRAY_SIZE(size_table_2d) && !sizes; i++)
+                if (size_table_2d[i].byte_count == block_byte_count && desc->SampleDesc.Count == size_table_2d[i].samples)
+                    sizes = &size_table_2d[i];
+
+            if (sizes)
+            {
+                block_extent.width = sizes->width * format->block_width;
+                block_extent.height = sizes->height * format->block_height;
+            }
+            else
+            {
+                WARN("Unrecognized byte_size %u, samples %u pair.\n", block_byte_count, desc->SampleDesc.Count);
+                /* Just hallucinate something so we don't crash. */
+                block_extent.width = 256 * format->block_width;
+                block_extent.height = 256 * format->block_height;
+            }
+            block_extent.depth = 1;
         }
-        block_extent.depth = 1;
 
         vk_info->formatProperties.imageGranularity = block_extent;
         vk_info->formatProperties.aspectMask = format->vk_aspect_mask;
 
         tile_shape->WidthInTexels = block_extent.width;
         tile_shape->HeightInTexels = block_extent.height;
-        tile_shape->DepthInTexels = 1;
+        tile_shape->DepthInTexels = block_extent.depth;
 
         tile_count = 0;
 
@@ -2268,12 +2319,13 @@ static void d3d12_resource_get_tiling(struct d3d12_device *device, struct d3d12_
             VkExtent3D mip_extent = d3d12_resource_desc_get_subresource_extent(desc, format, mip_level);
             unsigned int tile_count_w = align(mip_extent.width, block_extent.width) / block_extent.width;
             unsigned int tile_count_h = align(mip_extent.height, block_extent.height) / block_extent.height;
+            unsigned int tile_count_d = align(mip_extent.depth, block_extent.depth) / block_extent.depth;
 
             tilings[i].WidthInTiles = tile_count_w;
             tilings[i].HeightInTiles = tile_count_h;
-            tilings[i].DepthInTiles = 1;
+            tilings[i].DepthInTiles = tile_count_d;
             tilings[i].StartTileIndexInOverallResource = tile_count;
-            tile_count += tile_count_w * tile_count_h;
+            tile_count += tile_count_w * tile_count_h * tile_count_d;
         }
 
         *total_tile_count = tile_count;
@@ -4654,6 +4706,12 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
                 goto fail;
         }
 
+        if (d3d12_resource_needs_tiling_info(&object->desc) && !object->sparse.tilings)
+        {
+            if (FAILED(hr = d3d12_resource_init_sparse_info(object, device, &object->sparse)))
+                goto fail;
+        }
+
         if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
         {
             d3d12_resource_tag_debug_name(object, device,
@@ -5424,6 +5482,12 @@ static HRESULT d3d12_resource_create_placed_flags(struct d3d12_device *device, u
             goto fail;
         }
 
+        if (d3d12_resource_needs_tiling_info(&object->desc) && !object->sparse.tilings)
+        {
+            if (FAILED(hr = d3d12_resource_init_sparse_info(object, device, &object->sparse)))
+                goto fail;
+        }
+
         if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
             d3d12_resource_tag_debug_name(object, device, "Placed Texture");
     }
@@ -5489,7 +5553,8 @@ static HRESULT d3d12_resource_create_reserved_fallback(
             initial_state, optimized_clear_value, num_castable_formats, castable_formats, NULL, &object)))
         return hr;
 
-    if (FAILED(hr = d3d12_resource_init_sparse_info(object, device, &object->sparse)))
+    if (!object->sparse.tilings &&
+            FAILED(hr = d3d12_resource_init_sparse_info(object, device, &object->sparse)))
         goto fail;
 
     *resource = object;

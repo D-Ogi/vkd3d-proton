@@ -7808,8 +7808,11 @@ static void STDMETHODCALLTYPE d3d12_device_GetResourceTiling(d3d12_device_iface 
         max_tiling_count = sparse->tiling_count - min(first_tiling, sparse->tiling_count);
         max_tiling_count = min(max_tiling_count, *tiling_count);
 
-        for (i = 0; i < max_tiling_count; i++)
-            tilings[i] = sparse->tilings[first_tiling + i];
+        if (tilings)
+        {
+            for (i = 0; i < max_tiling_count; i++)
+                tilings[i] = sparse->tilings[first_tiling + i];
+        }
 
         *tiling_count = max_tiling_count;
     }
