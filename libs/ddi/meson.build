@@ -184,3 +184,13 @@ amdgpu_wddm_vkd3d_placed_copy_tiles_test = executable('amdgpu_wddm_vkd3d_placed_
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-placed-copy-tiles', amdgpu_wddm_vkd3d_placed_copy_tiles_test, timeout : 30)
+
+# BD-506 Layer B: Engine ABI 1.15 timestamps, bundle timestamp replay, and annotated ExecuteCommandLists; no GPU.
+amdgpu_wddm_vkd3d_history_markers_test = executable('amdgpu_wddm_vkd3d_history_markers_test',
+  'history_markers_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-history-markers', amdgpu_wddm_vkd3d_history_markers_test,
+  args                : [ amdgpu_wddm_vkd3d_lib ],
+  timeout             : 30)

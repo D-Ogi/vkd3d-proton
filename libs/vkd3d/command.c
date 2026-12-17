@@ -21661,6 +21661,26 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginQuery(d3d12_command_list_i
     }
 }
 
+static void d3d12_command_list_emit_timestamp(struct d3d12_command_list *list,
+        struct d3d12_query_heap *query_heap, UINT index, bool top_of_pipe)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+
+    d3d12_command_list_check_render_pass_validation(list, NULL, true);
+
+    /* We're using the query heap directly, so we must reset it on the GPU.
+     * At most we can hoist the query reset to init_command_buffer. */
+    if (!d3d12_command_list_reset_query(list, query_heap->vk_query_pool, index))
+    {
+        d3d12_command_list_end_current_render_pass(list, true);
+        VK_CALL(vkCmdResetQueryPool(list->cmd.vk_command_buffer, query_heap->vk_query_pool, index, 1));
+    }
+
+    VK_CALL(vkCmdWriteTimestamp2(list->cmd.vk_command_buffer,
+            top_of_pipe ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            query_heap->vk_query_pool, index));
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_EndQuery(d3d12_command_list_iface *iface,
         ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index)
 {
@@ -21701,18 +21721,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_EndQuery(d3d12_command_list_ifa
     }
     else if (type == D3D12_QUERY_TYPE_TIMESTAMP)
     {
-        d3d12_command_list_check_render_pass_validation(list, NULL, true);
-
-        /* We're using the query heap directly, so we must reset it on the GPU.
-         * At most we can hoist the query reset to init_command_buffer. */
-        if (!d3d12_command_list_reset_query(list, query_heap->vk_query_pool, index))
-        {
-            d3d12_command_list_end_current_render_pass(list, true);
-            VK_CALL(vkCmdResetQueryPool(list->cmd.vk_command_buffer, query_heap->vk_query_pool, index, 1));
-        }
-
-        VK_CALL(vkCmdWriteTimestamp2(list->cmd.vk_command_buffer,
-                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, query_heap->vk_query_pool, index));
+        d3d12_command_list_emit_timestamp(list, query_heap, index, false);
     }
     else
         FIXME("Unhandled query type %u.\n", type);
@@ -28590,10 +28599,10 @@ static uint64_t d3d12_command_queue_latency_frame_id(struct d3d12_command_queue 
     return id;
 }
 
-VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQueue *iface,
-        UINT command_list_count, ID3D12CommandList * const *command_lists)
+static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_queue *command_queue,
+        UINT command_list_count, ID3D12CommandList * const *command_lists,
+        const struct bc250_submit_markers_info *markers, void *markers_owned_buf)
 {
-    struct d3d12_command_queue *command_queue = impl_from_ID3D12CommandQueue(iface);
     struct vkd3d_queue_timeline_trace_cookie timeline_cookie;
     struct vkd3d_initial_transition *transitions;
     size_t num_transitions, num_command_buffers;
@@ -28613,11 +28622,14 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
     unsigned int i;
     HRESULT hr;
 
-    TRACE("iface %p, command_list_count %u, command_lists %p.\n",
-            iface, command_list_count, command_lists);
+    TRACE("queue %p, command_list_count %u, command_lists %p, markers %p.\n",
+            command_queue, command_list_count, command_lists, markers);
 
     if (!command_list_count)
+    {
+        vkd3d_free(markers_owned_buf);
         return;
+    }
 
     /* amdgpu-wddm fork: may save the persisted driver cache on this thread once pipeline creation went quiet. */
     vkd3d_pipeline_library_driver_cache_idle(&command_queue->device->disk_cache);
@@ -28626,6 +28638,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
     {
         d3d12_device_mark_as_removed(command_queue->device, hr,
                 "Failed to execute pending memory clears.\n");
+        vkd3d_free(markers_owned_buf);
         return;
     }
 
@@ -28657,6 +28670,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
         if (!cmd_list)
         {
             WARN("Unsupported command list type %p.\n", cmd_list);
+            vkd3d_free(markers_owned_buf);
             return;
         }
 
@@ -28693,6 +28707,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
     if (!(buffers = vkd3d_calloc(num_command_buffers, sizeof(*buffers))))
     {
         ERR("Failed to allocate command buffer array.\n");
+        vkd3d_free(markers_owned_buf);
         return;
     }
 
@@ -28700,12 +28715,16 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
     {
         ERR("Failed to allocate outstanding submissions count.\n");
         vkd3d_free(buffers);
+        vkd3d_free(markers_owned_buf);
         return;
     }
 
     if (!(cmd_cost = vkd3d_calloc(num_command_buffers, sizeof(*cmd_cost))))
     {
         ERR("Failed to allocate command buffer cost array.\n");
+        vkd3d_free(allocators);
+        vkd3d_free(buffers);
+        vkd3d_free(markers_owned_buf);
         return;
     }
 
@@ -28786,6 +28805,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
             vkd3d_free(allocators);
             vkd3d_free(buffers);
             vkd3d_free(cmd_cost);
+            vkd3d_free(markers_owned_buf);
 #ifdef VKD3D_ENABLE_BREADCRUMBS
             vkd3d_free(breadcrumb_indices);
 #endif
@@ -28993,7 +29013,21 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
     sub.execute.breadcrumb_indices_count = breadcrumb_indices ? command_list_count : 0;
 #endif
     sub.execute.timeline_cookie = timeline_cookie;
+    sub.execute.markers = markers;
+    sub.execute.markers_owned_buf = markers_owned_buf;
     d3d12_command_queue_add_submission(command_queue, &sub);
+}
+
+VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQueue *iface,
+        UINT command_list_count, ID3D12CommandList * const *command_lists)
+{
+    struct d3d12_command_queue *command_queue = impl_from_ID3D12CommandQueue(iface);
+
+    TRACE("iface %p, command_list_count %u, command_lists %p.\n",
+            iface, command_list_count, command_lists);
+
+    d3d12_command_queue_execute_command_lists_impl(command_queue,
+            command_list_count, command_lists, NULL, NULL);
 }
 
 VKD3D_METHODENTRY(void) d3d12_command_queue_SetMarker(ID3D12CommandQueue *iface,
@@ -30267,6 +30301,8 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     struct vkd3d_queue *vkd3d_queue = command_queue->vkd3d_queue;
     struct vkd3d_waiting_fence_submission_info *submission_info;
     VkLatencySubmissionPresentIdNV latency_submit_present_info;
+    const struct bc250_submit_markers_info *active_markers;
+    struct bc250_submit_markers_info markers_copy;
     VkSemaphoreSubmitInfo transition_wait_semaphore_info;
     struct dxgi_vk_swap_chain *low_latency_swapchain;
     VkSemaphoreSubmitInfo signal_semaphore_infos[2];
@@ -30276,6 +30312,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     uint32_t cmd_index, cmd_count, total_cost;
     struct vkd3d_fence_wait_info fence_info;
     VkSubmitInfo2 submit_desc[2], *submit;
+    static uint32_t r1_refusal_count = 0;
     bool need_fallback_wait_semaphore;
     VKD3D_UNUSED bool debug_capture;
     bool serialize_transition;
@@ -30289,6 +30326,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     TRACE("queue %p, command_list_count %u, command_lists %p.\n",
           command_queue, exec->cmd_count, exec->cmd);
 
+    active_markers = exec->markers;
     stagger_submissions = d3d12_command_queue_needs_staggered_submissions(command_queue);
 
     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
@@ -30358,6 +30396,32 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
                 submit->waitSemaphoreInfoCount = 1;
                 submit->pWaitSemaphoreInfos = &transition_wait_semaphore_info;
             }
+        }
+    }
+
+    if (active_markers)
+    {
+        bool has_fallback = serialize_transition;
+
+        for (i = 0; !has_fallback && i < exec->cmd_count; i++)
+        {
+            if (exec->cmd[i].deviceMask & VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE)
+                has_fallback = true;
+        }
+
+        if (has_fallback)
+        {
+            uint32_t count = vkd3d_atomic_uint32_increment(&r1_refusal_count, vkd3d_memory_order_relaxed);
+            if (count <= 16u || (count & (count - 1u)) == 0u)
+                INFO("BD-506 R1: refusing submit markers annotation on queue %p due to %s (count=%u).\n",
+                        command_queue, serialize_transition ? "serialized cross-queue transition"
+                        : "fallback-queue command buffer", count);
+            active_markers = NULL;
+        }
+        else
+        {
+            /* No-split rule: merge all command lists of this ExecuteCommandLists into one VkSubmitInfo2. */
+            stagger_submissions = false;
         }
     }
 
@@ -30471,6 +30535,13 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
 
             if (low_latency_swapchain)
                 dxgi_vk_swap_chain_decref(low_latency_swapchain);
+        }
+
+        if (active_markers)
+        {
+            markers_copy = *active_markers;
+            markers_copy.pNext = submit->pNext;
+            submit->pNext = &markers_copy;
         }
 
         if (is_first)
@@ -31184,6 +31255,7 @@ static void d3d12_command_queue_process_execute(struct d3d12_command_queue *queu
     vkd3d_free(execute->cmd);
     vkd3d_free(execute->cmd_cost);
     vkd3d_free(execute->transitions);
+    vkd3d_free(execute->markers_owned_buf);
 #ifdef VKD3D_ENABLE_BREADCRUMBS
     for (i = 0; i < execute->breadcrumb_indices_count; i++)
     {
@@ -32800,4 +32872,283 @@ bool vk_image_memory_barrier_for_initial_transition(const struct d3d12_resource 
           resource, barrier->oldLayout, barrier->newLayout);
 
     return true;
+}
+
+static struct d3d12_command_queue *d3d12_command_queue_from_iface(ID3D12CommandQueue *iface)
+{
+    if (!iface || iface->lpVtbl != &d3d12_command_queue_vtbl)
+        return NULL;
+
+    return impl_from_ID3D12CommandQueue(iface);
+}
+
+void d3d12_command_list_execute_bundle_timestamp(d3d12_command_list_iface *iface,
+        uint32_t relative_slot, bool top_of_pipe)
+{
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
+    struct d3d12_query_heap *heap = list->bundle_timestamp_heap;
+    uint64_t slot;
+
+    if (!heap)
+        return;
+
+    slot = (uint64_t)list->bundle_timestamp_base_slot + (uint64_t)relative_slot;
+    if (slot >= heap->desc.Count)
+    {
+        WARN("Bundle timestamp slot %"PRIu64" out of range for heap %p (count %u).\n",
+                slot, heap, heap->desc.Count);
+        return;
+    }
+
+    d3d12_command_list_flush_dgc_batch(list);
+    d3d12_command_list_track_query_heap(list, heap);
+    d3d12_command_list_emit_timestamp(list, heap, (UINT)slot, top_of_pipe);
+}
+
+HRESULT vkd3d_command_list_write_timestamp(ID3D12GraphicsCommandList *command_list,
+        ID3D12QueryHeap *query_heap, UINT index, bool top_of_pipe)
+{
+    struct d3d12_command_list *list;
+    struct d3d12_query_heap *heap;
+    struct d3d12_bundle *bundle;
+
+    if (!command_list)
+        return E_INVALIDARG;
+
+    if ((bundle = d3d12_bundle_from_iface(command_list)))
+    {
+        if (query_heap)
+            return E_INVALIDARG;
+
+        return d3d12_bundle_record_write_timestamp(bundle, index, top_of_pipe);
+    }
+
+    if (!(list = d3d12_command_list_from_iface((ID3D12CommandList *)command_list)))
+        return E_INVALIDARG;
+
+    if (!list->is_recording || !query_heap)
+        return E_INVALIDARG;
+
+    if (!(heap = d3d12_query_heap_from_iface(query_heap)))
+        return E_INVALIDARG;
+
+    if (heap->device != list->device || index >= heap->desc.Count)
+        return E_INVALIDARG;
+
+    switch (list->type)
+    {
+        case D3D12_COMMAND_LIST_TYPE_DIRECT:
+        case D3D12_COMMAND_LIST_TYPE_COMPUTE:
+            if (heap->desc.Type != D3D12_QUERY_HEAP_TYPE_TIMESTAMP)
+                return E_INVALIDARG;
+            break;
+
+        case D3D12_COMMAND_LIST_TYPE_COPY:
+            if (heap->desc.Type != D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP)
+                return E_INVALIDARG;
+            break;
+
+        default:
+            return E_INVALIDARG;
+    }
+
+    d3d12_command_list_flush_dgc_batch(list);
+    d3d12_command_list_track_query_heap(list, heap);
+    d3d12_command_list_emit_timestamp(list, heap, index, top_of_pipe);
+    return S_OK;
+}
+
+HRESULT vkd3d_command_list_execute_bundle_with_timestamps(ID3D12GraphicsCommandList *parent_list,
+        ID3D12GraphicsCommandList *bundle_list, ID3D12QueryHeap *parent_query_heap, UINT base_slot)
+{
+    struct d3d12_query_heap *heap = NULL;
+    struct d3d12_query_heap *prev_heap;
+    struct d3d12_command_list *parent;
+    struct d3d12_bundle *bundle;
+    uint32_t prev_base_slot;
+
+    if (!(parent = d3d12_command_list_from_iface((ID3D12CommandList *)parent_list)))
+        return E_INVALIDARG;
+
+    if (parent->type != D3D12_COMMAND_LIST_TYPE_DIRECT || !parent->is_recording)
+        return E_INVALIDARG;
+
+    if (!(bundle = d3d12_bundle_from_iface(bundle_list)))
+        return E_INVALIDARG;
+
+    if (bundle->is_recording || bundle->device != parent->device)
+        return E_INVALIDARG;
+
+    if (parent_query_heap)
+    {
+        if (!(heap = d3d12_query_heap_from_iface(parent_query_heap)))
+            return E_INVALIDARG;
+
+        if (heap->device != parent->device || heap->desc.Type != D3D12_QUERY_HEAP_TYPE_TIMESTAMP)
+            return E_INVALIDARG;
+    }
+
+    prev_heap = parent->bundle_timestamp_heap;
+    prev_base_slot = parent->bundle_timestamp_base_slot;
+    parent->bundle_timestamp_heap = heap;
+    parent->bundle_timestamp_base_slot = base_slot;
+
+    d3d12_bundle_execute(bundle, &parent->ID3D12GraphicsCommandList_iface);
+
+    parent->bundle_timestamp_heap = prev_heap;
+    parent->bundle_timestamp_base_slot = prev_base_slot;
+    return S_OK;
+}
+
+static bool d3d12_validate_submit_markers(const struct bc250_submit_markers_info *markers)
+{
+    uint32_t i;
+
+    if (!markers || markers->sType != BC250_SUBMIT_MARKERS_STYPE ||
+            markers->version != BC250_SUBMIT_MARKERS_VERSION ||
+            markers->size != sizeof(*markers))
+        return false;
+
+    if (markers->history_header_seq && markers->history_memory == VK_NULL_HANDLE)
+        return false;
+
+    if (markers->marker_log_type == 0u)
+    {
+        if (markers->batched_marker_count != 0 || markers->batched_markers != NULL)
+            return false;
+    }
+    else if (markers->marker_log_type == 3u)
+    {
+        if (!markers->batched_marker_count || !markers->batched_markers)
+            return false;
+
+        for (i = 0; i < markers->batched_marker_count; i++)
+        {
+            const struct bc250_submit_batched_marker *bm = &markers->batched_markers[i];
+
+            if (!bm->rt_command_list || !bm->completed_seq_low ||
+                    !bm->completed_seq_low_size || (bm->completed_seq_low_size & (sizeof(uint32_t) - 1u)))
+                return false;
+        }
+    }
+    else
+    {
+        return false;
+    }
+
+    return true;
+}
+
+static struct bc250_submit_markers_info *d3d12_command_queue_clone_markers(
+        const struct bc250_submit_markers_info *src)
+{
+    size_t total, bm_offset, seq_offset, bm_bytes;
+    struct bc250_submit_batched_marker *dst_bm = NULL;
+    struct bc250_submit_markers_info *dst;
+    unsigned char *raw;
+    uint32_t i;
+
+    total = align(sizeof(*dst), 8);
+    bm_offset = total;
+
+    if (src->batched_marker_count > (SIZE_MAX - total) / sizeof(*dst_bm))
+        return NULL;
+    bm_bytes = (size_t)src->batched_marker_count * sizeof(*dst_bm);
+    total += bm_bytes;
+    seq_offset = align(total, 4);
+    if (seq_offset < total)
+        return NULL;
+    total = seq_offset;
+
+    for (i = 0; i < src->batched_marker_count; i++)
+    {
+        size_t sz = src->batched_markers[i].completed_seq_low_size;
+        if (sz > SIZE_MAX - total)
+            return NULL;
+        total += sz;
+    }
+
+    if (!(raw = vkd3d_malloc(total)))
+        return NULL;
+
+    dst = (struct bc250_submit_markers_info *)raw;
+    *dst = *src;
+    dst->pNext = NULL;
+
+    if (src->batched_marker_count)
+    {
+        unsigned char *seq_cursor = raw + seq_offset;
+
+        dst_bm = (struct bc250_submit_batched_marker *)(raw + bm_offset);
+        dst->batched_markers = dst_bm;
+        for (i = 0; i < src->batched_marker_count; i++)
+        {
+            size_t sz = src->batched_markers[i].completed_seq_low_size;
+
+            dst_bm[i] = src->batched_markers[i];
+            memcpy(seq_cursor, src->batched_markers[i].completed_seq_low, sz);
+            dst_bm[i].completed_seq_low = (const uint32_t *)seq_cursor;
+            seq_cursor += sz;
+        }
+    }
+    else
+    {
+        dst->batched_markers = NULL;
+    }
+
+    return dst;
+}
+
+HRESULT vkd3d_command_queue_execute_command_lists_with_markers(ID3D12CommandQueue *command_queue,
+        UINT command_list_count, ID3D12CommandList *const *command_lists,
+        const struct bc250_submit_markers_info *markers)
+{
+    struct d3d12_command_queue *queue;
+    struct bc250_submit_markers_info *owned = NULL;
+    UINT i;
+
+    if (!(queue = d3d12_command_queue_from_iface(command_queue)))
+        return E_INVALIDARG;
+
+    if (!markers)
+    {
+        if (command_list_count && !command_lists)
+            return E_INVALIDARG;
+
+        d3d12_command_queue_execute_command_lists_impl(queue,
+                command_list_count, command_lists, NULL, NULL);
+        return S_OK;
+    }
+
+    if (!command_list_count || !command_lists)
+        return E_INVALIDARG;
+
+    if (!d3d12_validate_submit_markers(markers))
+        return E_INVALIDARG;
+
+    for (i = 0; i < command_list_count; i++)
+    {
+        struct d3d12_command_list *cmd_list = d3d12_command_list_from_iface(command_lists[i]);
+
+        if (!cmd_list || cmd_list->device != queue->device ||
+                cmd_list->type != queue->desc.Type ||
+                cmd_list->is_recording || !cmd_list->submit_allocator)
+            return E_INVALIDARG;
+    }
+
+    if (queue->device->inline_queues)
+    {
+        d3d12_command_queue_execute_command_lists_impl(queue,
+                command_list_count, command_lists, markers, NULL);
+    }
+    else
+    {
+        if (!(owned = d3d12_command_queue_clone_markers(markers)))
+            return E_OUTOFMEMORY;
+
+        d3d12_command_queue_execute_command_lists_impl(queue,
+                command_list_count, command_lists, owned, owned);
+    }
+
+    return S_OK;
 }

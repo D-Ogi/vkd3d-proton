@@ -254,6 +254,9 @@ void *d3d12_bundle_add_command(struct d3d12_bundle *bundle, pfn_d3d12_bundle_com
 {
     struct d3d12_bundle_command *command = d3d12_bundle_allocator_alloc_chunk_data(bundle->allocator, size);
 
+    if (!command)
+        return NULL;
+
     command->proc = proc;
     command->next = NULL;
 
@@ -1931,4 +1934,34 @@ struct d3d12_bundle *d3d12_bundle_from_iface(ID3D12GraphicsCommandList *iface)
         return NULL;
 
     return impl_from_ID3D12GraphicsCommandList((d3d12_command_list_iface *)iface);
+}
+
+struct d3d12_bundle_write_timestamp_command
+{
+    struct d3d12_bundle_command command;
+    uint32_t relative_slot;
+    bool top_of_pipe;
+};
+
+static void d3d12_bundle_exec_write_timestamp(d3d12_command_list_iface *list, const void *args_v)
+{
+    const struct d3d12_bundle_write_timestamp_command *args = args_v;
+
+    d3d12_command_list_execute_bundle_timestamp(list, args->relative_slot, args->top_of_pipe);
+}
+
+HRESULT d3d12_bundle_record_write_timestamp(struct d3d12_bundle *bundle,
+        uint32_t relative_slot, bool top_of_pipe)
+{
+    struct d3d12_bundle_write_timestamp_command *args;
+
+    if (!bundle || !bundle->is_recording || !bundle->allocator)
+        return E_INVALIDARG;
+
+    if (!(args = d3d12_bundle_add_command(bundle, &d3d12_bundle_exec_write_timestamp, sizeof(*args))))
+        return E_OUTOFMEMORY;
+
+    args->relative_slot = relative_slot;
+    args->top_of_pipe = top_of_pipe;
+    return S_OK;
 }

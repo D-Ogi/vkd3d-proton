@@ -329,6 +329,40 @@ HRESULT vkd3d_query_image_surface(ID3D12Device *device, const D3D12_RESOURCE_DES
 HRESULT vkd3d_query_image_planes(ID3D12Device *device, const D3D12_RESOURCE_DESC1 *desc,
         uint32_t capacity, uint32_t *plane_count, struct bc250_image_surface *surfaces);
 
+/* Engine ABI 1.15 (BD-506): top-of-pipe/end-of-pipe timestamps, bundle timestamp replay, and
+ * annotated ExecuteCommandLists carrying BC250_SUBMIT_MARKERS_STYPE in VkSubmitInfo2.pNext. */
+#define BC250_SUBMIT_MARKERS_STYPE   0x42434839u
+#define BC250_SUBMIT_MARKERS_VERSION 1u
+
+struct bc250_submit_batched_marker
+{
+    void *rt_command_list;
+    const uint32_t *completed_seq_low;
+    uint32_t first_api_seq_high;
+    uint32_t completed_seq_low_size;
+};
+
+struct bc250_submit_markers_info
+{
+    uint32_t sType;
+    const void *pNext;
+    uint32_t version;
+    uint32_t size;
+    uint32_t marker_log_type;
+    uint32_t batched_marker_count;
+    const struct bc250_submit_batched_marker *batched_markers;
+    VkDeviceMemory history_memory;
+    uint32_t *history_header_seq;
+};
+
+HRESULT vkd3d_command_list_write_timestamp(ID3D12GraphicsCommandList *command_list,
+        ID3D12QueryHeap *query_heap, UINT32 index, bool top_of_pipe);
+HRESULT vkd3d_command_list_execute_bundle_with_timestamps(ID3D12GraphicsCommandList *parent_list,
+        ID3D12GraphicsCommandList *bundle_list, ID3D12QueryHeap *parent_query_heap, UINT32 base_slot);
+HRESULT vkd3d_command_queue_execute_command_lists_with_markers(ID3D12CommandQueue *command_queue,
+        UINT32 command_list_count, ID3D12CommandList * const *command_lists,
+        const struct bc250_submit_markers_info *markers);
+
 ULONG vkd3d_resource_decref(ID3D12Resource *resource);
 ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 

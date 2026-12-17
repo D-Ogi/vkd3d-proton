@@ -426,7 +426,8 @@ extern "C" {
 /* 1.12 appends QueryImageSurface and answers BC250_VKD3D_FEATURE_SURFACE_EQUATIONS (V16). */
 /* 1.13 answers BC250_VKD3D_FEATURE_VRS_CONTRACT (V17, M922 guard); BC250_VKD3D_ENGINE_FUNCS layout unchanged. */
 /* 1.14 appends QueryImagePlanes (V16 planar YUV: 1..3 contiguous colour planes such as NV12/P010/P016). */
-#define BC250_VKD3D_ENGINE_ABI_MINOR 14u
+/* 1.15 appends WriteTimestamp, ExecuteBundleWithTimestamps, and ExecuteCommandListsWithMarkers (BD-506). */
+#define BC250_VKD3D_ENGINE_ABI_MINOR 15u
 #define BC250_VKD3D_ENGINE_ABI_VERSION ((BC250_VKD3D_ENGINE_ABI_MAJOR << 16) | BC250_VKD3D_ENGINE_ABI_MINOR)
 
 #define BC250_VKD3D_QUEUE_MODE_THREADED 0u         /* V3; also the mode when the 1.1 fields are absent */
@@ -728,6 +729,29 @@ typedef struct BC250_VKD3D_PARTIAL_GRAPHICS_DESC
 /* 1.9: fixed PS compilation property, independent of the final blend factors. */
 #define BC250_VKD3D_PARTIAL_DUAL_SOURCE_BLEND 0x40000000u
 
+/* 1.15, BD-506: batched marker data and history buffer submission annotation. */
+#define BC250_VKD3D_MARKER_LOG_TYPE_NONE    0u
+#define BC250_VKD3D_MARKER_LOG_TYPE_BATCHED 3u
+
+typedef struct BC250_VKD3D_BATCHED_MARKER
+{
+    void *RtCommandList;
+    const UINT32 *CompletedSeqLow;
+    UINT32 FirstApiSeqHigh;
+    UINT32 CompletedSeqLowSize;
+} BC250_VKD3D_BATCHED_MARKER;
+
+typedef struct BC250_VKD3D_SUBMIT_MARKERS
+{
+    UINT32 Size;
+    UINT32 MarkerLogType;
+    UINT32 BatchedMarkerCount;
+    UINT32 Reserved;
+    const BC250_VKD3D_BATCHED_MARKER *BatchedMarkers;
+    VkDeviceMemory HistoryMemory;
+    UINT32 *HistoryHeaderSeq;
+} BC250_VKD3D_SUBMIT_MARKERS;
+
 typedef struct BC250_VKD3D_ENGINE_FUNCS
 {
     UINT32 Size;                                   /* set by the caller; the engine fills at most this much */
@@ -834,6 +858,24 @@ typedef struct BC250_VKD3D_ENGINE_FUNCS
      * description outside V16's shape, and E_NOTIMPL when the hosted ICD gives no surface for the image. */
     HRESULT (APIENTRY *QueryImagePlanes)(void *device, const struct D3D12_RESOURCE_DESC1 *desc,
             UINT32 capacity, UINT32 *planeCount, BC250_VKD3D_IMAGE_SURFACE *planes);
+
+    /* 1.15, BD-506. Write a top-of-pipe or end-of-pipe GPU timestamp query on a recording command list
+     * (DIRECT, COMPUTE, or COPY), or record a relative timestamp slot op on a recording BUNDLE
+     * (queryHeap == NULL). Returns S_OK on success, E_INVALIDARG on bad arguments or state, or E_OUTOFMEMORY. */
+    HRESULT (APIENTRY *WriteTimestamp)(void *commandList, void *queryHeap, UINT32 index, BOOL topOfPipe);
+
+    /* 1.15, BD-506. Replay a closed BUNDLE into a recording DIRECT command list, emitting recorded relative
+     * bundle timestamp ops into parentQueryHeap at baseSlot + relativeSlot (or skipping them when
+     * parentQueryHeap == NULL). */
+    HRESULT (APIENTRY *ExecuteBundleWithTimestamps)(void *parentList, void *bundleList,
+            void *parentQueryHeap, UINT32 baseSlot);
+
+    /* 1.15, BD-506. ExecuteCommandLists with optional WDDM2 batched marker and history buffer annotation.
+     * When markers != NULL, forces all commandLists into one VkSubmitInfo2 carrying BC250_SUBMIT_MARKERS_STYPE
+     * in pNext (refusal rule R1 drops the annotation and submits unannotated if a fallback-queue or serialized
+     * cross-queue transition split is required). */
+    HRESULT (APIENTRY *ExecuteCommandListsWithMarkers)(void *commandQueue, UINT32 numCommandLists,
+            void *const *commandLists, const BC250_VKD3D_SUBMIT_MARKERS *markers);
 } BC250_VKD3D_ENGINE_FUNCS;
 
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_3 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, CreatePartialGraphicsLibrary))
@@ -843,6 +885,8 @@ typedef struct BC250_VKD3D_ENGINE_FUNCS
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryImageSurface))
 /* The 1.12/1.13 layout of the function table ends with QueryImageSurface; a 1.12 or 1.13 shell passes it. */
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryImagePlanes))
+/* The 1.14 layout of the function table ends with QueryImagePlanes; a 1.14 shell passes it. */
+#define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_14 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, WriteTimestamp))
 
 typedef struct BC250_VKD3D_ENGINE_FUNCS_1_0
 {
@@ -920,7 +964,22 @@ BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_11_tail,
 BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_12_tail,
         BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13 == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11 + sizeof(void *));
 BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_14_tail,
-        sizeof(BC250_VKD3D_ENGINE_FUNCS) == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13 + sizeof(void *));
+        BC250_VKD3D_ENGINE_FUNCS_SIZE_1_14 == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13 + sizeof(void *));
+BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_15_tail,
+        offsetof(BC250_VKD3D_ENGINE_FUNCS, ExecuteBundleWithTimestamps)
+                == offsetof(BC250_VKD3D_ENGINE_FUNCS, WriteTimestamp) + sizeof(void *)
+        && offsetof(BC250_VKD3D_ENGINE_FUNCS, ExecuteCommandListsWithMarkers)
+                == offsetof(BC250_VKD3D_ENGINE_FUNCS, ExecuteBundleWithTimestamps) + sizeof(void *)
+        && sizeof(BC250_VKD3D_ENGINE_FUNCS) == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_14 + 3 * sizeof(void *));
+BC250_VKD3D_STATIC_ASSERT(submit_markers_layout,
+        sizeof(BC250_VKD3D_BATCHED_MARKER) == (sizeof(void *) == 8 ? 24 : 16)
+        && offsetof(BC250_VKD3D_BATCHED_MARKER, CompletedSeqLow) == sizeof(void *)
+        && offsetof(BC250_VKD3D_BATCHED_MARKER, FirstApiSeqHigh) == 2 * sizeof(void *)
+        && offsetof(BC250_VKD3D_BATCHED_MARKER, CompletedSeqLowSize) == 2 * sizeof(void *) + 4
+        && sizeof(BC250_VKD3D_SUBMIT_MARKERS) == 40
+        && offsetof(BC250_VKD3D_SUBMIT_MARKERS, BatchedMarkers) == 16
+        && offsetof(BC250_VKD3D_SUBMIT_MARKERS, HistoryMemory) == 24
+        && offsetof(BC250_VKD3D_SUBMIT_MARKERS, HistoryHeaderSeq) == 32);
 BC250_VKD3D_STATIC_ASSERT(vrs_contract_layout,
         sizeof(BC250_VKD3D_VRS_CONTRACT) == 32
         && offsetof(BC250_VKD3D_VRS_CONTRACT, EmulatedVrs) == 24

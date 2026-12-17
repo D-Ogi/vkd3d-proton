@@ -2007,6 +2007,14 @@ static inline struct d3d12_query_heap *impl_from_ID3D12QueryHeap(ID3D12QueryHeap
     return CONTAINING_RECORD(iface, struct d3d12_query_heap, ID3D12QueryHeap_iface);
 }
 
+static inline struct d3d12_query_heap *d3d12_query_heap_from_iface(ID3D12QueryHeap *iface)
+{
+    extern CONST_VTBL struct ID3D12QueryHeapVtbl d3d12_query_heap_vtbl;
+    if (!iface || iface->lpVtbl != &d3d12_query_heap_vtbl)
+        return NULL;
+    return CONTAINING_RECORD(iface, struct d3d12_query_heap, ID3D12QueryHeap_iface);
+}
+
 static inline VkQueryPipelineStatisticFlags vkd3d_pipeline_statistics_flags(bool include_mesh_shader)
 {
     VkQueryPipelineStatisticFlags flags =
@@ -4323,10 +4331,15 @@ struct d3d12_command_list
         uint32_t dispatch_count;
     } timestamp_profiler;
 #endif
+    /* Temporary replay state for ExecuteBundleWithTimestamps (ABI 1.15, BD-506). */
+    struct d3d12_query_heap *bundle_timestamp_heap;
+    uint32_t bundle_timestamp_base_slot;
 };
 
 HRESULT d3d12_command_list_create(struct d3d12_device *device,
         UINT node_mask, D3D12_COMMAND_LIST_TYPE type, struct d3d12_command_list **list);
+void d3d12_command_list_execute_bundle_timestamp(d3d12_command_list_iface *iface,
+        uint32_t relative_slot, bool top_of_pipe);
 bool d3d12_command_list_reset_query(struct d3d12_command_list *list,
         VkQueryPool vk_pool, uint32_t index);
 void d3d12_command_list_end_current_render_pass(struct d3d12_command_list *list, bool suspend);
@@ -4503,6 +4516,8 @@ struct d3d12_bundle
 
 HRESULT d3d12_bundle_create(struct d3d12_device *device,
         UINT node_mask, D3D12_COMMAND_LIST_TYPE type, struct d3d12_bundle **bundle);
+HRESULT d3d12_bundle_record_write_timestamp(struct d3d12_bundle *bundle,
+        uint32_t relative_slot, bool top_of_pipe);
 void d3d12_bundle_execute(struct d3d12_bundle *bundle, d3d12_command_list_iface *list);
 struct d3d12_bundle *d3d12_bundle_from_iface(ID3D12GraphicsCommandList *iface);
 
@@ -4617,6 +4632,10 @@ struct d3d12_command_queue_submission_execute
 #endif
 
     struct vkd3d_queue_timeline_trace_cookie timeline_cookie;
+
+    /* Optional BD-506 marker + history buffer annotation chained into VkSubmitInfo2.pNext. */
+    const struct bc250_submit_markers_info *markers;
+    void *markers_owned_buf;
 
     bool debug_capture;
 };

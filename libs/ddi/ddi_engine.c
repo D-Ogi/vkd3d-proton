@@ -1042,6 +1042,84 @@ static HRESULT APIENTRY bc250_create_linked_graphics_pipeline(void *device,
             count, !!optimize, riid, pipeline);
 }
 
+BC250_VKD3D_STATIC_ASSERT(batched_marker_abi_size,
+        sizeof(BC250_VKD3D_BATCHED_MARKER) == sizeof(struct bc250_submit_batched_marker));
+BC250_VKD3D_STATIC_ASSERT(batched_marker_abi_rt_off,
+        offsetof(BC250_VKD3D_BATCHED_MARKER, RtCommandList) == offsetof(struct bc250_submit_batched_marker, rt_command_list));
+BC250_VKD3D_STATIC_ASSERT(batched_marker_abi_seq_off,
+        offsetof(BC250_VKD3D_BATCHED_MARKER, CompletedSeqLow) == offsetof(struct bc250_submit_batched_marker, completed_seq_low));
+BC250_VKD3D_STATIC_ASSERT(batched_marker_abi_high_off,
+        offsetof(BC250_VKD3D_BATCHED_MARKER, FirstApiSeqHigh) == offsetof(struct bc250_submit_batched_marker, first_api_seq_high));
+BC250_VKD3D_STATIC_ASSERT(batched_marker_abi_sz_off,
+        offsetof(BC250_VKD3D_BATCHED_MARKER, CompletedSeqLowSize) == offsetof(struct bc250_submit_batched_marker, completed_seq_low_size));
+#ifdef _WIN64
+BC250_VKD3D_STATIC_ASSERT(submit_markers_info_abi_layout,
+        sizeof(struct bc250_submit_markers_info) == 56u &&
+        offsetof(struct bc250_submit_markers_info, pNext) == 8u &&
+        offsetof(struct bc250_submit_markers_info, version) == 16u &&
+        offsetof(struct bc250_submit_markers_info, size) == 20u &&
+        offsetof(struct bc250_submit_markers_info, marker_log_type) == 24u &&
+        offsetof(struct bc250_submit_markers_info, batched_marker_count) == 28u &&
+        offsetof(struct bc250_submit_markers_info, batched_markers) == 32u &&
+        offsetof(struct bc250_submit_markers_info, history_memory) == 40u &&
+        offsetof(struct bc250_submit_markers_info, history_header_seq) == 48u);
+#else
+BC250_VKD3D_STATIC_ASSERT(submit_markers_info_abi_layout,
+        sizeof(struct bc250_submit_markers_info) == 48u &&
+        offsetof(struct bc250_submit_markers_info, pNext) == 4u &&
+        offsetof(struct bc250_submit_markers_info, version) == 8u &&
+        offsetof(struct bc250_submit_markers_info, size) == 12u &&
+        offsetof(struct bc250_submit_markers_info, marker_log_type) == 16u &&
+        offsetof(struct bc250_submit_markers_info, batched_marker_count) == 20u &&
+        offsetof(struct bc250_submit_markers_info, batched_markers) == 24u &&
+        offsetof(struct bc250_submit_markers_info, history_memory) == 32u &&
+        offsetof(struct bc250_submit_markers_info, history_header_seq) == 40u);
+#endif
+
+static HRESULT APIENTRY bc250_write_timestamp(void *commandList, void *queryHeap,
+        UINT32 index, BOOL topOfPipe)
+{
+    return vkd3d_command_list_write_timestamp((ID3D12GraphicsCommandList *)commandList,
+            (ID3D12QueryHeap *)queryHeap, index, topOfPipe != FALSE);
+}
+
+static HRESULT APIENTRY bc250_execute_bundle_with_timestamps(void *parentList, void *bundleList,
+        void *parentQueryHeap, UINT32 baseSlot)
+{
+    return vkd3d_command_list_execute_bundle_with_timestamps((ID3D12GraphicsCommandList *)parentList,
+            (ID3D12GraphicsCommandList *)bundleList, (ID3D12QueryHeap *)parentQueryHeap, baseSlot);
+}
+
+static HRESULT APIENTRY bc250_execute_command_lists_with_markers(void *commandQueue,
+        UINT32 numCommandLists, void *const *commandLists, const BC250_VKD3D_SUBMIT_MARKERS *markers)
+{
+    struct bc250_submit_markers_info info;
+
+    if (!commandQueue)
+        return E_INVALIDARG;
+
+    if (!markers)
+        return vkd3d_command_queue_execute_command_lists_with_markers((ID3D12CommandQueue *)commandQueue,
+                numCommandLists, (ID3D12CommandList *const *)commandLists, NULL);
+
+    if (markers->Size != sizeof(*markers) || markers->Reserved != 0)
+        return E_INVALIDARG;
+
+    memset(&info, 0, sizeof(info));
+    info.sType = BC250_SUBMIT_MARKERS_STYPE;
+    info.pNext = NULL;
+    info.version = BC250_SUBMIT_MARKERS_VERSION;
+    info.size = sizeof(info);
+    info.marker_log_type = markers->MarkerLogType;
+    info.batched_marker_count = markers->BatchedMarkerCount;
+    info.batched_markers = (const struct bc250_submit_batched_marker *)markers->BatchedMarkers;
+    info.history_memory = markers->HistoryMemory;
+    info.history_header_seq = markers->HistoryHeaderSeq;
+
+    return vkd3d_command_queue_execute_command_lists_with_markers((ID3D12CommandQueue *)commandQueue,
+            numCommandLists, (ID3D12CommandList *const *)commandLists, &info);
+}
+
 HRESULT APIENTRY Bc250Vkd3dEngineGetFuncs(UINT32 abiVersion, BC250_VKD3D_ENGINE_FUNCS *funcs)
 {
     BC250_VKD3D_ENGINE_FUNCS out;
@@ -1091,6 +1169,12 @@ HRESULT APIENTRY Bc250Vkd3dEngineGetFuncs(UINT32 abiVersion, BC250_VKD3D_ENGINE_
         out.QueryImageSurface = bc250_query_image_surface;
     if (minor >= 14)
         out.QueryImagePlanes = bc250_query_image_planes;
+    if (minor >= 15)
+    {
+        out.WriteTimestamp = bc250_write_timestamp;
+        out.ExecuteBundleWithTimestamps = bc250_execute_bundle_with_timestamps;
+        out.ExecuteCommandListsWithMarkers = bc250_execute_command_lists_with_markers;
+    }
     /* Fill at most Size bytes: a 1.0 structure ends before CreateCommandQueue, a 1.1 structure before
      * GetVulkanHandles, a 1.2 structure before QueryLinearImage, and a larger one keeps its zeroed tail. */
     memset(funcs, 0, size);
