@@ -6021,16 +6021,47 @@ static void d3d12_command_list_end_active_query(struct d3d12_command_list *list,
     query->state = VKD3D_ACTIVE_QUERY_ENDED;
 }
 
+static bool d3d12_command_list_push_active_query_segment(struct d3d12_command_list *list,
+        struct vkd3d_active_query *query)
+{
+    struct vkd3d_active_query_segment *segment;
+    uint32_t seg_index;
+
+    if (!vkd3d_array_reserve((void **)&list->active_query_segments, &list->active_query_segments_size,
+            list->active_query_segments_count + 1, sizeof(*list->active_query_segments)))
+    {
+        ERR("Failed to allocate active query segment.\n");
+        d3d12_command_list_mark_out_of_memory(list, "Failed to allocate active query segment.\n");
+        return false;
+    }
+
+    seg_index = (uint32_t)list->active_query_segments_count++;
+    segment = &list->active_query_segments[seg_index];
+    segment->vk_pool = query->vk_pool;
+    segment->vk_index = query->vk_index;
+    segment->next = query->prev_segment;
+    query->prev_segment = seg_index;
+    return true;
+}
+
 static void d3d12_command_list_reset_active_query(struct d3d12_command_list *list,
         struct vkd3d_active_query *query)
 {
-    if (!d3d12_command_list_add_pending_query(list, query))
-        return;
+    VkQueryPool new_pool;
+    uint32_t new_index;
 
     if (!d3d12_command_allocator_allocate_query_from_heap_type(list->allocator,
-            query->heap->desc.Type, &query->vk_pool, &query->vk_index))
+            query->heap->desc.Type, &new_pool, &new_index))
+    {
+        d3d12_command_list_mark_as_invalid(list, "Failed to allocate virtual query.\n");
+        return;
+    }
+
+    if (!d3d12_command_list_push_active_query_segment(list, query))
         return;
 
+    query->vk_pool = new_pool;
+    query->vk_index = new_index;
     query->state = VKD3D_ACTIVE_QUERY_RESET;
 }
 
@@ -6038,6 +6069,30 @@ static bool d3d12_command_list_enable_query(struct d3d12_command_list *list,
         struct d3d12_query_heap *heap, uint32_t index, D3D12_QUERY_TYPE type)
 {
     struct vkd3d_active_query *query;
+    VkQueryPool vk_pool;
+    uint32_t vk_index;
+
+    /* Discard any stale ungathered segments from an abandoned earlier lifetime
+     * of the same (heap, index); any pending ResolveQueryData for this slot has
+     * already been flushed in BeginQuery. */
+    if (list->pending_queries_count)
+    {
+        size_t src, dst;
+
+        for (src = 0, dst = 0; src < list->pending_queries_count; src++)
+        {
+            if (list->pending_queries[src].heap == heap && list->pending_queries[src].index == index)
+                continue;
+            if (dst < src)
+                list->pending_queries[dst] = list->pending_queries[src];
+            dst++;
+        }
+        list->pending_queries_count = dst;
+    }
+
+    if (!d3d12_command_allocator_allocate_query_from_heap_type(list->allocator,
+            heap->desc.Type, &vk_pool, &vk_index))
+        return false;
 
     if (!vkd3d_array_reserve((void **)&list->active_queries, &list->active_queries_size,
             list->active_queries_count + 1, sizeof(*list->active_queries)))
@@ -6050,13 +6105,11 @@ static bool d3d12_command_list_enable_query(struct d3d12_command_list *list,
     query->heap = heap;
     query->index = index;
     query->type = type;
+    query->vk_pool = vk_pool;
+    query->vk_index = vk_index;
     query->state = VKD3D_ACTIVE_QUERY_RESET;
     query->resolve_index = 0;
-
-    if (!d3d12_command_allocator_allocate_query_from_heap_type(list->allocator,
-            heap->desc.Type, &query->vk_pool, &query->vk_index))
-        return false;
-
+    query->prev_segment = ~0u;
     return true;
 }
 
@@ -6071,15 +6124,47 @@ static bool d3d12_command_list_disable_query(struct d3d12_command_list *list,
 
         if (query->heap == heap && query->index == index)
         {
-            if (!d3d12_command_list_add_pending_query(list, query))
-                return false;
+            struct vkd3d_active_query completed;
+            uint32_t seg;
 
             if (query->state == VKD3D_ACTIVE_QUERY_RESET)
                 d3d12_command_list_begin_active_query(list, query);
             if (query->state == VKD3D_ACTIVE_QUERY_BEGUN)
                 d3d12_command_list_end_active_query(list, query);
 
+            completed = *query;
+            seg = completed.prev_segment;
+            completed.prev_segment = ~0u;
+
             *query = list->active_queries[--list->active_queries_count];
+
+            if (!d3d12_command_list_add_pending_query(list, &completed))
+            {
+                if (!list->active_queries_count)
+                    list->active_query_segments_count = 0;
+                return false;
+            }
+
+            while (seg != ~0u)
+            {
+                const struct vkd3d_active_query_segment *segment = &list->active_query_segments[seg];
+                struct vkd3d_active_query prev_query = completed;
+
+                prev_query.vk_pool = segment->vk_pool;
+                prev_query.vk_index = segment->vk_index;
+                prev_query.state = VKD3D_ACTIVE_QUERY_ENDED;
+                seg = segment->next;
+
+                if (!d3d12_command_list_add_pending_query(list, &prev_query))
+                {
+                    if (!list->active_queries_count)
+                        list->active_query_segments_count = 0;
+                    return false;
+                }
+            }
+
+            if (!list->active_queries_count)
+                list->active_query_segments_count = 0;
             return true;
         }
     }
@@ -7795,6 +7880,7 @@ ULONG STDMETHODCALLTYPE d3d12_command_list_Release(d3d12_command_list_iface *ifa
         vkd3d_free(list->init_transitions);
         vkd3d_free(list->query_ranges.ranges);
         vkd3d_free(list->active_queries);
+        vkd3d_free(list->active_query_segments);
         vkd3d_free(list->pending_queries);
         vkd3d_free(list->dsv_resource_tracking);
         vkd3d_free(list->dsv_sample_locations);
@@ -8387,6 +8473,7 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
     list->init_transitions_count = 0;
     list->query_ranges.count = 0;
     list->active_queries_count = 0;
+    list->active_query_segments_count = 0;
     list->pending_queries_count = 0;
     list->dsv_resource_tracking_count = 0;
     list->dsv_sample_locations_count = 0;

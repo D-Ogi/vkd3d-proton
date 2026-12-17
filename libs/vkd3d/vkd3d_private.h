@@ -3567,6 +3567,13 @@ enum vkd3d_active_query_state
     VKD3D_ACTIVE_QUERY_ENDED,
 };
 
+struct vkd3d_active_query_segment
+{
+    VkQueryPool vk_pool;
+    uint32_t vk_index;
+    uint32_t next;
+};
+
 struct vkd3d_active_query
 {
     struct d3d12_query_heap *heap;
@@ -3576,6 +3583,7 @@ struct vkd3d_active_query
     uint32_t vk_index;
     enum vkd3d_active_query_state state;
     uint32_t resolve_index;
+    uint32_t prev_segment;
 };
 
 enum vkd3d_query_range_flag
@@ -4247,6 +4255,10 @@ struct d3d12_command_list
     struct vkd3d_active_query *active_queries;
     size_t active_queries_size;
     size_t active_queries_count;
+
+    struct vkd3d_active_query_segment *active_query_segments;
+    size_t active_query_segments_size;
+    size_t active_query_segments_count;
 
     struct vkd3d_active_query *pending_queries;
     size_t pending_queries_size;
