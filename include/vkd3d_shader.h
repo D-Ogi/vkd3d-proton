@@ -476,6 +476,9 @@ enum vkd3d_shader_target_extension
     /* OpCooperativeMatrixGetCoordinateEXT, which SM 6.10 Linear Algebra needs to address the elements
      * of a matrix. Independent of the conversions above: a driver can serve one and not the other. */
     VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_GET_COORDINATE,
+    /* DXIL 1.10 Linear Algebra opcodes 322..342 and optional BFloat16 matrix/convert support. */
+    VKD3D_SHADER_TARGET_EXTENSION_LINEAR_ALGEBRA,
+    VKD3D_SHADER_TARGET_EXTENSION_BFLOAT16,
     VKD3D_SHADER_TARGET_EXTENSION_COUNT,
 };
 
@@ -1357,6 +1360,9 @@ bool vkd3d_shader_hash_dxil_part(const struct vkd3d_shader_code *dxbc, vkd3d_sha
 
 /* Also returns global shader quirks which are added through config files. */
 uint64_t vkd3d_shader_get_revision(vkd3d_shader_quirks_t *aux_quirks);
+
+/* Whether the linked DXIL translator supports SM 6.10 Linear Algebra opcodes 322..342. */
+bool vkd3d_shader_supports_linear_algebra_translation(void);
 
 int vkd3d_shader_parse_root_signature_v_1_0(const struct vkd3d_shader_code *dxbc,
         struct vkd3d_versioned_root_signature_desc *desc,

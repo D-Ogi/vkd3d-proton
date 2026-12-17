@@ -872,6 +872,8 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
      * extensions accumulate into it and it is added once, as float8 above is. */
     dxil_spv_option_cooperative_matrix_maintenance1_support coopmat_maintenance1 =
             {{ DXIL_SPV_OPTION_COOPERATIVE_MATRIX_MAINTENANCE_1_SUPPORT }};
+    bool linear_algebra_requested = false;
+    bool bfloat16_requested = false;
     unsigned int i, j, max_tess_factor;
 
     if (!vkd3d_dxil_converter_can_use_soft_float_fp16_conv(compiler_args))
@@ -1410,6 +1412,14 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
             {
                 coopmat_maintenance1.get_coordinate = DXIL_SPV_TRUE;
             }
+            else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_LINEAR_ALGEBRA)
+            {
+                linear_algebra_requested = true;
+            }
+            else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_BFLOAT16)
+            {
+                bfloat16_requested = true;
+            }
             else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_SAMPLE_COUNT_CENTER_PATTERN_BIT)
             {
                 static const dxil_spv_option_sample_count_center_pattern_bit center_pattern = {
@@ -1594,6 +1604,30 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
     {
         ERR("dxil-spirv does not support COOPERATIVE_MATRIX_MAINTENANCE_1_SUPPORT.\n");
         return VKD3D_ERROR_NOT_IMPLEMENTED;
+    }
+
+    if (vkd3d_linear_algebra_option_is_requested(linear_algebra_requested))
+    {
+        const dxil_spv_option_linear_algebra_support linear_algebra =
+                { { DXIL_SPV_OPTION_LINEAR_ALGEBRA_SUPPORT }, DXIL_SPV_TRUE };
+
+        if (dxil_spv_converter_add_option(converter, &linear_algebra.base) != DXIL_SPV_SUCCESS)
+        {
+            ERR("dxil-spirv does not support LINEAR_ALGEBRA_SUPPORT.\n");
+            return VKD3D_ERROR_NOT_IMPLEMENTED;
+        }
+    }
+
+    if (vkd3d_bfloat16_option_is_requested(linear_algebra_requested, bfloat16_requested))
+    {
+        const dxil_spv_option_bfloat16_support bfloat16 =
+                { { DXIL_SPV_OPTION_BFLOAT16_SUPPORT }, DXIL_SPV_TRUE };
+
+        if (dxil_spv_converter_add_option(converter, &bfloat16.base) != DXIL_SPV_SUCCESS)
+        {
+            ERR("dxil-spirv does not support BFLOAT16_SUPPORT.\n");
+            return VKD3D_ERROR_NOT_IMPLEMENTED;
+        }
     }
 
     if ((max_tess_factor = vkd3d_shader_quirk_to_tess_factor_limit(quirks)))
@@ -3417,4 +3451,9 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
             entry_points, entry_point_size, entry_point_count,
             subobjects, subobjects_size, subobjects_count,
             NULL, NULL, NULL);
+}
+
+bool vkd3d_shader_supports_linear_algebra_translation(void)
+{
+    return dxil_spv_supports_linear_algebra_translation() == DXIL_SPV_TRUE;
 }

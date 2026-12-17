@@ -7257,7 +7257,12 @@ void d3d12_device_caps_init_feature_debug_break(struct d3d12_device *device);
 /* HLSL Linear Algebra (linear_algebra.c). */
 void d3d12_device_caps_init_feature_linear_algebra_support(struct d3d12_device *device);
 bool d3d12_device_supports_linear_algebra_vulkan_caps(const struct d3d12_device *device);
+bool d3d12_device_supports_linear_algebra_emu_caps(const struct d3d12_device *device);
+D3D12_LINEAR_ALGEBRA_TIER d3d12_device_determine_linear_algebra_tier_with_translator(
+        const struct d3d12_device *device, bool translator_supported);
 D3D12_LINEAR_ALGEBRA_TIER d3d12_device_determine_linear_algebra_tier(const struct d3d12_device *device);
+void d3d12_device_append_linear_algebra_shader_extensions(const struct d3d12_device *device,
+        enum vkd3d_shader_target_extension *extensions, unsigned int *extension_count);
 HRESULT d3d12_device_check_linear_algebra_matrix_operation_support(struct d3d12_device *device,
         D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT *data);
 HRESULT d3d12_device_check_linear_algebra_operation_enumeration(struct d3d12_device *device,

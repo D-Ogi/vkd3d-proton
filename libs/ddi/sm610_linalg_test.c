@@ -20,9 +20,11 @@
 #include "vkd3d_barrier_sync.h"
 #include "vkd3d_linear_algebra_layout.h"
 #include "vkd3d_coopmat_options.h"
+#include "../../subprojects/dxil-spirv/tests/sm610_linalg_ops_fixture.h"
 
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 bool vkd3d_debug_control_is_test_suite(void) { return false; }
@@ -875,6 +877,9 @@ static void init_mock_device(struct d3d12_device *device, bool coopmat, bool mai
     memset(device, 0, sizeof(*device));
     device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_10;
     device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+    device->device_info.vulkan_1_2_features.shaderFloat16 = VK_TRUE;
+    device->device_info.features2.features.shaderInt16 = VK_TRUE;
+    device->device_info.vulkan_1_1_features.storageBuffer16BitAccess = VK_TRUE;
 
     device->device_info.cooperative_matrix_features.cooperativeMatrix = coopmat ? VK_TRUE : VK_FALSE;
     device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixConversions =
@@ -888,6 +893,7 @@ static void init_mock_device(struct d3d12_device *device, bool coopmat, bool mai
             atomic_float_add ? VK_TRUE : VK_FALSE;
     device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix =
             native_fp8 ? VK_TRUE : VK_FALSE;
+    device->device_info.shader_bfloat16_features.shaderBFloat16Type = VK_TRUE;
     device->device_info.shader_bfloat16_features.shaderBFloat16CooperativeMatrix =
             native_bfloat16 ? VK_TRUE : VK_FALSE;
 
@@ -914,6 +920,14 @@ static void init_mock_device(struct d3d12_device *device, bool coopmat, bool mai
 static void init_mock_device_gfx10(struct d3d12_device *device)
 {
     init_mock_device(device, false, false, false, false, false, false, false);
+}
+
+/* GFX10 RADV profile (longVector + shared F32 atomic add + scalar BF16, no WMMA / no buffer F32 atomic add). */
+static void init_mock_device_gfx10_radv(struct d3d12_device *device)
+{
+    init_mock_device(device, false, false, false, true, false, false, false);
+    device->device_info.shader_atomic_float_features.shaderSharedFloat32AtomicAdd = VK_TRUE;
+    device->device_info.shader_bfloat16_features.shaderBFloat16Type = VK_TRUE;
 }
 
 /* GFX11 and GFX11_5: everything but native FP8 and native BF16. In the shipped build this profile does
@@ -951,6 +965,9 @@ static void init_mock_device_8bit_integer_shape(struct d3d12_device *device,
     memset(device, 0, sizeof(*device));
     device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_10;
     device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+    device->device_info.vulkan_1_2_features.shaderFloat16 = VK_TRUE;
+    device->device_info.features2.features.shaderInt16 = VK_TRUE;
+    device->device_info.vulkan_1_1_features.storageBuffer16BitAccess = VK_TRUE;
     device->device_info.cooperative_matrix_features.cooperativeMatrix = VK_TRUE;
     device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixConversions = VK_TRUE;
     device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate = VK_TRUE;
@@ -1238,21 +1255,71 @@ static void test_tier_per_ip(void)
     check_bool("no F16 into F16 multiply refuses the capabilities",
             d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
 
-    /* The tier itself. The shader translator cannot emit DXIL 322..342 yet, so every profile answers
-     * NOT_SUPPORTED however complete its Vulkan capabilities are. These are the checks that flip when
-     * the translator can emit those opcodes. */
-    init_mock_device_gfx10(device);
-    check_uint("GFX10 tier", d3d12_device_determine_linear_algebra_tier(device),
-            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
-    init_mock_device_gfx11(device);
-    check_uint("GFX11 tier without a translator", d3d12_device_determine_linear_algebra_tier(device),
-            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
-    init_mock_device_gfx11_7(device);
-    check_uint("GFX11_7 tier without a translator", d3d12_device_determine_linear_algebra_tier(device),
-            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+    /* The tier itself: linked dxil-spirv now implements DXIL 322..342 and reports true. */
+    check_bool("linked dxil-spirv reports Linear Algebra translation support",
+            vkd3d_shader_supports_linear_algebra_translation(), true);
+
+    /* Fail-closed when the translator reports false, even on a full HW-WMMA GPU. */
     init_mock_device_gfx12(device);
-    check_uint("GFX12 tier without a translator", d3d12_device_determine_linear_algebra_tier(device),
+    check_uint("GFX12 tier fails closed when translator reports false",
+            d3d12_device_determine_linear_algebra_tier_with_translator(device, false),
             D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+
+    /* Default config (emu=0): non-WMMA GPUs stay NOT_SUPPORTED; HW-WMMA GPUs get TIER_1_0. */
+    init_mock_device_gfx10(device);
+    check_uint("GFX10 tier (emu=0)", d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+    init_mock_device_gfx10_radv(device);
+    check_bool("GFX10 RADV has no Linear Algebra Vulkan capabilities",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+    check_bool("GFX10 RADV has no emu capabilities when emu=0",
+            d3d12_device_supports_linear_algebra_emu_caps(device), false);
+    check_uint("GFX10 RADV tier (emu=0)", d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+
+    init_mock_device_gfx11(device);
+#ifdef VKD3D_ENABLE_EXTENDED_EMULATION
+    check_uint("GFX11 tier with extended emulation", d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_1_0);
+#else
+    check_uint("GFX11 tier without native FP8 stays NOT_SUPPORTED",
+            d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+#endif
+    init_mock_device_gfx11_7(device);
+    check_uint("GFX11_7 tier promotes to TIER_1_0", d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_1_0);
+    init_mock_device_gfx12(device);
+    check_uint("GFX12 tier promotes to TIER_1_0", d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_1_0);
+
+    /* Explicit opt-in emulation toggle (VKD3D_CONFIG=linear_algebra_emu / BC250_LINEAR_ALGEBRA_EMU=1). */
+    vkd3d_config_flag_global_add(VKD3D_CONFIG_FLAG(LINEAR_ALGEBRA_EMU));
+
+    init_mock_device_gfx10_radv(device);
+    check_bool("GFX10 RADV Vulkan predicate stays false even when emu=1",
+            d3d12_device_supports_linear_algebra_vulkan_caps(device), false);
+    check_bool("GFX10 RADV emu predicate turns on when emu=1",
+            d3d12_device_supports_linear_algebra_emu_caps(device), true);
+    check_uint("GFX10 RADV tier promotes to TIER_1_0 when emu=1",
+            d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_1_0);
+    check_uint("GFX10 RADV tier fails closed when emu=1 and translator=false",
+            d3d12_device_determine_linear_algebra_tier_with_translator(device, false),
+            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+
+    /* Emulation still requires SM 6.10 and VK_EXT_shader_long_vector. */
+    init_mock_device_gfx10(device);
+    check_uint("GFX10 without longVector stays NOT_SUPPORTED even when emu=1",
+            d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+    init_mock_device_gfx10_radv(device);
+    device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_9;
+    check_uint("GFX10 RADV at SM 6.9 stays NOT_SUPPORTED even when emu=1",
+            d3d12_device_determine_linear_algebra_tier(device),
+            D3D12_LINEAR_ALGEBRA_TIER_NOT_SUPPORTED);
+
+    vkd3d_config_flag_global_remove(VKD3D_CONFIG_FLAG(LINEAR_ALGEBRA_EMU));
 
     vkd3d_free(device);
 }
@@ -1272,9 +1339,8 @@ static void test_feature_support(void)
         return;
     }
 
-    /* A part with every Vulkan capability the decision asks for: the answers below are what it gets,
-     * and they are the answers of a device without the tier. */
-    init_mock_device_gfx11_7(device);
+    /* A part without Linear Algebra (GFX10, emu=0): every operation answers not supported / 0 entries. */
+    init_mock_device_gfx10_radv(device);
     d3d12_device_caps_init_feature_linear_algebra_support(device);
 
     /* All three features are answered without a VkDevice, so QueryAdapterCaps answers them too. */
@@ -1392,6 +1458,248 @@ static void test_feature_support(void)
             D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration) - 1);
     check_uint("feature 80 rejects a short buffer", (uint32_t)hr, (uint32_t)E_INVALIDARG);
 
+    /* Feature 77/78/80 on a HW-WMMA TIER_1_0 device (GFX12): verify enumeration and granular query agree. */
+    init_mock_device_gfx12(device);
+    d3d12_device_caps_init_feature_linear_algebra_support(device);
+
+    memset(&tier, 0, sizeof(tier));
+    hr = d3d12_device_check_feature_support(device, D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT,
+            &tier, sizeof(tier));
+    check_uint("GFX12 feature 77 hr", (uint32_t)hr, (uint32_t)S_OK);
+    check_uint("GFX12 feature 77 tier", tier.LinearAlgebraTier, D3D12_LINEAR_ALGEBRA_TIER_1_0);
+
+    {
+        D3D12_LINEAR_ALGEBRA_MATRIX_CONSTRUCTION_ENUMERATION_ENTRY cons[64];
+        D3D12_LINEAR_ALGEBRA_WAVE_MATRIX_MULTIPLY_ENUMERATION_ENTRY muls[64];
+        D3D12_LINEAR_ALGEBRA_THREAD_OUTER_PRODUCT_ENUMERATION_ENTRY outers[16];
+        D3D12_LINEAR_ALGEBRA_ATOMIC_ACCUMULATE_STORE_ENUMERATION_ENTRY atomics[8];
+        unsigned int i;
+        bool saw_bf16_mul = false;
+
+        /* Op 0: Construction */
+        memset(&enumeration, 0, sizeof(enumeration));
+        enumeration.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_MATRIX_CONSTRUCTION;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("GFX12 op 0 count hr", (uint32_t)hr, (uint32_t)S_OK);
+        check_bool("GFX12 op 0 enumerates entries", enumeration.NumEntries > 0 && enumeration.NumEntries <= 64, true);
+
+        /* Too-small caller buffer must return E_INVALIDARG. */
+        if (enumeration.NumEntries > 1)
+        {
+            D3D12_FEATURE_DATA_LINEAR_ALGEBRA_OPERATION_ENUMERATION undersized = enumeration;
+            undersized.NumEntries = 1;
+            undersized.MatrixConstruction = cons;
+            hr = d3d12_device_check_feature_support(device,
+                    D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &undersized, sizeof(undersized));
+            check_uint("GFX12 op 0 rejects undersized entry array", (uint32_t)hr, (uint32_t)E_INVALIDARG);
+        }
+
+        enumeration.MatrixConstruction = cons;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("GFX12 op 0 fill hr", (uint32_t)hr, (uint32_t)S_OK);
+        {
+            bool all_cons_agree = enumeration.NumEntries > 0;
+            for (i = 0; i < enumeration.NumEntries; i++)
+            {
+                memset(&support, 0, sizeof(support));
+                support.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_MATRIX_CONSTRUCTION;
+                support.MatrixConstruction.ComponentType = cons[i].ComponentType;
+                support.MatrixConstruction.Use = cons[i].Use;
+                support.MatrixConstruction.Scope = cons[i].Scope;
+                support.MatrixConstruction.WaveSize = cons[i].MinWaveSize;
+                support.MatrixConstruction.ThreadGroupSize = cons[i].MinThreadGroupSize;
+                support.MatrixConstruction.Shape = cons[i].Shape;
+                hr = d3d12_device_check_feature_support(device,
+                        D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+                if (hr != S_OK || !support.MatrixConstruction.Supported)
+                    all_cons_agree = false;
+            }
+            check_bool("GFX12 op 0 feature 80 and feature 78 agree on every entry", all_cons_agree, true);
+        }
+
+        /* Op 1: Wave multiply */
+        memset(&enumeration, 0, sizeof(enumeration));
+        enumeration.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_WAVE_MATRIX_MULTIPLY;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("GFX12 op 1 count hr", (uint32_t)hr, (uint32_t)S_OK);
+        check_bool("GFX12 op 1 enumerates entries", enumeration.NumEntries >= 4 && enumeration.NumEntries <= 64, true);
+        enumeration.WaveMatrixMultiply = muls;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("GFX12 op 1 fill hr", (uint32_t)hr, (uint32_t)S_OK);
+        {
+            bool all_mul_agree = enumeration.NumEntries > 0;
+            for (i = 0; i < enumeration.NumEntries; i++)
+            {
+                if (muls[i].MatrixAComponentType == D3D12_LINEAR_ALGEBRA_DATATYPE_BFLOAT16)
+                    saw_bf16_mul = true;
+                memset(&support, 0, sizeof(support));
+                support.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_WAVE_MATRIX_MULTIPLY;
+                support.WaveMatrixMultiply.Inputs.WaveSize = muls[i].MinWaveSize;
+                support.WaveMatrixMultiply.Inputs.MatrixAComponentType = muls[i].MatrixAComponentType;
+                support.WaveMatrixMultiply.Inputs.MatrixBComponentType = muls[i].MatrixBComponentType;
+                support.WaveMatrixMultiply.Inputs.AccumulatorComponentType = muls[i].AccumulatorComponentType;
+                support.WaveMatrixMultiply.Shape = muls[i].Shape;
+                hr = d3d12_device_check_feature_support(device,
+                        D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+                if (hr != S_OK || support.WaveMatrixMultiply.SupportFlags != muls[i].SupportFlags)
+                    all_mul_agree = false;
+            }
+            check_bool("GFX12 op 1 feature 80 and feature 78 agree on every entry", all_mul_agree, true);
+            check_bool("GFX12 op 1 enumerates BFloat16 multiply", saw_bf16_mul, true);
+        }
+
+        /* Op 4: Thread outer product (filtered by RWByteAddressBuffer atomic accumulate support) */
+        memset(&enumeration, 0, sizeof(enumeration));
+        enumeration.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_OUTER_PRODUCT;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("GFX12 op 4 count (F32/S32/U32 outputs only, no F16 buffer atomic)", enumeration.NumEntries, 4);
+        enumeration.ThreadOuterProduct = outers;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("GFX12 op 4 fill hr", (uint32_t)hr, (uint32_t)S_OK);
+        {
+            bool all_outer_agree = enumeration.NumEntries == 4;
+            for (i = 0; i < enumeration.NumEntries; i++)
+            {
+                memset(&support, 0, sizeof(support));
+                support.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_OUTER_PRODUCT;
+                support.ThreadOuterProductSupport.InputComponentType = outers[i].InputComponentType;
+                support.ThreadOuterProductSupport.ResultComponentType = outers[i].ResultComponentType;
+                hr = d3d12_device_check_feature_support(device,
+                        D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+                if (hr != S_OK || !support.ThreadOuterProductSupport.Supported)
+                    all_outer_agree = false;
+            }
+            check_bool("GFX12 op 4 feature 80 and feature 78 agree on every entry", all_outer_agree, true);
+
+            memset(&support, 0, sizeof(support));
+            support.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_OUTER_PRODUCT;
+            support.ThreadOuterProductSupport.InputComponentType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
+            support.ThreadOuterProductSupport.ResultComponentType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16;
+            hr = d3d12_device_check_feature_support(device,
+                    D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+            check_bool("GFX12 op 4 refuses FLOAT16 result (no buffer F16 atomic add)",
+                    hr == S_OK && !support.ThreadOuterProductSupport.Supported, true);
+        }
+
+        /* Op 5: Atomic accumulate store */
+        memset(&enumeration, 0, sizeof(enumeration));
+        enumeration.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_ATOMIC_ACCUMULATE_STORE;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("GFX12 op 5 count", enumeration.NumEntries, 3);
+        enumeration.AccumulateStore = atomics;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("GFX12 op 5 fill hr", (uint32_t)hr, (uint32_t)S_OK);
+        check_bool("GFX12 op 5 FLOAT32 supports both buffer and groupshared",
+                atomics[0].ComponentType == D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32 &&
+                atomics[0].RWByteAddressBufferSupported && atomics[0].GroupSharedSupported, true);
+    }
+
+    /* Feature 77/78/80 on a non-WMMA GFX10 RADV device with opt-in linear_algebra_emu=1. */
+    vkd3d_config_flag_global_add(VKD3D_CONFIG_FLAG(LINEAR_ALGEBRA_EMU));
+    init_mock_device_gfx10_radv(device);
+    d3d12_device_caps_init_feature_linear_algebra_support(device);
+
+    memset(&tier, 0, sizeof(tier));
+    hr = d3d12_device_check_feature_support(device, D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT,
+            &tier, sizeof(tier));
+    check_uint("GFX10 RADV (emu=1) feature 77 tier", tier.LinearAlgebraTier, D3D12_LINEAR_ALGEBRA_TIER_1_0);
+
+    memset(&enumeration, 0, sizeof(enumeration));
+    enumeration.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_WAVE_MATRIX_MULTIPLY;
+    hr = d3d12_device_check_feature_support(device,
+            D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+    check_uint("GFX10 RADV (emu=1) op 1 reports 0 HW wave multiplies", enumeration.NumEntries, 0);
+
+    memset(&support, 0, sizeof(support));
+    support.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_VECTOR_MATRIX_MULTIPLY;
+    support.ThreadVectorMatrixMultiply.VectorInputType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32;
+    support.ThreadVectorMatrixMultiply.MatrixInputType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32;
+    support.ThreadVectorMatrixMultiply.BiasInputType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32;
+    support.ThreadVectorMatrixMultiply.VectorResultType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32;
+    hr = d3d12_device_check_feature_support(device,
+            D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+    check_uint("GFX10 RADV (emu=1) op 3 reports SUPPORTED|EMULATED|TRANSPOSE",
+            support.ThreadVectorMatrixMultiply.SupportFlags,
+            D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED |
+            D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_EMULATED_INPUTS |
+            D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_EMULATED_OUTPUTS |
+            D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_TRANSPOSE);
+
+    {
+        D3D12_LINEAR_ALGEBRA_THREAD_OUTER_PRODUCT_ENUMERATION_ENTRY emu_outers[8];
+        unsigned int i;
+        bool all_emu_outer_agree;
+
+        memset(&enumeration, 0, sizeof(enumeration));
+        enumeration.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_OUTER_PRODUCT;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("GFX10 RADV (emu=1) op 4 count (S32/U32 only without buffer F32 atomic add)",
+                enumeration.NumEntries, 2);
+        enumeration.ThreadOuterProduct = emu_outers;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION, &enumeration, sizeof(enumeration));
+        check_uint("GFX10 RADV (emu=1) op 4 fill hr", (uint32_t)hr, (uint32_t)S_OK);
+        all_emu_outer_agree = enumeration.NumEntries == 2;
+        for (i = 0; i < enumeration.NumEntries; i++)
+        {
+            memset(&support, 0, sizeof(support));
+            support.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_OUTER_PRODUCT;
+            support.ThreadOuterProductSupport.InputComponentType = emu_outers[i].InputComponentType;
+            support.ThreadOuterProductSupport.ResultComponentType = emu_outers[i].ResultComponentType;
+            hr = d3d12_device_check_feature_support(device,
+                    D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+            if (hr != S_OK || !support.ThreadOuterProductSupport.Supported)
+                all_emu_outer_agree = false;
+        }
+        check_bool("GFX10 RADV (emu=1) op 4 feature 80 and feature 78 agree on every entry",
+                all_emu_outer_agree, true);
+
+        memset(&support, 0, sizeof(support));
+        support.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_THREAD_OUTER_PRODUCT;
+        support.ThreadOuterProductSupport.InputComponentType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32;
+        support.ThreadOuterProductSupport.ResultComponentType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32;
+        hr = d3d12_device_check_feature_support(device,
+                D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+        check_bool("GFX10 RADV (emu=1) op 4 refuses FLOAT32 result without buffer F32 atomic add",
+                hr == S_OK && !support.ThreadOuterProductSupport.Supported, true);
+    }
+
+    memset(&support, 0, sizeof(support));
+    support.OperationType = D3D12_LINEAR_ALGEBRA_OPERATION_TYPE_ATOMIC_ACCUMULATE_STORE;
+    support.AccumulateStore.ComponentType = D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32;
+    hr = d3d12_device_check_feature_support(device,
+            D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT, &support, sizeof(support));
+    check_bool("GFX10 RADV (emu=1) op 5 FLOAT32 RWBuffer=FALSE, GroupShared=TRUE",
+            !support.AccumulateStore.RWByteAddressBufferSupported &&
+            support.AccumulateStore.GroupSharedSupported, true);
+
+    /* Defensive NULL-argument guards on linear_algebra.c entry points. */
+    check_uint("feature 78 rejects NULL device",
+            (uint32_t)d3d12_device_check_linear_algebra_matrix_operation_support(NULL, &support),
+            (uint32_t)E_INVALIDARG);
+    check_uint("feature 78 rejects NULL data",
+            (uint32_t)d3d12_device_check_linear_algebra_matrix_operation_support(device, NULL),
+            (uint32_t)E_INVALIDARG);
+    check_uint("feature 80 rejects NULL device",
+            (uint32_t)d3d12_device_check_linear_algebra_operation_enumeration(NULL, &enumeration),
+            (uint32_t)E_INVALIDARG);
+    check_uint("feature 80 rejects NULL data",
+            (uint32_t)d3d12_device_check_linear_algebra_operation_enumeration(device, NULL),
+            (uint32_t)E_INVALIDARG);
+    d3d12_device_get_linear_algebra_matrix_conversion_destination_info(NULL, NULL);
+    d3d12_device_get_linear_algebra_matrix_conversion_destination_info(device, NULL);
+
+    vkd3d_config_flag_global_remove(VKD3D_CONFIG_FLAG(LINEAR_ALGEBRA_EMU));
+
     vkd3d_free(device);
 }
 
@@ -1488,6 +1796,296 @@ static void test_coopmat_maintenance1_option(void)
         check_bool(name, vkd3d_coopmat_maintenance1_option_is_requested(!!(i & 8), !!(i & 4),
                 !!(i & 2), !!(i & 1)), i != 0);
     }
+
+    check_bool("linear_algebra option is not requested when disabled",
+            vkd3d_linear_algebra_option_is_requested(false), false);
+    check_bool("linear_algebra option is requested when enabled",
+            vkd3d_linear_algebra_option_is_requested(true), true);
+    check_bool("bfloat16 option is not requested when linear_algebra disabled",
+            vkd3d_bfloat16_option_is_requested(false, true), false);
+    check_bool("bfloat16 option is not requested when bfloat16 unsupported",
+            vkd3d_bfloat16_option_is_requested(true, false), false);
+    check_bool("bfloat16 option is requested when both linear_algebra and bfloat16 enabled",
+            vkd3d_bfloat16_option_is_requested(true, true), true);
+}
+
+static bool has_target_extension(const enum vkd3d_shader_target_extension *exts, unsigned int count,
+        enum vkd3d_shader_target_extension needle)
+{
+    unsigned int i;
+
+    for (i = 0; i < count; i++)
+    {
+        if (exts[i] == needle)
+            return true;
+    }
+    return false;
+}
+
+static int compile_linalg_fixture_for_device(const struct d3d12_device *device,
+        const uint8_t *blob, size_t size, struct vkd3d_shader_code *spirv)
+{
+    enum vkd3d_shader_target_extension exts[VKD3D_SHADER_TARGET_EXTENSION_COUNT];
+    struct vkd3d_shader_resource_binding bindings[2];
+    struct vkd3d_shader_interface_info iface;
+    struct vkd3d_shader_compile_arguments args;
+    struct vkd3d_shader_code dxbc;
+    unsigned int ext_count = 0;
+
+    memset(bindings, 0, sizeof(bindings));
+    memset(&iface, 0, sizeof(iface));
+    memset(&args, 0, sizeof(args));
+    memset(spirv, 0, sizeof(*spirv));
+
+    bindings[0].type = VKD3D_SHADER_DESCRIPTOR_TYPE_UAV;
+    bindings[0].register_space = 0;
+    bindings[0].register_index = 0;
+    bindings[0].register_count = 16;
+    bindings[0].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    bindings[0].flags = VKD3D_SHADER_BINDING_FLAG_BUFFER | VKD3D_SHADER_BINDING_FLAG_RAW_SSBO;
+    bindings[0].binding.set = 0;
+    bindings[0].binding.binding = 0;
+
+    bindings[1].type = VKD3D_SHADER_DESCRIPTOR_TYPE_SRV;
+    bindings[1].register_space = 0;
+    bindings[1].register_index = 0;
+    bindings[1].register_count = 16;
+    bindings[1].shader_visibility = VKD3D_SHADER_VISIBILITY_ALL;
+    bindings[1].flags = VKD3D_SHADER_BINDING_FLAG_BUFFER | VKD3D_SHADER_BINDING_FLAG_RAW_SSBO;
+    bindings[1].binding.set = 0;
+    bindings[1].binding.binding = 1;
+
+    exts[ext_count++] = VKD3D_SHADER_TARGET_EXTENSION_SCALAR_BLOCK_LAYOUT;
+    if (device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixConversions)
+        exts[ext_count++] = VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_CONVERSIONS;
+    if (device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate)
+        exts[ext_count++] = VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_GET_COORDINATE;
+    d3d12_device_append_linear_algebra_shader_extensions(device, exts, &ext_count);
+
+    iface.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    iface.min_ssbo_alignment = 16;
+    iface.bindings = bindings;
+    iface.binding_count = 2;
+
+    args.target = VKD3D_SHADER_TARGET_SPIRV_VULKAN_1_0;
+    args.target_extensions = exts;
+    args.target_extension_count = ext_count;
+    args.min_subgroup_size = 32;
+    args.max_subgroup_size = 64;
+
+    dxbc.code = blob;
+    dxbc.size = size;
+    return vkd3d_shader_compile_dxbc(&dxbc, spirv, NULL, 0, &iface, &args);
+}
+
+static void test_shader_options_and_end_to_end_compile(void)
+{
+    enum vkd3d_shader_target_extension exts[VKD3D_SHADER_TARGET_EXTENSION_COUNT];
+    const struct vkd3d_debug_option *config_opts;
+    struct vkd3d_shader_code spirv;
+    struct d3d12_device *device;
+    union vkd3d_config_flags parsed;
+    unsigned int config_opt_count = 0;
+    unsigned int ext_count;
+    int ret;
+
+    /* Silence fixtures from sm610_linalg_ops_fixture.h that are exercised in dxil-spirv's suite. */
+    (void)linalg_matrix_memory_dxil;
+    (void)linalg_matrix_multiply_dxil;
+    (void)linalg_neg_thread_fill_dxil;
+    (void)linalg_c1_f16_int_dxil;
+    (void)linalg_c1_memory_tg_dxil;
+    (void)linalg_c1_raw_u32_tgsm_dxil;
+    (void)linalg_c1_sub32_fill_dxil;
+    (void)linalg_neg_non_tgsm_load_dxil;
+    (void)linalg_neg_non_tgsm_store_dxil;
+    (void)linalg_neg_ps_stage_dxil;
+    (void)linalg_neg_srv_store_dxil;
+    (void)linalg_neg_tgsm_opt_layout_dxil;
+    (void)linalg_neg_thread_load_mem_dxil;
+    (void)linalg_neg_thread_store_desc_dxil;
+    (void)linalg_c2_accumulate_dxil;
+    (void)linalg_c2_convert_fast_dxil;
+    (void)linalg_c2_convert_lds_transpose_dxil;
+    (void)linalg_c2_mul_unsigned_u8_dxil;
+    (void)linalg_neg_c2_acc_plus_acc_dxil;
+    (void)linalg_neg_c2_convert_transpose_dim_dxil;
+    (void)linalg_neg_c2_mul_k_mismatch_dxil;
+    (void)linalg_neg_c2_scope_mismatch_dxil;
+    (void)linalg_c3_f16_matvec_dxil;
+    (void)linalg_c3_indexed_ssbo_338_dxil;
+    (void)linalg_c3_large_matvec_16x16_dxil;
+    (void)linalg_c3_packed_convert_and_matvec_dxil;
+    (void)linalg_c3_pixel_thread_ops_dxil;
+    (void)linalg_c3_wave_atomic_raw_u32_dxil;
+    (void)linalg_neg_c3_convert_len_dxil;
+    (void)linalg_neg_c3_raw_u32_vec4_tgsm_dxil;
+    (void)linalg_neg_c3_thread_325_outer_layout_dxil;
+    (void)linalg_neg_c3_thread_325_uav_dxil;
+    (void)linalg_neg_c3_thread_325_use_b_dxil;
+    (void)linalg_neg_c3_thread_338_layout_dxil;
+    (void)linalg_neg_c3_thread_338_stride_dxil;
+    (void)linalg_neg_c3_vs_wave_338_dxil;
+    (void)linalg_neg_c3_wave_338_i8_dxil;
+
+    /* Verify VKD3D_CONFIG=linear_algebra_emu parses into LINEAR_ALGEBRA_EMU and defaults off. */
+    config_opts = vkd3d_config_get_options(&config_opt_count);
+    parsed = vkd3d_parse_debug_options("", config_opts, config_opt_count);
+    check_bool("VKD3D_CONFIG empty leaves linear_algebra_emu off",
+            vkd3d_config_flag_overlaps(parsed, VKD3D_CONFIG_FLAG(LINEAR_ALGEBRA_EMU)), false);
+    parsed = vkd3d_parse_debug_options("linear_algebra_emu", config_opts, config_opt_count);
+    check_bool("VKD3D_CONFIG=linear_algebra_emu sets LINEAR_ALGEBRA_EMU",
+            vkd3d_config_flag_overlaps(parsed, VKD3D_CONFIG_FLAG(LINEAR_ALGEBRA_EMU)), true);
+
+    /* Verify BC250_LINEAR_ALGEBRA_EMU=1 env var turns on LINEAR_ALGEBRA_EMU and =0 leaves it off. */
+    {
+        union vkd3d_config_flags saved_flags = vkd3d_config_flags;
+        char saved_env[64];
+        bool had_env = vkd3d_get_env_var("BC250_LINEAR_ALGEBRA_EMU", saved_env, sizeof(saved_env));
+
+        vkd3d_config_flags = (union vkd3d_config_flags)VKD3D_CONFIG_FLAGS_NONE;
+#ifdef _WIN32
+        _putenv_s("BC250_LINEAR_ALGEBRA_EMU", "0");
+#else
+        setenv("BC250_LINEAR_ALGEBRA_EMU", "0", 1);
+#endif
+        vkd3d_instance_deduce_config_flags_from_environment();
+        check_bool("BC250_LINEAR_ALGEBRA_EMU=0 leaves LINEAR_ALGEBRA_EMU off",
+                VKD3D_CONFIG_FLAG_IS_SET(LINEAR_ALGEBRA_EMU), false);
+
+        vkd3d_config_flags = (union vkd3d_config_flags)VKD3D_CONFIG_FLAGS_NONE;
+#ifdef _WIN32
+        _putenv_s("BC250_LINEAR_ALGEBRA_EMU", "1");
+#else
+        setenv("BC250_LINEAR_ALGEBRA_EMU", "1", 1);
+#endif
+        vkd3d_instance_deduce_config_flags_from_environment();
+        check_bool("BC250_LINEAR_ALGEBRA_EMU=1 sets LINEAR_ALGEBRA_EMU",
+                VKD3D_CONFIG_FLAG_IS_SET(LINEAR_ALGEBRA_EMU), true);
+
+#ifdef _WIN32
+        _putenv_s("BC250_LINEAR_ALGEBRA_EMU", had_env ? saved_env : "");
+#else
+        if (had_env)
+            setenv("BC250_LINEAR_ALGEBRA_EMU", saved_env, 1);
+        else
+            unsetenv("BC250_LINEAR_ALGEBRA_EMU");
+#endif
+        vkd3d_config_flags = saved_flags;
+    }
+
+    if (!(device = vkd3d_calloc(1, sizeof(*device))))
+    {
+        check_bool("allocate the mock device", false, true);
+        return;
+    }
+
+    /* 1. GFX10 RADV (emu=0): zero shader extensions appended and Linear Algebra shaders refused. */
+    init_mock_device_gfx10_radv(device);
+    d3d12_device_caps_init_feature_linear_algebra_support(device);
+    ext_count = 0;
+    d3d12_device_append_linear_algebra_shader_extensions(device, exts, &ext_count);
+    check_uint("GFX10 RADV (emu=0) appends zero Linear Algebra shader extensions", ext_count, 0);
+
+    ret = compile_linalg_fixture_for_device(device, linalg_vector_ops_dxil, sizeof(linalg_vector_ops_dxil), &spirv);
+    check_bool("GFX10 RADV (emu=0) refuses linalg-vector-ops compile", ret != VKD3D_OK, true);
+    if (spirv.code)
+        vkd3d_shader_free_shader_code(&spirv);
+
+    /* 2. GFX10 RADV (emu=1): appends LINEAR_ALGEBRA only (not BFLOAT16), compiles Thread-scope ops cleanly,
+     *    and still refuses Wave-scope coopmat shaders at device meta validation. */
+    vkd3d_config_flag_global_add(VKD3D_CONFIG_FLAG(LINEAR_ALGEBRA_EMU));
+    init_mock_device_gfx10_radv(device);
+    d3d12_device_caps_init_feature_linear_algebra_support(device);
+    ext_count = 0;
+    d3d12_device_append_linear_algebra_shader_extensions(device, exts, &ext_count);
+    check_uint("GFX10 RADV (emu=1) appends exactly 1 Linear Algebra shader extension", ext_count, 1);
+    check_bool("GFX10 RADV (emu=1) appends LINEAR_ALGEBRA",
+            has_target_extension(exts, ext_count, VKD3D_SHADER_TARGET_EXTENSION_LINEAR_ALGEBRA), true);
+    check_bool("GFX10 RADV (emu=1) does not append BFLOAT16 without coopmat BF16",
+            has_target_extension(exts, ext_count, VKD3D_SHADER_TARGET_EXTENSION_BFLOAT16), false);
+
+    ret = compile_linalg_fixture_for_device(device, linalg_vector_ops_dxil, sizeof(linalg_vector_ops_dxil), &spirv);
+    check_bool("GFX10 RADV (emu=1) compiles linalg-vector-ops cleanly", ret == VKD3D_OK && spirv.code != NULL, true);
+    if (ret == VKD3D_OK)
+    {
+        check_bool("GFX10 RADV (emu=1) linalg-vector-ops sets no USES_COOPERATIVE_MATRIX",
+                (spirv.meta.flags & VKD3D_SHADER_META_FLAG_USES_COOPERATIVE_MATRIX) == 0, true);
+        check_bool("GFX10 RADV (emu=1) linalg-vector-ops passes device meta validation",
+                d3d12_device_validate_shader_meta_for_stage(device, VK_SHADER_STAGE_COMPUTE_BIT, &spirv.meta), true);
+        vkd3d_shader_free_shader_code(&spirv);
+    }
+
+    ret = compile_linalg_fixture_for_device(device, linalg_c2_mul_signed_i8_dxil,
+            sizeof(linalg_c2_mul_signed_i8_dxil), &spirv);
+    check_bool("GFX10 RADV (emu=1) Wave coopmat shader compiles with USES_COOPERATIVE_MATRIX",
+            ret == VKD3D_OK && (spirv.meta.flags & VKD3D_SHADER_META_FLAG_USES_COOPERATIVE_MATRIX) != 0, true);
+    if (ret == VKD3D_OK)
+    {
+        check_bool("GFX10 RADV (emu=1) refuses Wave coopmat shader at device meta validation (no HW WMMA)",
+                d3d12_device_validate_shader_meta_for_stage(device, VK_SHADER_STAGE_COMPUTE_BIT, &spirv.meta), false);
+        vkd3d_shader_free_shader_code(&spirv);
+    }
+    vkd3d_config_flag_global_remove(VKD3D_CONFIG_FLAG(LINEAR_ALGEBRA_EMU));
+
+    /* 3. GFX11_7 (HW WMMA, no BF16): appends LINEAR_ALGEBRA only; Wave matrix shader compiles and validates;
+     *    BF16 matrix shader is refused because BFLOAT16 option is not enabled. */
+    init_mock_device_gfx11_7(device);
+    d3d12_device_caps_init_feature_linear_algebra_support(device);
+    ext_count = 0;
+    d3d12_device_append_linear_algebra_shader_extensions(device, exts, &ext_count);
+    check_uint("GFX11_7 appends exactly 1 Linear Algebra shader extension", ext_count, 1);
+    check_bool("GFX11_7 appends LINEAR_ALGEBRA",
+            has_target_extension(exts, ext_count, VKD3D_SHADER_TARGET_EXTENSION_LINEAR_ALGEBRA), true);
+    check_bool("GFX11_7 does not append BFLOAT16",
+            has_target_extension(exts, ext_count, VKD3D_SHADER_TARGET_EXTENSION_BFLOAT16), false);
+
+    ret = compile_linalg_fixture_for_device(device, linalg_matrix_basic_dxil, sizeof(linalg_matrix_basic_dxil), &spirv);
+    check_bool("GFX11_7 compiles linalg-matrix-basic cleanly", ret == VKD3D_OK && spirv.code != NULL, true);
+    if (ret == VKD3D_OK)
+    {
+        check_bool("GFX11_7 linalg-matrix-basic sets USES_COOPERATIVE_MATRIX",
+                (spirv.meta.flags & VKD3D_SHADER_META_FLAG_USES_COOPERATIVE_MATRIX) != 0, true);
+        check_bool("GFX11_7 linalg-matrix-basic passes device meta validation",
+                d3d12_device_validate_shader_meta_for_stage(device, VK_SHADER_STAGE_COMPUTE_BIT, &spirv.meta), true);
+        vkd3d_shader_free_shader_code(&spirv);
+    }
+
+    ret = compile_linalg_fixture_for_device(device, linalg_c2_mul_f16_bf16_dxil,
+            sizeof(linalg_c2_mul_f16_bf16_dxil), &spirv);
+    check_bool("GFX11_7 refuses BFloat16 matrix shader", ret != VKD3D_OK, true);
+    if (spirv.code)
+        vkd3d_shader_free_shader_code(&spirv);
+
+    /* 4. GFX12 (HW WMMA + BF16): appends LINEAR_ALGEBRA + BFLOAT16; BF16 matrix shader compiles and validates. */
+    init_mock_device_gfx12(device);
+    d3d12_device_caps_init_feature_linear_algebra_support(device);
+    ext_count = 0;
+    d3d12_device_append_linear_algebra_shader_extensions(device, exts, &ext_count);
+    check_uint("GFX12 appends 2 Linear Algebra shader extensions", ext_count, 2);
+    check_bool("GFX12 appends LINEAR_ALGEBRA",
+            has_target_extension(exts, ext_count, VKD3D_SHADER_TARGET_EXTENSION_LINEAR_ALGEBRA), true);
+    check_bool("GFX12 appends BFLOAT16",
+            has_target_extension(exts, ext_count, VKD3D_SHADER_TARGET_EXTENSION_BFLOAT16), true);
+
+    ret = compile_linalg_fixture_for_device(device, linalg_c2_mul_f16_bf16_dxil,
+            sizeof(linalg_c2_mul_f16_bf16_dxil), &spirv);
+    check_bool("GFX12 compiles BFloat16 matrix shader cleanly", ret == VKD3D_OK && spirv.code != NULL, true);
+    if (ret == VKD3D_OK)
+    {
+        check_bool("GFX12 BFloat16 matrix shader passes device meta validation",
+                d3d12_device_validate_shader_meta_for_stage(device, VK_SHADER_STAGE_COMPUTE_BIT, &spirv.meta), true);
+        vkd3d_shader_free_shader_code(&spirv);
+    }
+
+    /* Missing shaderBFloat16Type prevents appending BFLOAT16 even if shaderBFloat16CooperativeMatrix is set. */
+    device->device_info.shader_bfloat16_features.shaderBFloat16Type = VK_FALSE;
+    ext_count = 0;
+    d3d12_device_append_linear_algebra_shader_extensions(device, exts, &ext_count);
+    check_bool("GFX12 without shaderBFloat16Type does not append BFLOAT16",
+            has_target_extension(exts, ext_count, VKD3D_SHADER_TARGET_EXTENSION_BFLOAT16), false);
+
+    vkd3d_free(device);
 }
 
 int main(int argc, char **argv)
@@ -1509,6 +2107,7 @@ int main(int argc, char **argv)
     test_feature_support();
     test_conversion_destination_info();
     test_coopmat_maintenance1_option();
+    test_shader_options_and_end_to_end_compile();
 
     printf("%s: %u checks, %u failures.\n", failures ? "FAILED" : "PASSED", checks, failures);
     return failures ? 1 : 0;

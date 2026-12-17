@@ -29,4 +29,19 @@ static inline bool vkd3d_coopmat_maintenance1_option_is_requested(bool reduction
     return reductions || conversions || per_element_operations || get_coordinate;
 }
 
+/* Whether the engine gives dxil-spirv the Linear Algebra option. The option defaults to off inside
+ * dxil-spirv and is sent only when the target device enables Linear Algebra, so disabled devices
+ * keep zero option mutation. */
+static inline bool vkd3d_linear_algebra_option_is_requested(bool linear_algebra_enabled)
+{
+    return linear_algebra_enabled;
+}
+
+/* Whether the engine gives dxil-spirv the BFloat16 option. Only sent when Linear Algebra is enabled
+ * on the device and the target device serves BFloat16 support. */
+static inline bool vkd3d_bfloat16_option_is_requested(bool linear_algebra_enabled, bool bfloat16_supported)
+{
+    return linear_algebra_enabled && bfloat16_supported;
+}
+
 #endif /* __VKD3D_COOPMAT_OPTIONS_H */

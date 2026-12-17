@@ -491,6 +491,12 @@ void vkd3d_instance_deduce_config_flags_from_environment(void)
         vkd3d_config_flag_global_add(VKD3D_CONFIG_FLAG(PIPELINE_LIBRARY_IGNORE_SPIRV));
     }
 
+    if (vkd3d_get_env_var("BC250_LINEAR_ALGEBRA_EMU", env, sizeof(env)) && strcmp(env, "1") == 0)
+    {
+        INFO("BC250_LINEAR_ALGEBRA_EMU=1 is set. Enabling linear_algebra_emu.\n");
+        vkd3d_config_flag_global_add(VKD3D_CONFIG_FLAG(LINEAR_ALGEBRA_EMU));
+    }
+
 #ifdef AMDGPU_WDDM_LAB_FLAVOUR   /* BD-167: the release flavour has no cache path variable (cache.c) */
     vkd3d_get_env_var("VKD3D_SHADER_CACHE_PATH", env, sizeof(env));
     if (strcmp(env, "0") == 0)
