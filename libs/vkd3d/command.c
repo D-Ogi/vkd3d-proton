@@ -17312,6 +17312,80 @@ static bool d3d12_command_list_defer_read_barriers(struct d3d12_command_list *li
     return true;
 }
 
+static void d3d12_command_list_process_aliasing_barrier(struct d3d12_command_list *list,
+        struct d3d12_command_list_barrier_batch *batch,
+        const D3D12_RESOURCE_ALIASING_BARRIER *alias)
+{
+    VkQueueFlags queue_flags = d3d12_command_list_effective_queue_flags(list);
+    struct d3d12_resource *before = impl_from_ID3D12Resource(alias->pResourceBefore);
+    struct d3d12_resource *after = impl_from_ID3D12Resource(alias->pResourceAfter);
+    VkPipelineStageFlags2 alias_src_stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkPipelineStageFlags2 alias_dst_stages = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkAccessFlags2 alias_src_access = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkAccessFlags2 alias_dst_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkImageAspectFlags flushed_clears = 0;
+
+    TRACE("Aliasing barrier (before %p, after %p).\n", alias->pResourceBefore, alias->pResourceAfter);
+    VKD3D_BARRIER_STAT(list, alias);
+    VKD3D_BREADCRUMB_TAG("Aliasing Barrier");
+
+    /* Flush pending RTAS builds if we are disabling a potential input resource, scratch, or RTAS buffer. */
+    if (!before || d3d12_resource_is_buffer(before))
+    {
+        d3d12_command_list_flush_rtas_batch(list);
+        list->rtas_batch.pending_rtas_work = false;
+    }
+
+    /* Flush pending deferred clears for any texture that may alias across this barrier. */
+    if (list->deferred_clear_count)
+    {
+        if (!before || d3d12_resource_is_texture(before))
+            flushed_clears |= d3d12_command_list_flush_clears(list, before, NULL);
+        if (before && after && after != before && d3d12_resource_is_texture(after))
+            flushed_clears |= d3d12_command_list_flush_clears(list, after, NULL);
+    }
+
+    if (flushed_clears)
+        vkd3d_clear_aspects_to_src_sync(flushed_clears, &alias_src_stages, &alias_src_access);
+
+    if (d3d12_command_list_clear_uav_pending(list))
+    {
+        VkMemoryBarrier2 clear_uav_barrier;
+
+        memset(&clear_uav_barrier, 0, sizeof(clear_uav_barrier));
+        d3d12_command_list_consume_clear_uav_global_barrier(&list->cmd.clear_uav, &clear_uav_barrier, 0);
+        alias_src_stages |= clear_uav_barrier.srcStageMask;
+        alias_src_access |= clear_uav_barrier.srcAccessMask;
+        alias_dst_stages |= clear_uav_barrier.dstStageMask;
+        alias_dst_access |= clear_uav_barrier.dstAccessMask;
+    }
+    list->cmd.clear_uav.has_visible_clear_stage = false;
+
+    /* Sanitize GPU-only device-scope masks for Direct, Compute, and Copy queues without
+     * introducing HOST_BIT so drivers keep tracked barrier optimizations active. */
+    alias_src_stages = vkd3d_sanitize_barrier_stages_for_queue(alias_src_stages, queue_flags);
+    alias_dst_stages = vkd3d_sanitize_barrier_stages_for_queue(alias_dst_stages, queue_flags);
+    alias_src_access = vkd3d_sanitize_barrier_access_for_queue(alias_src_access, queue_flags);
+    alias_dst_access = vkd3d_sanitize_barrier_access_for_queue(alias_dst_access, queue_flags);
+
+    if (!after || d3d12_resource_is_buffer(after))
+    {
+        list->cmd.vk_post_indirect_barrier_commands = list->cmd.vk_command_buffer;
+        list->cmd.observes_indirect_argument_barrier = true;
+    }
+
+    if (list->transfer_batch.vk_stages & (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT))
+        d3d12_command_list_merge_copy_tracking(list, batch);
+
+    d3d12_command_list_barrier_batch_add_global_transition(list, batch,
+            alias_src_stages, alias_src_access, alias_dst_stages, alias_dst_access);
+
+    /* Update staging copies of aliased images before the current barrier batch gets submitted. */
+    d3d12_command_list_flush_subresource_updates(list);
+
+    d3d12_command_list_debug_mark_label(list, "Aliasing", 1.0f, 1.0f, 0.0f, 1.0f);
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_list_iface *iface,
         UINT barrier_count, const D3D12_RESOURCE_BARRIER *barriers)
 {
@@ -17359,7 +17433,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                 || (current->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
                 || (current->Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
 
-        if (current->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
+        if ((current->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) &&
+                current->Type != D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
         {
             if (list->deferred_clear_count)
             {
@@ -17375,12 +17450,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                                 current->Transition.Subresource, &flush_range);
                         flushed = d3d12_command_list_flush_clears(list, preserve_resource, &flush_range);
                     }
-                }
-                else if (current->Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING)
-                {
-                    struct d3d12_resource *before = impl_from_ID3D12Resource(current->Aliasing.pResourceBefore);
-                    if (!before || d3d12_resource_is_texture(before))
-                        flushed = d3d12_command_list_flush_clears(list, before, NULL);
                 }
                 else if (current->Type == D3D12_RESOURCE_BARRIER_TYPE_UAV)
                 {
@@ -17669,70 +17738,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
             }
 
             case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
-            {
-                const D3D12_RESOURCE_ALIASING_BARRIER *alias;
-                struct d3d12_resource *before, *after;
-                VkAccessFlags2 alias_src_access;
-                VkAccessFlags2 alias_dst_access;
-
-                alias = &current->Aliasing;
-                TRACE("Aliasing barrier (before %p, after %p).\n", alias->pResourceBefore, alias->pResourceAfter);
-                before = impl_from_ID3D12Resource(alias->pResourceBefore);
-                after = impl_from_ID3D12Resource(alias->pResourceAfter);
-                VKD3D_BARRIER_STAT(list, alias);
-
-                VKD3D_BREADCRUMB_TAG("Aliasing Barrier");
-
-                if (d3d12_resource_may_alias_other_resources(before) && d3d12_resource_may_alias_other_resources(after))
-                {
-                    /* Flush pending RTAS builds if we're disabling a potential input resource, scratch or RTAS buffer */
-                    if (!before || d3d12_resource_is_buffer(before))
-                    {
-                        d3d12_command_list_flush_rtas_batch(list);
-                        list->rtas_batch.pending_rtas_work = false;
-                    }
-
-                    /* Flush pending clears for any resource that may alias with the input */
-                    if (!before || d3d12_resource_is_texture(before))
-                        d3d12_command_list_flush_clears(list, before, NULL);
-
-                    /* Aliasing barriers in D3D12 are extremely weird and don't behavior like you would expect.
-                     * For buffer aliasing, it is basically a global memory barrier, but for images it gets
-                     * quite weird. We cannot perform UNDEFINED transitions here, even if that is what makes sense.
-                     * UNDEFINED transitions are deferred to their required "activation" command, which is a full-subresource
-                     * command that writes every pixel. We detect those cases and perform a transition away from UNDEFINED. */
-                    alias_src_access = VK_ACCESS_2_MEMORY_WRITE_BIT;
-
-                    if (after && d3d12_resource_is_texture(after))
-                    {
-                        /* To correctly alias images, it is required to perform an initializing operation
-                         * at a later time. This includes fully clearing a render target, full subresource CopyResource,
-                         * etc. In all those cases we will handle UNDEFINED layouts. Making memory visible is redundant at this stage,
-                         * since memory only needs to be available to perform transition away from UNDEFINED.
-                         * Thus, at the very least, we need srcAccessMask to be correct in the aliasing barrier. */
-                        alias_dst_access = 0;
-                    }
-                    else
-                    {
-                        alias_dst_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-                    }
-
-                    batch.vk_memory_barrier.srcStageMask |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                    batch.vk_memory_barrier.srcAccessMask |= alias_src_access;
-                    batch.vk_memory_barrier.dstStageMask |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                    batch.vk_memory_barrier.dstAccessMask |= alias_dst_access;
-                    batch.bc250_incomplete = true;
-
-                    d3d12_command_list_consume_clear_uav_global_barrier(&list->cmd.clear_uav, &batch.vk_memory_barrier, 0);
-                    list->cmd.clear_uav.has_visible_clear_stage = false;
-
-                    /* Update staging copies of aliased images before the current barrier batch gets submitted */
-                    d3d12_command_list_flush_subresource_updates(list);
-
-                    d3d12_command_list_debug_mark_label(list, "Aliasing", 1.0f, 1.0f, 0.0f, 1.0f);
-                }
+                d3d12_command_list_process_aliasing_barrier(list, &batch, &current->Aliasing);
                 break;
-            }
 
             default:
                 WARN("Invalid barrier type %#x.\n", current->Type);

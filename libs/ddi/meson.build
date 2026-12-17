@@ -168,3 +168,11 @@ amdgpu_wddm_vkd3d_inline_query_lifecycle_test = executable('amdgpu_wddm_vkd3d_in
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-inline-query-lifecycle', amdgpu_wddm_vkd3d_inline_query_lifecycle_test, timeout : 30)
+
+# BD-574 #4: Legacy ALIASING barrier GPU-only sync for committed/placed resources, BEGIN/END_ONLY, and all queues; no GPU.
+amdgpu_wddm_vkd3d_aliasing_barrier_test = executable('amdgpu_wddm_vkd3d_aliasing_barrier_test',
+  'aliasing_barrier_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-aliasing-barrier', amdgpu_wddm_vkd3d_aliasing_barrier_test, timeout : 30)
