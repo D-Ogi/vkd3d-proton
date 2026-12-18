@@ -1551,11 +1551,12 @@ static void test_rtas_tools_visualization_abi(void)
 
     /* 1. Shared C ABI layout check matching hosted RADV ICD. */
     CHECK(BC250_RTAS_TOOLS_VISUALIZATION_ABI_VERSION == 1u, "ABI version must be 1");
-    CHECK(sizeof(Bc250RtasToolsVisualizationProcs) == 24, "Bc250RtasToolsVisualizationProcs must be 24 bytes");
+    CHECK(sizeof(Bc250RtasToolsVisualizationProcs) == 8u + 2u * sizeof(void *),
+            "Bc250RtasToolsVisualizationProcs size must match ABI");
     CHECK(offsetof(Bc250RtasToolsVisualizationProcs, abi_version) == 0, "abi_version offset");
     CHECK(offsetof(Bc250RtasToolsVisualizationProcs, reserved) == 4, "reserved offset");
     CHECK(offsetof(Bc250RtasToolsVisualizationProcs, cmd_write_size) == 8, "cmd_write_size offset");
-    CHECK(offsetof(Bc250RtasToolsVisualizationProcs, cmd_copy) == 16, "cmd_copy offset");
+    CHECK(offsetof(Bc250RtasToolsVisualizationProcs, cmd_copy) == 8u + sizeof(void *), "cmd_copy offset");
 
     /* 2. VISUALIZATION_DECODE_FOR_TOOLS copy routing check (UAV buffer dst, pre+post barriers). */
     device = calloc(1, sizeof(*device));
