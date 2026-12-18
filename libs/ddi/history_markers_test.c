@@ -389,13 +389,13 @@ static VkResult VKAPI_CALL mock_vkQueueSubmit2(VkQueue queue, uint32_t submitCou
     return VK_SUCCESS;
 }
 
-static HRESULT mock_bind_queue(void *userdata, void *cookie, VkQueue queue)
+static HRESULT APIENTRY mock_bind_queue(void *userdata, void *cookie, VkQueue queue)
 {
     (void)userdata; (void)cookie; (void)queue;
     return S_OK;
 }
 
-static void mock_unbind_queue(void *userdata, void *cookie, VkQueue queue)
+static void APIENTRY mock_unbind_queue(void *userdata, void *cookie, VkQueue queue)
 {
     (void)userdata; (void)cookie; (void)queue;
 }
