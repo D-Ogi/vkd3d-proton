@@ -169,6 +169,8 @@ static const struct vkd3d_format vkd3d_depth_stencil_formats[] =
     {DXGI_FORMAT_X24_TYPELESS_G8_UINT,     VK_FORMAT_D24_UNORM_S8_UINT,  4,  1, 1, 1, STENCIL,       2, 0, false, depth_stencil_copy_footprints},
     {DXGI_FORMAT_R16_TYPELESS,             VK_FORMAT_D16_UNORM,          2,  1, 1, 1, DEPTH,         1, TYPELESS},
     {DXGI_FORMAT_R16_UNORM,                VK_FORMAT_D16_UNORM,          2,  1, 1, 1, DEPTH,         1},
+    {DXGI_FORMAT_R16_UINT,                 VK_FORMAT_D16_UNORM,          2,  1, 1, 1, DEPTH,         1, UINT},
+    {DXGI_FORMAT_R16_SINT,                 VK_FORMAT_D16_UNORM,          2,  1, 1, 1, DEPTH,         1, SINT},
 };
 #undef COLOR
 #undef DEPTH

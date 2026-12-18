@@ -1842,7 +1842,8 @@ HRESULT vkd3d_sampler_state_init(struct vkd3d_sampler_state *state,
 
     if (d3d12_device_use_descriptor_heap(device))
     {
-        state->border_color_bank_size = min(4096, device->device_info.custom_border_color_properties.maxCustomBorderColorSamplers);
+        state->border_color_bank_size = min(VKD3D_MAX_CUSTOM_BORDER_COLOR_BANK_SIZE,
+                device->device_info.custom_border_color_properties.maxCustomBorderColorSamplers);
         state->border_colors = vkd3d_calloc(state->border_color_bank_size, sizeof(*state->border_colors));
     }
 
@@ -1910,6 +1911,7 @@ uint32_t vkd3d_sampler_state_register_custom_border_color(
     {
         ERR("Failed to allocate custom border color index.\n");
         i = UINT32_MAX;
+        goto unlock;
     }
 
     /* Some drivers (e.g. NVIDIA) simply do not care about custom border colors and will just return the same value indefinitely.

@@ -213,3 +213,12 @@ amdgpu_wddm_vkd3d_sm610_linalg_test = executable('amdgpu_wddm_vkd3d_sm610_linalg
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-sm610-linalg', amdgpu_wddm_vkd3d_sm610_linalg_test, timeout : 30)
+
+# BD-579 (RelaxedCasting R16_UINT/R16_SINT depth formats & CheckFormatSupport comparison guard) and
+# BD-581 (VK_EXT_descriptor_heap MaxSamplerDescriptorHeapSize custom border color bank cap); no GPU.
+amdgpu_wddm_vkd3d_relaxed_cast_sampler_heap_test = executable('amdgpu_wddm_vkd3d_relaxed_cast_sampler_heap_test',
+  'relaxed_cast_sampler_heap_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-relaxed-cast-sampler-heap', amdgpu_wddm_vkd3d_relaxed_cast_sampler_heap_test, timeout : 30)

@@ -4723,8 +4723,11 @@ static HRESULT d3d12_device_get_format_support(struct d3d12_device *device, D3D1
                 if ((image_features & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) && (format->vk_aspect_mask != VK_IMAGE_ASPECT_STENCIL_BIT))
                     data->Support1 |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
 
-                /* Need to consider all formats here that can be used to read depth */
-                if (dsv_format && dsv_format->vk_aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT)
+                /* Need to consider all float/unorm formats here that can be used to read depth;
+                 * integer depth-castable formats (e.g. R16_UINT/R16_SINT under RelaxedCasting)
+                 * do not support comparison sampling or gather. */
+                if (dsv_format && dsv_format->vk_aspect_mask == VK_IMAGE_ASPECT_DEPTH_BIT &&
+                        format->type == VKD3D_FORMAT_TYPE_OTHER)
                 {
                     data->Support1 |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON
                             | D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON;
@@ -9894,15 +9897,24 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device, 
                 !d3d12_descriptor_heap_require_padding_descriptors(device))
             {
                 /* Meta shaders need embedded samplers in some cases, so we cannot potentially expose the larger limits. */
-                VkDeviceSize useable_size =
-                    device->device_info.descriptor_heap_properties.maxSamplerHeapSize -
-                    device->device_info.descriptor_heap_properties.minSamplerHeapReservedRangeWithEmbedded;
+                VkDeviceSize max_size = device->device_info.descriptor_heap_properties.maxSamplerHeapSize;
+                VkDeviceSize reserved = device->device_info.descriptor_heap_properties.minSamplerHeapReservedRangeWithEmbedded;
+                VkDeviceSize useable_size = max_size > reserved ? max_size - reserved : 0;
+                uint32_t max_samplers = VKD3D_MAX_CUSTOM_BORDER_COLOR_BANK_SIZE;
+                uint32_t count;
 
-                /* For padding scenarios, we rely on allocating 2048 samplers for every heap
-                 * and clamp to 2047 since we cannot sneak in a proper redzone descriptor on NV. */
+                /* Every sampler of a full heap can have its own custom border colour, and
+                 * vkd3d_sampler_state_init() caps the descriptor-heap custom border color
+                 * bank at min(VKD3D_MAX_CUSTOM_BORDER_COLOR_BANK_SIZE, maxCustomBorderColorSamplers).
+                 * Past that limit d3d12_setup_sampler_info() substitutes TRANSPARENT_BLACK. */
+                if (!device->vk_info.EXT_custom_border_color)
+                    max_samplers = VKD3D_MIN_SAMPLER_DESCRIPTOR_COUNT;
+                else if (device->device_info.custom_border_color_properties.maxCustomBorderColorSamplers < max_samplers)
+                    max_samplers = max(VKD3D_MIN_SAMPLER_DESCRIPTOR_COUNT,
+                            device->device_info.custom_border_color_properties.maxCustomBorderColorSamplers);
 
-                /* Don't report ridiculously large numbers here for safety. Limit the number of descriptors. */
-                uint32_t count = min(1000000, useable_size >> device->bindless_state.sampler_size_log2);
+                count = (uint32_t)min((VkDeviceSize)max_samplers,
+                        useable_size >> device->bindless_state.sampler_size_log2);
                 assert(count >= VKD3D_MIN_SAMPLER_DESCRIPTOR_COUNT);
                 return count;
             }

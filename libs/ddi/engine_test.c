@@ -4442,9 +4442,10 @@ static BOOL adapter_caps_equality(const BC250_VKD3D_ENGINE_FUNCS *funcs, const B
     {
         checkf(queries[index.options19].Result == S_OK
                 && options19->MaxSamplerDescriptorHeapSize >= 4000u
+                && options19->MaxSamplerDescriptorHeapSize <= 4096u
                 && options19->MaxSamplerDescriptorHeapSizeWithStaticSamplers >= 2048u
                 && options19->MaxViewDescriptorHeapSize >= 1000000u,
-                "%sDDI 0102 OPTIONS19 descriptor heap limits meet minima 4000/2048/1000000 "
+                "%sDDI 0102 OPTIONS19 descriptor heap limits meet bounds [4000,4096]/2048/1000000 "
                 "(sampler=%u static=%u view=%u hr %08lx)", tag,
                 (unsigned int)options19->MaxSamplerDescriptorHeapSize,
                 (unsigned int)options19->MaxSamplerDescriptorHeapSizeWithStaticSamplers,
