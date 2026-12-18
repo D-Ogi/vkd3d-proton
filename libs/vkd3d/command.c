@@ -20,6 +20,7 @@
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #include "vkd3d_private.h"
+#include "vkd3d_barrier_sync.h"
 #include "vkd3d_predicated_transfers.h"
 #include "vkd3d_d3dkmt.h"
 #include "vkd3d_swapchain_factory.h"
@@ -17048,6 +17049,7 @@ static const char *vkd3d_barrier_sync_to_str(D3D12_BARRIER_SYNC sync)
             s(VIDEO_ENCODE);
             s(BUILD_RAYTRACING_ACCELERATION_STRUCTURE);
             s(COPY_RAYTRACING_ACCELERATION_STRUCTURE);
+            s(CONVERT_LINEAR_ALGEBRA_MATRIX);
             s(SPLIT);
             default: str = "???";
 #undef s
@@ -26916,7 +26918,9 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
     if (sync & D3D12_BARRIER_SYNC_RENDER_TARGET)
         stages |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
 
-    if (sync & (D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW))
+    /* Which scopes these are, and why the matrix conversion is one of them, is in the header beside
+     * the rule. */
+    if (vkd3d_barrier_sync_covers_compute(sync))
         stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
 
     if (sync & D3D12_BARRIER_SYNC_RAYTRACING)

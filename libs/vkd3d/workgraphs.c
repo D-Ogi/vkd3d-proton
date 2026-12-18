@@ -610,6 +610,7 @@ struct d3d12_wg_state_object_module
 
 struct d3d12_wg_state_object_data
 {
+    D3D12_STATE_OBJECT_FLAGS flags;
     struct d3d12_wg_state_object_program *programs;
     size_t programs_size;
     size_t programs_count;
@@ -832,12 +833,21 @@ static HRESULT d3d12_wg_state_object_parse_subobject(
             /* amdgpu-wddm fork: the dependency flags change nothing for an executable work graph. Additions to a
              * work graph state object are not implemented, so a state object that allows them is refused. */
             const D3D12_STATE_OBJECT_CONFIG *config = obj->pDesc;
+            enum vkd3d_shader_debug_break_behavior debug_break_behavior;
 
             if (config->Flags & ~(D3D12_STATE_OBJECT_FLAG_ALLOW_LOCAL_DEPENDENCIES_ON_EXTERNAL_DEFINITIONS |
-                    D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS))
+                    D3D12_STATE_OBJECT_FLAG_ALLOW_EXTERNAL_DEPENDENCIES_ON_LOCAL_DEFINITIONS |
+                    D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_ALWAYS_BREAK |
+                    D3D12_STATE_OBJECT_FLAG_DEBUG_BREAK_FORCE_NOP))
             {
                 ERR("Unsupported state object flags %#x for a work graph.\n", config->Flags);
                 return E_NOTIMPL;
+            }
+            data->flags |= config->Flags;
+            if (!vkd3d_debug_break_behavior_from_state_object_flags(data->flags, &debug_break_behavior))
+            {
+                WARN("Conflicting debug break flags %#x for a work graph.\n", data->flags);
+                return E_INVALIDARG;
             }
             break;
         }
@@ -2009,6 +2019,11 @@ static HRESULT d3d12_wg_state_object_parse_subobjects(
 
         switch (data->subobjects[i].kind)
         {
+            case VKD3D_SHADER_SUBOBJECT_KIND_STATE_OBJECT_CONFIG:
+                obj.Type = D3D12_STATE_SUBOBJECT_TYPE_STATE_OBJECT_CONFIG;
+                obj.pDesc = &data->subobjects[i].data.object_config;
+                break;
+
             case VKD3D_SHADER_SUBOBJECT_KIND_GLOBAL_ROOT_SIGNATURE:
             case VKD3D_SHADER_SUBOBJECT_KIND_LOCAL_ROOT_SIGNATURE:
                 /* No DXBC header here, just raw root signature binary. */
@@ -4100,8 +4115,8 @@ static HRESULT d3d12_wg_state_object_convert_entry_point(
     struct vkd3d_shader_descriptor_binding push_ubo_binding;
     struct vkd3d_shader_compile_arguments compile_args;
     struct vkd3d_shader_code dxil, spirv;
-
     HRESULT hr;
+    int ret;
 
     memset(&compile_args, 0, sizeof(compile_args));
     compile_args.target_extensions = object->device->vk_info.shader_extensions;
@@ -4113,6 +4128,9 @@ static HRESULT d3d12_wg_state_object_convert_entry_point(
     compile_args.quirks = &object->device->workarounds.quirks;
     compile_args.nv_shader_extn_uav_slot = nv_shader_extn.uav_slot;
     compile_args.nv_shader_extn_uav_space = nv_shader_extn.uav_space;
+    vkd3d_debug_break_behavior_from_state_object_flags(object->flags, &compile_args.debug_break_behavior);
+    compile_args.max_group_shared_memory_bytes =
+            d3d12_device_get_max_group_shared_memory_bytes(object->device, VK_SHADER_STAGE_COMPUTE_BIT);
 
     if (VKD3D_CONFIG_FLAG_IS_SET(DRIVER_VERSION_SENSITIVE_SHADERS))
     {
@@ -4233,16 +4251,16 @@ static HRESULT d3d12_wg_state_object_convert_entry_point(
     dxil.code = data->dxil_libraries[entry->identifier]->DXILLibrary.pShaderBytecode;
     dxil.size = data->dxil_libraries[entry->identifier]->DXILLibrary.BytecodeLength;
 
-    if (vkd3d_shader_compile_dxil_export(&dxil, entry->real_entry_point, entry->debug_entry_point,
+    if ((ret = vkd3d_shader_compile_dxil_export(&dxil, entry->real_entry_point, entry->debug_entry_point,
             &spirv, NULL,
-            &shader_interface_info, &shader_interface_local_info, &compile_args) != VKD3D_OK)
+            &shader_interface_info, &shader_interface_local_info, &compile_args)) != VKD3D_OK)
     {
-        ERR("Failed to convert DXIL export: %s (%s)\n",
-                entry->real_entry_point, entry->debug_entry_point);
-        return E_OUTOFMEMORY;
+        ERR("Failed to convert DXIL export: %s (%s), ret %d\n",
+                entry->real_entry_point, entry->debug_entry_point, ret);
+        return hresult_from_vkd3d_result(ret);
     }
 
-    if (!d3d12_device_validate_shader_meta(object->device, &spirv.meta))
+    if (!d3d12_device_validate_shader_meta_for_stage(object->device, VK_SHADER_STAGE_COMPUTE_BIT, &spirv.meta))
         hr = E_INVALIDARG;
     else
         hr = d3d12_pipeline_state_create_shader_module(object->device, &module->vk_module,
@@ -4380,6 +4398,7 @@ static HRESULT d3d12_wg_state_object_init(struct d3d12_wg_state_object *object, 
     object->refcount = 1;
     object->internal_refcount = 1;
     object->type = desc->Type;
+    object->flags = data.flags;
 
     if (FAILED(hr = d3d12_wg_state_object_compile_programs(object, &data)))
         goto fail;

@@ -25,6 +25,7 @@
 #include "vkd3d_utf8.h"
 #include "vkd3d_string.h"
 #include "vkd3d_shader_diagnostics.h"
+#include "vkd3d_coopmat_options.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <dxil_spirv_c.h>
@@ -852,6 +853,12 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
     dxil_spv_option_compute_shader_derivatives compute_shader_derivatives = {{ DXIL_SPV_OPTION_COMPUTE_SHADER_DERIVATIVES }};
     dxil_spv_option_denorm_preserve_support denorm_preserve = {{ DXIL_SPV_OPTION_DENORM_PRESERVE_SUPPORT }};
     dxil_spv_option_float8_support float8 = {{ DXIL_SPV_OPTION_FLOAT8_SUPPORT }};
+    /* One option carries every cooperative matrix maintenance1 sub-capability, so the target
+     * extensions accumulate into it and it is added once, as float8 above is. */
+    dxil_spv_option_cooperative_matrix_maintenance1_support coopmat_maintenance1 =
+            {{ DXIL_SPV_OPTION_COOPERATIVE_MATRIX_MAINTENANCE_1_SUPPORT }};
+    bool linear_algebra_requested = false;
+    bool bfloat16_requested = false;
     unsigned int i, j, max_tess_factor;
 
     if (!vkd3d_dxil_converter_can_use_soft_float_fp16_conv(compiler_args))
@@ -1384,18 +1391,19 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
             }
             else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_CONVERSIONS)
             {
-                /* Only expose the conversions for now. We don't need the others at the moment,
-                 * but may become relevant in SM 6.10 linalg or something ... */
-                static const dxil_spv_option_cooperative_matrix_maintenance1_support coopmat = {
-                    { DXIL_SPV_OPTION_COOPERATIVE_MATRIX_MAINTENANCE_1_SUPPORT }, DXIL_SPV_FALSE, DXIL_SPV_TRUE,
-                    DXIL_SPV_FALSE, DXIL_SPV_FALSE,
-                };
-
-                if (dxil_spv_converter_add_option(converter, &coopmat.base) != DXIL_SPV_SUCCESS)
-                {
-                    ERR("dxil-spirv does not support COOPERATIVE_MATRIX_1_SUPPORT.\n");
-                    return VKD3D_ERROR_NOT_IMPLEMENTED;
-                }
+                coopmat_maintenance1.conversions = DXIL_SPV_TRUE;
+            }
+            else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_GET_COORDINATE)
+            {
+                coopmat_maintenance1.get_coordinate = DXIL_SPV_TRUE;
+            }
+            else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_LINEAR_ALGEBRA)
+            {
+                linear_algebra_requested = true;
+            }
+            else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_BFLOAT16)
+            {
+                bfloat16_requested = true;
             }
             else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_SAMPLE_COUNT_CENTER_PATTERN_BIT)
             {
@@ -1574,6 +1582,39 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
         return VKD3D_ERROR_NOT_IMPLEMENTED;
     }
 
+    if (vkd3d_coopmat_maintenance1_option_is_requested(coopmat_maintenance1.reductions,
+            coopmat_maintenance1.conversions, coopmat_maintenance1.per_element_operations,
+            coopmat_maintenance1.get_coordinate) &&
+            dxil_spv_converter_add_option(converter, &coopmat_maintenance1.base) != DXIL_SPV_SUCCESS)
+    {
+        ERR("dxil-spirv does not support COOPERATIVE_MATRIX_MAINTENANCE_1_SUPPORT.\n");
+        return VKD3D_ERROR_NOT_IMPLEMENTED;
+    }
+
+    if (vkd3d_linear_algebra_option_is_requested(linear_algebra_requested))
+    {
+        const dxil_spv_option_linear_algebra_support linear_algebra =
+                { { DXIL_SPV_OPTION_LINEAR_ALGEBRA_SUPPORT }, DXIL_SPV_TRUE };
+
+        if (dxil_spv_converter_add_option(converter, &linear_algebra.base) != DXIL_SPV_SUCCESS)
+        {
+            ERR("dxil-spirv does not support LINEAR_ALGEBRA_SUPPORT.\n");
+            return VKD3D_ERROR_NOT_IMPLEMENTED;
+        }
+    }
+
+    if (vkd3d_bfloat16_option_is_requested(linear_algebra_requested, bfloat16_requested))
+    {
+        const dxil_spv_option_bfloat16_support bfloat16 =
+                { { DXIL_SPV_OPTION_BFLOAT16_SUPPORT }, DXIL_SPV_TRUE };
+
+        if (dxil_spv_converter_add_option(converter, &bfloat16.base) != DXIL_SPV_SUCCESS)
+        {
+            ERR("dxil-spirv does not support BFLOAT16_SUPPORT.\n");
+            return VKD3D_ERROR_NOT_IMPLEMENTED;
+        }
+    }
+
     if ((max_tess_factor = vkd3d_shader_quirk_to_tess_factor_limit(quirks)))
     {
         const dxil_spv_option_max_tess_factor helper =
@@ -1581,6 +1622,34 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
         if (dxil_spv_converter_add_option(converter, &helper.base) != DXIL_SPV_SUCCESS)
         {
             ERR("dxil-spirv does not support MAX_TESS_FACTOR.\n");
+            return VKD3D_ERROR_NOT_IMPLEMENTED;
+        }
+    }
+
+    {
+        dxil_spv_option_debug_break_behavior debug_break =
+                { { DXIL_SPV_OPTION_DEBUG_BREAK_BEHAVIOR }, DXIL_SPV_DEBUG_BREAK_BEHAVIOR_DEFAULT };
+
+        if (compiler_args)
+        {
+            switch (compiler_args->debug_break_behavior)
+            {
+                case VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_ALWAYS_BREAK:
+                    debug_break.behavior = DXIL_SPV_DEBUG_BREAK_BEHAVIOR_ALWAYS_BREAK;
+                    break;
+                case VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_FORCE_NOP:
+                    debug_break.behavior = DXIL_SPV_DEBUG_BREAK_BEHAVIOR_FORCE_NOP;
+                    break;
+                case VKD3D_SHADER_DEBUG_BREAK_BEHAVIOR_DEFAULT:
+                default:
+                    debug_break.behavior = DXIL_SPV_DEBUG_BREAK_BEHAVIOR_DEFAULT;
+                    break;
+            }
+        }
+
+        if (dxil_spv_converter_add_option(converter, &debug_break.base) != DXIL_SPV_SUCCESS)
+        {
+            ERR("dxil-spirv does not support DEBUG_BREAK_BEHAVIOR.\n");
             return VKD3D_ERROR_NOT_IMPLEMENTED;
         }
     }
@@ -1807,6 +1876,29 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
     }
 
     {
+        unsigned int group_shared_limit_bytes = 0;
+
+        if (dxil_spv_converter_get_group_shared_limit_bytes(converter, &group_shared_limit_bytes) == DXIL_SPV_SUCCESS &&
+                group_shared_limit_bytes)
+        {
+            if (compiler_args && compiler_args->max_group_shared_memory_bytes &&
+                    group_shared_limit_bytes > compiler_args->max_group_shared_memory_bytes)
+            {
+                WARN("Shader %016"PRIx64" requested GroupSharedLimit %u bytes, exceeding limit %u bytes.\n",
+                        hash, group_shared_limit_bytes, compiler_args->max_group_shared_memory_bytes);
+                ret = VKD3D_ERROR_INVALID_ARGUMENT;
+                goto end;
+            }
+
+            if (stage == DXIL_SPV_STAGE_COMPUTE || stage == DXIL_SPV_STAGE_AMPLIFICATION || stage == DXIL_SPV_STAGE_MESH)
+            {
+                spirv->meta.group_shared_limit_bytes = group_shared_limit_bytes;
+                spirv->meta.flags |= VKD3D_SHADER_META_FLAG_HAS_GROUP_SHARED_LIMIT;
+            }
+        }
+    }
+
+    {
         /* For now, we cannot support view instancing with fallback paths, but that's not a dxil-spirv issue,
          * but rather a vkd3d-proton issue. */
         dxil_spv_bool compatible = DXIL_SPV_FALSE;
@@ -1858,11 +1950,10 @@ int vkd3d_shader_compile_dxil(const struct vkd3d_shader_code *dxbc,
             &cs_workgroup_size[0], &cs_workgroup_size[1], &cs_workgroup_size[2]);
     for (i = 0; i < 3; i++)
         spirv->meta.cs_workgroup_size[i] = (uint16_t)cs_workgroup_size[i];
-    dxil_spv_converter_get_patch_vertex_count(converter, &spirv->meta.patch_vertex_count);
-
     if (stage == DXIL_SPV_STAGE_HULL)
     {
         unsigned int offset;
+        dxil_spv_converter_get_patch_vertex_count(converter, &spirv->meta.patch_vertex_count);
         dxil_spv_converter_get_patch_location_offset(converter, &offset);
         spirv->meta.patch_location_offset = offset;
     }
@@ -2310,6 +2401,27 @@ int vkd3d_shader_compile_dxil_export_ex(const struct vkd3d_shader_code *dxil,
     {
         ret = VKD3D_ERROR_INVALID_ARGUMENT;
         goto end;
+    }
+
+    {
+        unsigned int group_shared_limit_bytes = 0;
+
+        if (dxil_spv_converter_get_group_shared_limit_bytes(converter, &group_shared_limit_bytes) == DXIL_SPV_SUCCESS &&
+                group_shared_limit_bytes)
+        {
+            if (compiler_args && compiler_args->max_group_shared_memory_bytes &&
+                    group_shared_limit_bytes > compiler_args->max_group_shared_memory_bytes)
+            {
+                WARN("Shader export %s (%016"PRIx64") requested GroupSharedLimit %u bytes, exceeding limit %u bytes.\n",
+                        demangled_export ? demangled_export : export, hash,
+                        group_shared_limit_bytes, compiler_args->max_group_shared_memory_bytes);
+                ret = VKD3D_ERROR_INVALID_ARGUMENT;
+                goto end;
+            }
+
+            spirv->meta.group_shared_limit_bytes = group_shared_limit_bytes;
+            spirv->meta.flags |= VKD3D_SHADER_META_FLAG_HAS_GROUP_SHARED_LIMIT;
+        }
     }
 
     if (dxil_spv_converter_get_compiled_spirv(converter, &compiled) != DXIL_SPV_SUCCESS)
@@ -3310,4 +3422,9 @@ int vkd3d_shader_dxil_append_library_entry_points_and_subobjects(
             entry_points, entry_point_size, entry_point_count,
             subobjects, subobjects_size, subobjects_count,
             NULL, NULL, NULL);
+}
+
+bool vkd3d_shader_supports_linear_algebra_translation(void)
+{
+    return dxil_spv_supports_linear_algebra_translation() == DXIL_SPV_TRUE;
 }

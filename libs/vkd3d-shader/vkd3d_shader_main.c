@@ -1076,6 +1076,11 @@ void vkd3d_shader_extract_feature_meta(struct vkd3d_shader_code *code)
                     meta |= VKD3D_SHADER_META_FLAG_USES_RAY_QUERY;
                     break;
 
+                case SpvCapabilityRayTracingPositionFetchKHR:
+                case SpvCapabilityRayQueryPositionFetchKHR:
+                    meta |= VKD3D_SHADER_META_FLAG_USES_RAY_TRACING_POSITION_FETCH;
+                    break;
+
                 default:
                     break;
             }

@@ -94,6 +94,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(KHR_COMPUTE_SHADER_DERIVATIVES, KHR_compute_shader_derivatives),
     VK_EXTENSION(KHR_CALIBRATED_TIMESTAMPS, KHR_calibrated_timestamps),
     VK_EXTENSION(KHR_COOPERATIVE_MATRIX, KHR_cooperative_matrix),
+    VK_EXTENSION(KHR_SHADER_BFLOAT16, KHR_shader_bfloat16),
     VK_EXTENSION(KHR_UNIFIED_IMAGE_LAYOUTS, KHR_unified_image_layouts),
     VK_EXTENSION(KHR_PRESENT_ID_2, KHR_present_id2),
     VK_EXTENSION(KHR_PRESENT_WAIT_2, KHR_present_wait2),
@@ -1718,6 +1719,12 @@ static void vkd3d_physical_device_info_init(struct vkd3d_physical_device_info *i
         vk_prepend_struct(&info->features2, &info->shader_constant_data_features);
     }
 
+    if (vulkan_info->KHR_shader_bfloat16)
+    {
+        info->shader_bfloat16_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
+        vk_prepend_struct(&info->features2, &info->shader_bfloat16_features);
+    }
+
     if (vulkan_info->KHR_swapchain_maintenance1 || vulkan_info->EXT_swapchain_maintenance1)
     {
         info->swapchain_maintenance1_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR;
@@ -2491,192 +2498,151 @@ static HRESULT vkd3d_init_device_extensions(struct d3d12_device *device,
     return S_OK;
 }
 
-static bool vkd3d_supports_minimum_coopmat_caps(struct d3d12_device *device)
+/* One cooperative matrix property list of VkPhysicalDeviceCooperativeMatrixInfo2EXT, for one subgroup
+ * size, into the capability cache. */
+static bool vkd3d_query_cooperative_matrix_properties2(struct d3d12_device *device,
+        enum vkd3d_cooperative_matrix_subgroup subgroup)
 {
+    struct vkd3d_cooperative_matrix_caps *caps = &device->device_info.cooperative_matrix_caps;
     const struct vkd3d_vk_instance_procs *vk_procs = &device->vkd3d_instance->vk_procs;
     VkPhysicalDeviceCooperativeMatrixInfo2EXT info;
+    struct vkd3d_cooperative_matrix_entry entry;
+    VkCooperativeMatrixProperties2EXT *props;
+    uint32_t i, count;
+
+    memset(&info, 0, sizeof(info));
+    info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_INFO_2_EXT;
+    info.scope = VK_SCOPE_SUBGROUP_KHR;
+    info.subgroupSize = vkd3d_cooperative_matrix_subgroup_size(subgroup);
+
+    if (VK_CALL(vkGetPhysicalDeviceCooperativeMatrixProperties2EXT(
+            device->vk_physical_device, &info, &count, NULL)) != VK_SUCCESS)
+    {
+        ERR("Failed to query cooperative matrix properties.\n");
+        return false;
+    }
+
+    if (count)
+    {
+        if (!(props = vkd3d_calloc(count, sizeof(*props))))
+            return false;
+        for (i = 0; i < count; i++)
+            props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_2_EXT;
+
+        if (VK_CALL(vkGetPhysicalDeviceCooperativeMatrixProperties2EXT(
+                device->vk_physical_device, &info, &count, props)) != VK_SUCCESS)
+        {
+            ERR("Failed to query cooperative matrix properties.\n");
+            vkd3d_free(props);
+            return false;
+        }
+
+        for (i = 0; i < count; i++)
+        {
+            entry = vkd3d_cooperative_matrix_entry_from_properties2(&props[i]);
+            vkd3d_cooperative_matrix_caps_add_entry(caps, subgroup, &entry);
+        }
+
+        vkd3d_free(props);
+    }
+
+    caps->subgroup[subgroup].queried = true;
+    return true;
+}
+
+/* The VK_KHR_cooperative_matrix list, which names no subgroup size: its shapes hold for the scope they
+ * name whatever subgroup size the pipeline runs at, so the one list fills every subgroup bucket. */
+static bool vkd3d_query_cooperative_matrix_properties(struct d3d12_device *device)
+{
+    struct vkd3d_cooperative_matrix_caps *caps = &device->device_info.cooperative_matrix_caps;
+    const struct vkd3d_vk_instance_procs *vk_procs = &device->vkd3d_instance->vk_procs;
+    struct vkd3d_cooperative_matrix_entry entry;
+    VkCooperativeMatrixPropertiesKHR *props;
+    uint32_t i, count, subgroup;
+
+    if (VK_CALL(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+            device->vk_physical_device, &count, NULL)) != VK_SUCCESS)
+    {
+        ERR("Failed to query cooperative matrix properties.\n");
+        return false;
+    }
+
+    if (count)
+    {
+        if (!(props = vkd3d_calloc(count, sizeof(*props))))
+            return false;
+        for (i = 0; i < count; i++)
+            props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+
+        if (VK_CALL(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+                device->vk_physical_device, &count, props)) != VK_SUCCESS)
+        {
+            ERR("Failed to query cooperative matrix properties.\n");
+            vkd3d_free(props);
+            return false;
+        }
+
+        for (i = 0; i < count; i++)
+        {
+            entry = vkd3d_cooperative_matrix_entry_from_properties(&props[i]);
+            for (subgroup = 0; subgroup < VKD3D_COOPERATIVE_MATRIX_SUBGROUP_COUNT; subgroup++)
+                vkd3d_cooperative_matrix_caps_add_entry(caps, subgroup, &entry);
+        }
+
+        vkd3d_free(props);
+    }
+
+    for (subgroup = 0; subgroup < VKD3D_COOPERATIVE_MATRIX_SUBGROUP_COUNT; subgroup++)
+        caps->subgroup[subgroup].queried = true;
+    return true;
+}
+
+/* Fills the cooperative matrix capability cache (vkd3d_cooperative_matrix.h) from Vulkan, once per
+ * physical device and before any consumer reads it. A query that fails leaves the cache empty and not
+ * supported, which every consumer refuses. */
+static void vkd3d_init_cooperative_matrix_caps(struct d3d12_device *device)
+{
+    struct vkd3d_cooperative_matrix_caps *caps = &device->device_info.cooperative_matrix_caps;
+    unsigned int subgroup;
+
+    vkd3d_cooperative_matrix_caps_reset(caps);
+
+    if (!device->vk_info.KHR_cooperative_matrix ||
+            !device->device_info.cooperative_matrix_features.cooperativeMatrix)
+        return;
 
     /* TODO: When EXT_cooperative_matrix_maintenance1 is supported on stableOS, we can just nuke the v1 paths. */
+    caps->properties2 =
+            device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2 == VK_TRUE;
 
-    union
+    if (caps->properties2)
     {
-        VkCooperativeMatrixProperties2EXT *v2;
-        VkCooperativeMatrixPropertiesKHR *v1;
-        void *ptr;
-    } props;
-
-    bool supports_f32_16x16x16_f16 = false;
-    bool supports_f32_16x16x16_f8 = false;
-    bool supports_8bit_a = false;
-    bool supports_8bit_b = false;
-    bool supports_8bit_c = false;
-    uint32_t i, count;
-    bool fp8;
-    bool v2;
-
-    fp8 = device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE;
-    props.ptr = NULL;
-
-    v2 = device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2 == VK_TRUE;
-
-    if (v2)
-    {
-        /* WMMA shaders from AMD only use Wave32, and future AMD HW gens only seem to support wave32 WMMA anyway ... ? */
-        memset(&info, 0, sizeof(info));
-        info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_INFO_2_EXT;
-        info.scope = VK_SCOPE_SUBGROUP_KHR;
-        info.subgroupSize = 32;
-
-        if (VK_CALL(vkGetPhysicalDeviceCooperativeMatrixProperties2EXT(
-            device->vk_physical_device, &info, &count, NULL)) != VK_SUCCESS)
+        /* The Wave32 list carries every answer the engine made before this cache existed, so a failure
+         * there is a failure of the whole cache. A failure for another subgroup size leaves that bucket
+         * empty and nothing else: no consumer may lose a capability because the engine asked one
+         * question more than it used to. */
+        if (!vkd3d_query_cooperative_matrix_properties2(device, VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32))
         {
-            ERR("Failed to query cooperative matrix properties.\n");
-            return false;
+            vkd3d_cooperative_matrix_caps_reset(caps);
+            return;
         }
 
-        props.v2 = vkd3d_calloc(count, sizeof(*props.v1));
-        for (i = 0; i < count; i++)
-            props.v2[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_2_EXT;
-
-        if (VK_CALL(vkGetPhysicalDeviceCooperativeMatrixProperties2EXT(
-                device->vk_physical_device, &info, &count, props.v2)) != VK_SUCCESS)
+        for (subgroup = 0; subgroup < VKD3D_COOPERATIVE_MATRIX_SUBGROUP_COUNT; subgroup++)
         {
-            ERR("Failed to query cooperative matrix properties.\n");
-            vkd3d_free(props.v2);
-            return false;
+            if (subgroup == VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32)
+                continue;
+            if (!vkd3d_query_cooperative_matrix_properties2(device, subgroup))
+                WARN("Failed to query cooperative matrix properties for subgroup size %u.\n",
+                        vkd3d_cooperative_matrix_subgroup_size(subgroup));
         }
     }
-    else
+    else if (!vkd3d_query_cooperative_matrix_properties(device))
     {
-        /* There are no sub-capabilities (yet at least).
-         * Validate that we support everything that dxil-spirv can emit. */
-        if (VK_CALL(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
-                device->vk_physical_device, &count, NULL)) != VK_SUCCESS)
-        {
-            ERR("Failed to query cooperative matrix properties.\n");
-            return false;
-        }
-
-        props.v1 = vkd3d_calloc(count, sizeof(*props.v1));
-        for (i = 0; i < count; i++)
-            props.v1[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
-
-        if (VK_CALL(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
-                device->vk_physical_device, &count, props.v1)) != VK_SUCCESS)
-        {
-            ERR("Failed to query cooperative matrix properties.\n");
-            vkd3d_free(props.v1);
-            return false;
-        }
+        vkd3d_cooperative_matrix_caps_reset(caps);
+        return;
     }
 
-    for (i = 0; i < count; i++)
-    {
-        const VkCooperativeMatrixProperties2EXT *fmt2 = &props.v2[i];
-        const VkCooperativeMatrixPropertiesKHR *fmt1 = &props.v1[i];
-        VkCooperativeMatrixPropertiesKHR fmt;
-
-        if (v2)
-        {
-            fmt.AType = fmt2->AType;
-            fmt.BType = fmt2->BType;
-            fmt.CType = fmt2->CType;
-            fmt.scope = VK_SCOPE_SUBGROUP_KHR;
-            fmt.KSize = fmt2->KGranularity;
-            fmt.MSize = fmt2->MGranularity;
-            fmt.NSize = fmt2->NGranularity;
-            fmt.ResultType = fmt2->ResultType;
-
-            /* We only care about 16x16x16. Synthesize that type if applicable. */
-            if (fmt.KSize && 16 % fmt.KSize == 0)
-                fmt.KSize = 16;
-            if (fmt.MSize && 16 % fmt.MSize == 0)
-                fmt.MSize = 16;
-            if (fmt.NSize && 16 % fmt.NSize == 0)
-                fmt.NSize = 16;
-        }
-        else
-        {
-            fmt = *fmt1;
-        }
-
-        if (fp8)
-        {
-            if (fmt.AType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT)
-                supports_8bit_a = true;
-            if (fmt.BType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT)
-                supports_8bit_b = true;
-            if (fmt.CType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT)
-                supports_8bit_c = true;
-        }
-#ifdef VKD3D_ENABLE_EXTENDED_EMULATION
-        else
-        {
-            /* Don't expose this by default in official builds.
-             * The decision is above my paygrade.
-             * Pre-RDNA4 build requires extra env-var hacks on top to make it work. */
-
-            /* In the fallback, we use u8 as an intermediate format. */
-            if (fmt.AType == VK_COMPONENT_TYPE_UINT8_KHR)
-                supports_8bit_a = true;
-            if (fmt.BType == VK_COMPONENT_TYPE_UINT8_KHR)
-                supports_8bit_b = true;
-            if (fmt.CType == VK_COMPONENT_TYPE_UINT8_KHR)
-                supports_8bit_c = true;
-        }
-#endif
-
-        if (fmt.KSize != 16 || fmt.MSize != 16 || fmt.NSize != 16 || fmt.scope != VK_SCOPE_SUBGROUP_KHR)
-            continue;
-
-        if (fmt.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && fmt.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
-        {
-            if (fmt.AType == VK_COMPONENT_TYPE_FLOAT16_KHR && fmt.BType == VK_COMPONENT_TYPE_FLOAT16_KHR)
-            {
-                if (fmt.CType == VK_COMPONENT_TYPE_FLOAT32_KHR)
-                    supports_f32_16x16x16_f16 = true;
-            }
-            else if (fmt.AType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT && fmt.BType == VK_COMPONENT_TYPE_FLOAT8_E4M3_EXT)
-            {
-                if (fmt.CType == VK_COMPONENT_TYPE_FLOAT32_KHR)
-                    supports_f32_16x16x16_f8 = true;
-            }
-        }
-    }
-
-    vkd3d_free(props.ptr);
-
-    if (!supports_f32_16x16x16_f16 || !supports_8bit_a || !supports_8bit_b)
-    {
-        WARN("Missing sufficient features to expose WMMA.\n");
-        return false;
-    }
-
-    if (fp8 && !supports_f32_16x16x16_f8)
-    {
-        WARN("Missing sufficient features to expose WMMA.\n");
-        return false;
-    }
-
-    if (!supports_8bit_c)
-    {
-        switch (device->device_info.vulkan_1_2_properties.driverID)
-        {
-            case VK_DRIVER_ID_MESA_RADV:
-            case VK_DRIVER_ID_AMD_OPEN_SOURCE:
-            case VK_DRIVER_ID_AMD_PROPRIETARY:
-                WARN("8-bit Accumulator type not exposed, but assuming it works anyway. "
-                     "This is required for FSR4 and happens to work in practice on AMD GPUs.\n");
-                break;
-
-            default:
-                /* This is out of spec and known to segfault some drivers, so just don't bother.
-                 * FSR4 is only relevant on AMD GPUs anyway. */
-                return false;
-        }
-    }
-
-    return true;
+    caps->supported = true;
 }
 
 static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
@@ -2889,32 +2855,11 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         return E_INVALIDARG;
     }
 
-    if (physical_device_info->cooperative_matrix_features.cooperativeMatrix)
-    {
-        if (!vkd3d_supports_minimum_coopmat_caps(device))
-        {
-            physical_device_info->cooperative_matrix_features.cooperativeMatrix = VK_FALSE;
-            physical_device_info->cooperative_matrix_features.cooperativeMatrixRobustBufferAccess = VK_FALSE;
-            physical_device_info->shader_float8_features.shaderFloat8 = VK_FALSE;
-            physical_device_info->shader_float8_features.shaderFloat8CooperativeMatrix = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixBlockLoads = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixConversions = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixFlexibleDimensions = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixPerElementOperations = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixReductions = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixTensorAddressing = VK_FALSE;
-            physical_device_info->cooperative_matrix2_features_nv.cooperativeMatrixWorkgroupScope = VK_FALSE;
-            physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixConversions = VK_FALSE;
-            physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixPerElementOperations = VK_FALSE;
-            physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixProperties2 = VK_FALSE;
-            physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixReductions = VK_FALSE;
-            physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate = VK_FALSE;
-            vulkan_info->KHR_cooperative_matrix = false;
-            vulkan_info->EXT_shader_float8 = false;
-            vulkan_info->NV_cooperative_matrix2 = false;
-            vulkan_info->EXT_cooperative_matrix_maintenance1 = false;
-        }
-    }
+    vkd3d_init_cooperative_matrix_caps(device);
+
+    /* The gate and the list it clears are in vkd3d_private.h, so that the host test applies the same
+     * list this device applies. */
+    vkd3d_physical_device_info_apply_wmma_gate(physical_device_info, vulkan_info);
 
     if (physical_device_info->cooperative_matrix_maintenance1_features.cooperativeMatrixConversions)
         vulkan_info->NV_cooperative_matrix2 = false;
@@ -4994,9 +4939,12 @@ static bool d3d12_barrier_layout_is_supported(D3D12_COMMAND_LIST_TYPE type, D3D1
 
 /* amdgpu-wddm fork: the body of ID3D12Device::CheckFeatureSupport, which vkd3d_adapter_caps_check_feature_support()
  * calls as well, on an object without a VkDevice, for the features vkd3d_adapter_caps_answers() lists. */
-static HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
+HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
         D3D12_FEATURE feature, void *feature_data, UINT feature_data_size)
 {
+    if (!device || !feature_data)
+        return E_INVALIDARG;
+
     switch (feature)
     {
         case D3D12_FEATURE_D3D12_OPTIONS:
@@ -5789,6 +5737,108 @@ static HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
             *data = device->d3d12_caps.tight_alignment;
 
             TRACE("SupportTier %#x\n", data->SupportTier);
+
+            return S_OK;
+        }
+
+        case D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS:
+        {
+            D3D12_FEATURE_DATA_VARIABLE_GROUPSHARED_LIMITS *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            *data = device->d3d12_caps.variable_groupshared_limits;
+
+            TRACE("VariableGroupShared CS %u, AS %u, MS %u.\n",
+                    data->MaxGroupSharedMemoryPerGroupCS,
+                    data->MaxGroupSharedMemoryPerGroupAS,
+                    data->MaxGroupSharedMemoryPerGroupMS);
+
+            return S_OK;
+        }
+
+        case D3D12_FEATURE_DEBUG_BREAK:
+        {
+            D3D12_FEATURE_DATA_DEBUG_BREAK *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            *data = device->d3d12_caps.debug_break;
+
+            TRACE("DebugBreak halt %u, live %u, cpu %u.\n",
+                    data->HaltSupported,
+                    data->LiveDebuggingSupported,
+                    data->CpuSupported);
+
+            return S_OK;
+        }
+
+        case D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT:
+        {
+            D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            *data = device->d3d12_caps.linear_algebra_support;
+
+            TRACE("LinearAlgebraTier %#x.\n", data->LinearAlgebraTier);
+
+            return S_OK;
+        }
+
+        case D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT:
+        {
+            D3D12_FEATURE_DATA_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            return d3d12_device_check_linear_algebra_matrix_operation_support(device, data);
+        }
+
+        case D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION:
+        {
+            D3D12_FEATURE_DATA_LINEAR_ALGEBRA_OPERATION_ENUMERATION *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            return d3d12_device_check_linear_algebra_operation_enumeration(device, data);
+        }
+
+        case D3D12_FEATURE_UAV_OF_DEPTH_STENCIL:
+        {
+            D3D12_FEATURE_DATA_UAV_OF_DEPTH_STENCIL *data = feature_data;
+
+            if (feature_data_size != sizeof(*data))
+            {
+                WARN("Invalid size %u.\n", feature_data_size);
+                return E_INVALIDARG;
+            }
+
+            *data = device->d3d12_caps.uav_of_depth_stencil;
+
+            TRACE("UAVOfDepthStencilSupported %u, D32S8Interleaved %u.\n",
+                    data->UAVOfDepthStencilSupported,
+                    data->D32S8Interleaved);
 
             return S_OK;
         }
@@ -10085,7 +10135,7 @@ static void d3d12_device_caps_init_feature_options6(struct d3d12_device *device)
     options6->BackgroundProcessingSupported = FALSE;
 }
 
-static void d3d12_device_caps_init_feature_options7(struct d3d12_device *device)
+void d3d12_device_caps_init_feature_options7(struct d3d12_device *device)
 {
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 *options7 = &device->d3d12_caps.options7;
 
@@ -10313,6 +10363,45 @@ static void d3d12_device_caps_init_feature_tight_alignment(struct d3d12_device *
             : D3D12_TIGHT_ALIGNMENT_TIER_NOT_SUPPORTED;
 }
 
+void d3d12_device_caps_init_feature_variable_groupshared_limits(struct d3d12_device *device)
+{
+    D3D12_FEATURE_DATA_VARIABLE_GROUPSHARED_LIMITS *limits = &device->d3d12_caps.variable_groupshared_limits;
+
+    memset(limits, 0, sizeof(*limits));
+    if (device->d3d12_caps.max_shader_model < D3D_SHADER_MODEL_6_10)
+        return;
+
+    limits->MaxGroupSharedMemoryPerGroupCS =
+            device->device_info.properties2.properties.limits.maxComputeSharedMemorySize & ~3u;
+    if (device->d3d12_caps.options7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+    {
+        limits->MaxGroupSharedMemoryPerGroupAS =
+                device->device_info.mesh_shader_properties.maxTaskSharedMemorySize & ~3u;
+        limits->MaxGroupSharedMemoryPerGroupMS =
+                device->device_info.mesh_shader_properties.maxMeshSharedMemorySize & ~3u;
+    }
+}
+
+void d3d12_device_caps_init_feature_debug_break(struct d3d12_device *device)
+{
+    D3D12_FEATURE_DATA_DEBUG_BREAK *debug_break = &device->d3d12_caps.debug_break;
+
+    debug_break->HaltSupported = FALSE;
+    debug_break->LiveDebuggingSupported = FALSE;
+    debug_break->CpuSupported = FALSE;
+}
+
+/* d3d12_device_caps_init_feature_linear_algebra_support() and the tier it decides are in
+ * linear_algebra.c, with the rest of HLSL Linear Algebra. */
+
+void d3d12_device_caps_init_feature_uav_of_depth_stencil(struct d3d12_device *device)
+{
+    D3D12_FEATURE_DATA_UAV_OF_DEPTH_STENCIL *uav_ds = &device->d3d12_caps.uav_of_depth_stencil;
+
+    uav_ds->UAVOfDepthStencilSupported = FALSE;
+    uav_ds->D32S8Interleaved = FALSE;
+}
+
 static void d3d12_device_caps_init_feature_level(struct d3d12_device *device)
 {
     const VkPhysicalDeviceFeatures *features = &device->device_info.features2.features;
@@ -10380,6 +10469,7 @@ static void d3d12_device_caps_shader_model_override(struct d3d12_device *device)
         { "6_7", D3D_SHADER_MODEL_6_7 },
         { "6_8", D3D_SHADER_MODEL_6_8 },
         { "6_9", D3D_SHADER_MODEL_6_9 },
+        { "6_10", D3D_SHADER_MODEL_6_10 },
     };
 
     if (!vkd3d_get_env_var("VKD3D_SHADER_MODEL", sm_string, sizeof(sm_string)))
@@ -10405,7 +10495,7 @@ static void d3d12_device_caps_shader_model_override(struct d3d12_device *device)
     }
 }
 
-static void d3d12_device_caps_init_shader_model(struct d3d12_device *device)
+void d3d12_device_caps_init_shader_model(struct d3d12_device *device)
 {
     const struct vkd3d_physical_device_info *physical_device_info = &device->device_info;
     bool denorm_behavior;
@@ -10609,6 +10699,20 @@ static void d3d12_device_caps_init_shader_model(struct d3d12_device *device)
             INFO("Enabling experimental support for SM 6.9.\n");
             device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_9;
         }
+
+        /* SM 6.10 adds:
+         * - GetGroupWaveIndex / GetGroupWaveCount (Vulkan 1.1 SubgroupId / NumSubgroups)
+         * - Variable group shared limits (validated per stage against hardware LDS limits)
+         * - DebugBreak / IsDebuggingEnabled (NOP or SPV_KHR_non_semantic_info NonSemantic.DebugBreak)
+         * - TriangleObjectPositions in RT/RayQuery/HitObject (requires VK_KHR_ray_tracing_position_fetch)
+         * - Optional ClusterID (~0u when cluster AS is absent), Linear Algebra, and DepthStencil UAV.
+         */
+        if (device->d3d12_caps.max_shader_model == D3D_SHADER_MODEL_6_9 &&
+            device->device_info.ray_tracing_position_fetch_features.rayTracingPositionFetch)
+        {
+            INFO("Enabling support for SM 6.10.\n");
+            device->d3d12_caps.max_shader_model = D3D_SHADER_MODEL_6_10;
+        }
     }
     else
     {
@@ -10718,6 +10822,10 @@ static void d3d12_device_caps_init(struct d3d12_device *device)
     d3d12_device_caps_init_feature_options21(device);
     d3d12_device_caps_init_feature_options22(device);
     d3d12_device_caps_init_feature_tight_alignment(device);
+    d3d12_device_caps_init_feature_variable_groupshared_limits(device);
+    d3d12_device_caps_init_feature_debug_break(device);
+    d3d12_device_caps_init_feature_linear_algebra_support(device);
+    d3d12_device_caps_init_feature_uav_of_depth_stencil(device);
     d3d12_device_caps_init_feature_level(device);
 
     d3d12_device_caps_override(device);
@@ -10946,11 +11054,20 @@ static void vkd3d_init_shader_extensions(struct d3d12_device *device)
                 VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_CONVERSIONS;
     }
 
+    if (device->device_info.cooperative_matrix_maintenance1_features.cooperativeMatrixGetCoordinate)
+    {
+        device->vk_info.shader_extensions[device->vk_info.shader_extension_count++] =
+                VKD3D_SHADER_TARGET_EXTENSION_COOPMAT_MAINTENANCE_1_GET_COORDINATE;
+    }
+
     if (device->device_info.vulkan_1_2_properties.driverID == VK_DRIVER_ID_MESA_RADV)
     {
         device->vk_info.shader_extensions[device->vk_info.shader_extension_count++] =
                 VKD3D_SHADER_TARGET_EXTENSION_SAMPLE_COUNT_CENTER_PATTERN_BIT;
     }
+
+    d3d12_device_append_linear_algebra_shader_extensions(device,
+            device->vk_info.shader_extensions, &device->vk_info.shader_extension_count);
 }
 
 static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
@@ -11560,7 +11677,42 @@ out_free_instance:
     return hr;
 }
 
-bool d3d12_device_validate_shader_meta(struct d3d12_device *device, const struct vkd3d_shader_meta *meta)
+uint32_t d3d12_device_get_max_group_shared_memory_bytes(const struct d3d12_device *device,
+        VkShaderStageFlagBits stage)
+{
+    uint32_t hw_limit;
+
+    switch (stage)
+    {
+        case VK_SHADER_STAGE_COMPUTE_BIT:
+            hw_limit = device->device_info.properties2.properties.limits.maxComputeSharedMemorySize & ~3u;
+            if (device->d3d12_caps.max_shader_model < D3D_SHADER_MODEL_6_10)
+                hw_limit = min(hw_limit, 32768u);
+            return hw_limit;
+
+        case VK_SHADER_STAGE_TASK_BIT_EXT:
+            if (device->d3d12_caps.options7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+                return 0;
+            hw_limit = device->device_info.mesh_shader_properties.maxTaskSharedMemorySize & ~3u;
+            if (device->d3d12_caps.max_shader_model < D3D_SHADER_MODEL_6_10)
+                hw_limit = min(hw_limit, 32768u);
+            return hw_limit;
+
+        case VK_SHADER_STAGE_MESH_BIT_EXT:
+            if (device->d3d12_caps.options7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+                return 0;
+            hw_limit = device->device_info.mesh_shader_properties.maxMeshSharedMemorySize & ~3u;
+            if (device->d3d12_caps.max_shader_model < D3D_SHADER_MODEL_6_10)
+                hw_limit = min(hw_limit, 28672u);
+            return hw_limit;
+
+        default:
+            return 0;
+    }
+}
+
+bool d3d12_device_validate_shader_meta_for_stage(struct d3d12_device *device,
+        VkShaderStageFlagBits stage, const struct vkd3d_shader_meta *meta)
 {
     /* For pragmatic reasons, allow a shader to use FP16 on Turnip even if we cannot expose the "true" FP16 (denorm control).
      * Too many games are bugged and assumes that FP16 just works and will crash without this workaround.
@@ -11701,7 +11853,33 @@ bool d3d12_device_validate_shader_meta(struct d3d12_device *device, const struct
         }
     }
 
+    if (meta->flags & VKD3D_SHADER_META_FLAG_USES_RAY_TRACING_POSITION_FETCH)
+    {
+        if (!device->device_info.ray_tracing_position_fetch_features.rayTracingPositionFetch)
+        {
+            ERR("Attempting to use ray tracing position fetch in shader %016"PRIx64", but this is not supported.\n",
+                    meta->hash);
+            return false;
+        }
+    }
+
+    if (meta->flags & VKD3D_SHADER_META_FLAG_HAS_GROUP_SHARED_LIMIT)
+    {
+        uint32_t max_shared = d3d12_device_get_max_group_shared_memory_bytes(device, stage);
+        if (!max_shared || meta->group_shared_limit_bytes > max_shared)
+        {
+            ERR("Shader %016"PRIx64" requested GroupSharedLimit %u bytes for stage %#x, exceeding limit %u bytes.\n",
+                    meta->hash, meta->group_shared_limit_bytes, stage, max_shared);
+            return false;
+        }
+    }
+
     return true;
+}
+
+bool d3d12_device_validate_shader_meta(struct d3d12_device *device, const struct vkd3d_shader_meta *meta)
+{
+    return d3d12_device_validate_shader_meta_for_stage(device, VK_SHADER_STAGE_COMPUTE_BIT, meta);
 }
 
 /* Inline queue mode (amdgpu-wddm fork): the device may start no thread. The fence workers, the
@@ -12340,7 +12518,7 @@ HRESULT vkd3d_create_adapter_caps(const struct vkd3d_device_create_info *create_
 /* The features d3d12_device_check_feature_support() answers from the capability policy, the physical device and
  * vkd3d-proton's constants alone. The others read state of a device (PLACED_RESOURCE_SUPPORT_INFO sizes a
  * resource) or are not features vkd3d-proton answers. */
-static bool vkd3d_adapter_caps_answers(D3D12_FEATURE feature)
+bool vkd3d_adapter_caps_answers(D3D12_FEATURE feature)
 {
     switch (feature)
     {
@@ -12387,6 +12565,12 @@ static bool vkd3d_adapter_caps_answers(D3D12_FEATURE feature)
         case D3D12_FEATURE_BYTECODE_BYPASS_HASH_SUPPORTED:
         case D3D12_FEATURE_SHADER_CACHE_ABI_SUPPORT:
         case D3D12_FEATURE_BARRIER_LAYOUT:
+        case D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS:
+        case D3D12_FEATURE_DEBUG_BREAK:
+        case D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT:
+        case D3D12_FEATURE_LINEAR_ALGEBRA_MATRIX_OPERATION_SUPPORT:
+        case D3D12_FEATURE_LINEAR_ALGEBRA_OPERATION_ENUMERATION:
+        case D3D12_FEATURE_UAV_OF_DEPTH_STENCIL:
             return true;
 
         default:
@@ -12400,7 +12584,7 @@ HRESULT vkd3d_adapter_caps_check_feature_support(struct vkd3d_adapter_caps *caps
     TRACE("caps %p, feature %#x, feature_data %p, feature_data_size %u.\n",
             caps, feature, feature_data, feature_data_size);
 
-    if (!caps)
+    if (!caps || !feature_data)
         return E_INVALIDARG;
     if (!vkd3d_adapter_caps_answers(feature))
     {

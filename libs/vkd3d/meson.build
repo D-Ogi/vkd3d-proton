@@ -83,6 +83,7 @@ vkd3d_src = [
   'device_workarounds.c',
   'device_vkd3d_ext.c',
   'heap.c',
+  'linear_algebra.c',
   'memory.c',
   'meta.c',
   'meta_commands.c',

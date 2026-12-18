@@ -3331,6 +3331,10 @@ static void d3d12_pipeline_state_init_compile_arguments(struct d3d12_pipeline_st
         compile_arguments->multiview.dynamic_data = state->graphics.multiview.dynamic_data;
         /* Pass down concrete values via spec-constants later. */
     }
+
+    compile_arguments->debug_break_behavior = state->debug_break_behavior;
+    compile_arguments->max_group_shared_memory_bytes =
+            d3d12_device_get_max_group_shared_memory_bytes(device, stage);
 }
 
 static HRESULT vkd3d_setup_shader_stage(struct d3d12_pipeline_state *state, struct d3d12_device *device,
@@ -3349,7 +3353,7 @@ static HRESULT vkd3d_setup_shader_stage(struct d3d12_pipeline_state *state, stru
     stage_desc->pSpecializationInfo = NULL;
     stage_desc->module = VK_NULL_HANDLE;
 
-    if (!d3d12_device_validate_shader_meta(device, &spirv_code->meta))
+    if (!d3d12_device_validate_shader_meta_for_stage(device, stage, &spirv_code->meta))
         return E_INVALIDARG;
 
     if (!spirv_code->size && identifier_create_info && identifier_create_info->identifierSize)
@@ -7108,15 +7112,23 @@ HRESULT d3d12_pipeline_state_create(struct d3d12_device *device, VkPipelineBindP
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     const struct d3d12_cached_pipeline_state *desc_cached_pso;
+    enum vkd3d_shader_debug_break_behavior debug_break_behavior;
     struct d3d12_cached_pipeline_state cached_pso;
     struct d3d12_pipeline_state *object;
     struct vkd3d_compile_scope scope;
     HRESULT hr;
 
+    if (!vkd3d_debug_break_behavior_from_pso_flags(desc->flags, &debug_break_behavior))
+    {
+        WARN("Conflicting debug break pipeline state flags %#x.\n", desc->flags);
+        return E_INVALIDARG;
+    }
+
     if (!(object = vkd3d_malloc(sizeof(*object))))
         return E_OUTOFMEMORY;
 
     memset(object, 0, sizeof(*object));
+    object->debug_break_behavior = debug_break_behavior;
 
     if (rwlock_init(&object->lock))
     {
@@ -7818,6 +7830,7 @@ static HRESULT d3d12_partial_graphics_library_create_single(struct d3d12_device 
 {
     const struct vkd3d_vk_device_procs *vk_procs;
     struct d3d12_cached_pipeline_state empty_cache = {0};
+    enum vkd3d_shader_debug_break_behavior debug_break_behavior;
     struct d3d12_pipeline_state *state;
     struct vkd3d_compile_scope scope;
     bool finished = false;
@@ -7860,8 +7873,14 @@ static HRESULT d3d12_partial_graphics_library_create_single(struct d3d12_device 
     if (input && input->producer_stage == VK_SHADER_STAGE_MESH_BIT_EXT &&
             (!input->primitive_signature || !input->mesh_map))
         return E_INVALIDARG;
+    if (!vkd3d_debug_break_behavior_from_pso_flags(desc->flags, &debug_break_behavior))
+    {
+        WARN("Conflicting debug break pipeline state flags %#x.\n", desc->flags);
+        return E_INVALIDARG;
+    }
     if (!(state = vkd3d_calloc(1, sizeof(*state))))
         return E_OUTOFMEMORY;
+    state->debug_break_behavior = debug_break_behavior;
     if (rwlock_init(&state->lock))
     {
         vkd3d_free(state);
@@ -8598,6 +8617,7 @@ HRESULT d3d12_partial_graphics_pipeline_create(struct d3d12_device *device,
         bool optimize, struct d3d12_pipeline_state **out)
 {
     struct d3d12_cached_pipeline_state empty_cache = {0};
+    enum vkd3d_shader_debug_break_behavior debug_break_behavior;
     const struct vkd3d_vk_device_procs *vk_procs;
     struct d3d12_pipeline_state *state;
     unsigned int i, j, k;
@@ -8609,11 +8629,17 @@ HRESULT d3d12_partial_graphics_pipeline_create(struct d3d12_device *device,
     if (!device || !desc || !desc->root_signature || !parts || !count || count > 4 ||
             desc->cs.BytecodeLength || desc->cached_pso.blob.CachedBlobSizeInBytes)
         return E_INVALIDARG;
+    if (!vkd3d_debug_break_behavior_from_pso_flags(desc->flags, &debug_break_behavior))
+    {
+        WARN("Conflicting debug break pipeline state flags %#x.\n", desc->flags);
+        return E_INVALIDARG;
+    }
     for (i = 0; i < count; ++i)
         if (!parts[i] || !parts[i]->source || parts[i]->source->device != device)
             return E_INVALIDARG;
     if (!(state = vkd3d_calloc(1, sizeof(*state))))
         return E_OUTOFMEMORY;
+    state->debug_break_behavior = debug_break_behavior;
     if (rwlock_init(&state->lock))
     {
         vkd3d_free(state);
