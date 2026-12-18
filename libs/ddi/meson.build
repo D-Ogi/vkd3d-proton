@@ -222,3 +222,12 @@ amdgpu_wddm_vkd3d_relaxed_cast_sampler_heap_test = executable('amdgpu_wddm_vkd3d
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-relaxed-cast-sampler-heap', amdgpu_wddm_vkd3d_relaxed_cast_sampler_heap_test, timeout : 30)
+
+# BD-474 & BD-583: Effective SampleMask for attachment-free single-sample UAV-only and TIR pipelines; no GPU.
+amdgpu_wddm_vkd3d_sample_mask_test = executable('amdgpu_wddm_vkd3d_sample_mask_test',
+  'sample_mask_test.c',
+  include_directories : vkd3d_private_includes,
+  install             : false)
+test('ddi-sample-mask', amdgpu_wddm_vkd3d_sample_mask_test, timeout : 30)
+test('ddi-sample-mask-negative-control', amdgpu_wddm_vkd3d_sample_mask_test,
+  args : [ '--negative-control' ], timeout : 30)

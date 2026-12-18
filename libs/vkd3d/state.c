@@ -28,6 +28,7 @@
 #include "vkd3d_tir.h"
 #include "vkd3d_blend_no_alpha.h"
 #include "vkd3d_rasterizer_discard.h"
+#include "vkd3d_sample_mask.h"
 #include <stdio.h>
 
 /* ID3D12RootSignature */
@@ -6790,13 +6791,27 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     if (vk_info->EXT_depth_clip_enable)
         rs_depth_clip_info_from_d3d12(&graphics->rs_depth_clip_info, &graphics->rs_desc, &desc->rasterizer_state);
 
-    /* Per D3D11.1/D3D12 TIR spec, SampleMask only masks RTV/DSV outputs and does not
-     * mask rasterizer or UAV coverage when ForcedSampleCount > 0 with no RTV/DSV. */
-    if (!desc->rtv_formats.NumRenderTargets && desc->dsv_format == DXGI_FORMAT_UNKNOWN &&
-            desc->rasterizer_state.ForcedSampleCount > 0)
-        graphics->sample_mask = ~0u;
-    else
-        graphics->sample_mask = desc->sample_mask;
+    /* Per D3D11.3 section 3.5.6.4 and D3D12 VulkanOn12.md, SampleMask does not mask
+     * rasterizer or UAV coverage on attachment-free pipelines when ForcedSampleCount > 0
+     * (BD-474) or for single-sample UAV-only rendering (SampleDesc.Count <= 1, BD-583). */
+    {
+        const uint32_t *rtv_fmts = (const uint32_t *)desc->rtv_formats.RTFormats;
+        bool has_active_rtv;
+
+        STATIC_ASSERT(sizeof(desc->rtv_formats.RTFormats[0]) == sizeof(uint32_t));
+        STATIC_ASSERT(DXGI_FORMAT_UNKNOWN == 0);
+        has_active_rtv = vkd3d_rtv_formats_have_active(
+                desc->rtv_formats.NumRenderTargets,
+                rtv_fmts,
+                ARRAY_SIZE(desc->rtv_formats.RTFormats));
+        graphics->sample_mask = vkd3d_effective_sample_mask(
+                desc->sample_mask,
+                has_active_rtv,
+                desc->dsv_format != DXGI_FORMAT_UNKNOWN ||
+                        d3d12_graphics_pipeline_state_has_unknown_dsv_format_with_test(graphics),
+                desc->sample_desc.Count,
+                desc->rasterizer_state.ForcedSampleCount);
+    }
 
     graphics->ms_desc.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     graphics->ms_desc.pNext = NULL;
