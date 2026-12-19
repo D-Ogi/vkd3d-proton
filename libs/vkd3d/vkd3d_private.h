@@ -331,6 +331,8 @@ struct vkd3d_fence_worker
     bool should_exit;
 
     uint32_t enqueued_fence_count;
+    /* Lock-free mirror of enqueued_fence_count for inline retirement idle-queue skips. */
+    uint32_t enqueued_fence_count_atomic;
     struct vkd3d_waiting_fence *enqueued_fences;
     size_t enqueued_fences_size;
 
@@ -1022,10 +1024,13 @@ struct vkd3d_memory_transfer_queue
     struct vkd3d_memory_transfer_info *transfers;
     size_t transfer_size;
     size_t transfer_count;
+    /* Lock-free fast-path indicators updated under mutex. */
+    uint32_t has_transfers;
 
     struct vkd3d_memory_transfer_tracked_resource *tracked_resources;
     size_t tracked_resource_size;
     size_t tracked_resource_count;
+    uint32_t has_tracked_resources;
 };
 
 void vkd3d_memory_transfer_queue_cleanup(struct vkd3d_memory_transfer_queue *queue);
@@ -7307,6 +7312,10 @@ struct d3d12_device
     size_t inline_command_queue_size;
     /* Set when a bounded wait failed (d3d12_device_inline_wait_semaphores); later waits only poll. */
     uint32_t inline_wait_failed;
+    /* Count of enqueued + currently-retiring inline fence entries across all queues.
+     * Incremented on enqueue under worker->mutex and decremented only after completion callbacks
+     * finish under inline_mutex, so 0 guarantees no pending entries and no in-flight signal. */
+    uint32_t inline_pending_fences;
 
     /* amdgpu-wddm fork: VKD3D_SAMPLER_ANISOTROPY at device creation, 0 when unset. The driver's per-application
      * Anisotropy setting (1, 2, 4, 8 or 16) for every sampler with a linear minification filter, as DXVK's

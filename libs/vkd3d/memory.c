@@ -67,6 +67,7 @@ static void *vkd3d_memory_transfer_queue_run_thread(void *userdata)
         queue->tracked_resources = old_tracked_resources;
         queue->tracked_resource_size = old_tracked_resource_size;
         queue->tracked_resource_count = 0;
+        vkd3d_atomic_uint32_store_explicit(&queue->has_tracked_resources, 0, vkd3d_memory_order_release);
 
         pthread_mutex_unlock(&queue->mutex);
 
@@ -106,6 +107,7 @@ static void vkd3d_memory_transfer_queue_track_resource_locked(struct vkd3d_memor
     entry = &queue->tracked_resources[queue->tracked_resource_count++];
     entry->resource = resource;
     entry->semaphore_value = semaphore_value;
+    vkd3d_atomic_uint32_store_explicit(&queue->has_tracked_resources, 1, vkd3d_memory_order_release);
 
     pthread_cond_signal(&queue->cond);
 }
@@ -119,6 +121,9 @@ void vkd3d_memory_transfer_queue_retire(struct vkd3d_memory_transfer_queue *queu
 {
     struct d3d12_resource *resources[64];
     size_t i, count;
+
+    if (!wait && !vkd3d_atomic_uint32_load_explicit(&queue->has_tracked_resources, vkd3d_memory_order_acquire))
+        return;
 
     do
     {
@@ -141,6 +146,8 @@ void vkd3d_memory_transfer_queue_retire(struct vkd3d_memory_transfer_queue *queu
             queue->tracked_resource_count -= count;
             memmove(queue->tracked_resources, queue->tracked_resources + count,
                     queue->tracked_resource_count * sizeof(*queue->tracked_resources));
+            if (!queue->tracked_resource_count)
+                vkd3d_atomic_uint32_store_explicit(&queue->has_tracked_resources, 0, vkd3d_memory_order_release);
         }
 
         pthread_mutex_unlock(&queue->mutex);
@@ -611,6 +618,7 @@ static HRESULT vkd3d_memory_transfer_queue_flush_locked(struct vkd3d_memory_tran
     queue->next_signal_value += 1;
     queue->num_bytes_pending = 0;
     queue->transfer_count = 0;
+    vkd3d_atomic_uint32_store_explicit(&queue->has_transfers, 0, vkd3d_memory_order_release);
     queue->command_buffer_index += 1;
     queue->command_buffer_index %= VKD3D_MEMORY_TRANSFER_COMMAND_BUFFER_COUNT;
     return S_OK;
@@ -619,6 +627,9 @@ static HRESULT vkd3d_memory_transfer_queue_flush_locked(struct vkd3d_memory_tran
 HRESULT vkd3d_memory_transfer_queue_flush(struct vkd3d_memory_transfer_queue *queue)
 {
     HRESULT hr;
+
+    if (!vkd3d_atomic_uint32_load_explicit(&queue->has_transfers, vkd3d_memory_order_acquire))
+        return S_OK;
 
     pthread_mutex_lock(&queue->mutex);
     hr = vkd3d_memory_transfer_queue_flush_locked(queue);
@@ -639,6 +650,7 @@ static void vkd3d_memory_transfer_queue_execute_transfer_locked(struct vkd3d_mem
     }
 
     memcpy(&queue->transfers[queue->transfer_count++], transfer, sizeof(*transfer));
+    vkd3d_atomic_uint32_store_explicit(&queue->has_transfers, 1, vkd3d_memory_order_release);
 
     if (transfer->vk_buffer)
         queue->num_bytes_pending += transfer->vk_buffer_size;
@@ -768,6 +780,8 @@ static void vkd3d_memory_transfer_queue_wait_allocation(struct vkd3d_memory_tran
         {
             queue->transfers[i] = queue->transfers[--queue->transfer_count];
             queue->num_bytes_pending -= allocation->resource.size;
+            if (!queue->transfer_count)
+                vkd3d_atomic_uint32_store_explicit(&queue->has_transfers, 0, vkd3d_memory_order_release);
             pthread_mutex_unlock(&queue->mutex);
             return;
         }

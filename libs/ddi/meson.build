@@ -231,3 +231,11 @@ amdgpu_wddm_vkd3d_sample_mask_test = executable('amdgpu_wddm_vkd3d_sample_mask_t
 test('ddi-sample-mask', amdgpu_wddm_vkd3d_sample_mask_test, timeout : 30)
 test('ddi-sample-mask-negative-control', amdgpu_wddm_vkd3d_sample_mask_test,
   args : [ '--negative-control' ], timeout : 30)
+
+# Wave 5B: Inline retirement idle-queue/zero-pending skips, trylock, and lock-free memory transfer fast paths; no GPU.
+amdgpu_wddm_vkd3d_inline_retire_fastpath_test = executable('amdgpu_wddm_vkd3d_inline_retire_fastpath_test',
+  'inline_retire_fastpath_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-inline-retire-fastpath', amdgpu_wddm_vkd3d_inline_retire_fastpath_test, timeout : 30)

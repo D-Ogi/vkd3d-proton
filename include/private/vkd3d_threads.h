@@ -24,6 +24,7 @@
 #if defined(_WIN32)
 
 #define WIN32_LEAN_AND_MEAN
+#include <errno.h>
 #include <windows.h>
 #include "vkd3d_string.h"
 
@@ -145,6 +146,11 @@ static inline int pthread_mutex_lock(pthread_mutex_t *lock)
 {
     AcquireSRWLockExclusive(&lock->lock);
     return 0;
+}
+
+static inline int pthread_mutex_trylock(pthread_mutex_t *lock)
+{
+    return TryAcquireSRWLockExclusive(&lock->lock) ? 0 : EBUSY;
 }
 
 static inline int pthread_mutex_unlock(pthread_mutex_t *lock)

@@ -929,6 +929,10 @@ HRESULT vkd3d_enqueue_timeline_semaphore(struct vkd3d_fence_worker *worker,
     else
         memset(&waiting_fence->timeline_cookie, 0, sizeof(waiting_fence->timeline_cookie));
     ++worker->enqueued_fence_count;
+    vkd3d_atomic_uint32_store_explicit(&worker->enqueued_fence_count_atomic,
+            worker->enqueued_fence_count, vkd3d_memory_order_release);
+    if (worker->device->inline_queues)
+        vkd3d_atomic_uint32_increment(&worker->device->inline_pending_fences, vkd3d_memory_order_release);
 
     pthread_cond_signal(&worker->cond);
     pthread_mutex_unlock(&worker->mutex);
@@ -1069,6 +1073,7 @@ static void *vkd3d_fence_worker_main(void *arg)
         do_exit = worker->should_exit;
 
         worker->enqueued_fence_count = 0;
+        vkd3d_atomic_uint32_store_explicit(&worker->enqueued_fence_count_atomic, 0, vkd3d_memory_order_release);
         worker->enqueued_fences_size = old_fences_size;
         worker->enqueued_fences = old_fences;
 
@@ -1098,6 +1103,7 @@ static HRESULT vkd3d_fence_worker_start(struct vkd3d_fence_worker *worker,
     worker->queue = queue;
 
     worker->enqueued_fence_count = 0;
+    worker->enqueued_fence_count_atomic = 0;
     worker->enqueued_fences = NULL;
     worker->enqueued_fences_size = 0;
 
@@ -31153,6 +31159,8 @@ void d3d12_command_queue_add_submission_locked(struct d3d12_command_queue *queue
     pthread_cond_signal(&queue->queue_cond);
 }
 
+static void d3d12_device_inline_retire_ex(struct d3d12_device *device, bool try_only);
+
 /* Returns a failure of the submission only in inline queue mode, where it is processed here. */
 static HRESULT d3d12_command_queue_add_submission(struct d3d12_command_queue *queue,
         const struct d3d12_command_queue_submission *sub)
@@ -31164,9 +31172,12 @@ static HRESULT d3d12_command_queue_add_submission(struct d3d12_command_queue *qu
     if (d3d12_device_use_embedded_mutable_descriptors(queue->device))
         vkd3d_memcpy_non_temporal_barrier();
 
-    /* Inline queue mode: every queue operation is a retirement point (V8). */
+    /* Inline queue mode: every queue operation is a retirement point (V8).
+     * For ExecuteCommandLists, use a non-blocking trylock so concurrent Direct/Compute/Copy
+     * submissions do not stall behind another thread's resource destructors; fence polls,
+     * Signal/Wait/BindSparse, and Reset still run full blocking retirement. */
     if (queue->device->inline_queues)
-        d3d12_device_inline_retire(queue->device);
+        d3d12_device_inline_retire_ex(queue->device, sub->type == VKD3D_SUBMISSION_EXECUTE);
 
     pthread_mutex_lock(&queue->queue_lock);
     d3d12_command_queue_add_submission_locked(queue, sub);
@@ -31388,6 +31399,9 @@ static bool d3d12_command_queue_inline_retire(struct d3d12_command_queue *queue,
     uint64_t own_value = 0;
     bool progress = false;
 
+    if (!force && !vkd3d_atomic_uint32_load_explicit(&worker->enqueued_fence_count_atomic, vkd3d_memory_order_acquire))
+        return false;
+
     if (!VK_CALL(vkGetSemaphoreCounterValue(queue->device->vk_device,
             queue->vkd3d_queue->submission_timeline, &own_value)))
         vkd3d_queue_update_observed_cpu_timeline(queue->vkd3d_queue, own_value);
@@ -31412,6 +31426,8 @@ static bool d3d12_command_queue_inline_retire(struct d3d12_command_queue *queue,
         worker->enqueued_fence_count -= ready;
         memmove(worker->enqueued_fences, worker->enqueued_fences + ready,
                 worker->enqueued_fence_count * sizeof(*worker->enqueued_fences));
+        vkd3d_atomic_uint32_store_explicit(&worker->enqueued_fence_count_atomic,
+                worker->enqueued_fence_count, vkd3d_memory_order_release);
         pthread_mutex_unlock(&worker->mutex);
 
         /* A forced fence signal still completes: dropped, it would leave its update pending on the
@@ -31422,11 +31438,16 @@ static bool d3d12_command_queue_inline_retire(struct d3d12_command_queue *queue,
             vkd3d_waiting_fence_complete_submissions(queue->device, worker, &entries[i],
                     !force || entries[i].fence_info.release_callback == vkd3d_waiting_fence_signal_fence);
 
+        /* Decrement inline_pending_fences only after completion callbacks finish so any thread
+         * observing 0 with acquire is guaranteed all retired fence signals are visible. */
+        vkd3d_atomic_uint32_sub(&queue->device->inline_pending_fences, (uint32_t)ready,
+                vkd3d_memory_order_release);
+
         progress = true;
     }
 }
 
-void d3d12_device_inline_retire(struct d3d12_device *device)
+static void d3d12_device_inline_retire_ex(struct d3d12_device *device, bool try_only)
 {
     bool progress;
     size_t i;
@@ -31437,16 +31458,29 @@ void d3d12_device_inline_retire(struct d3d12_device *device)
      * of order and rewind the fence. The destructors that run here may wait (freeing memory with a clear
      * in flight, a reserved resource with its sparse initialisation pending), but only within the bound of
      * d3d12_device_inline_wait_semaphores(). */
-    pthread_mutex_lock(&device->inline_mutex);
-    do
+    if (vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences, vkd3d_memory_order_acquire))
     {
-        progress = false;
-        for (i = 0; i < device->inline_command_queue_count; i++)
-            progress |= d3d12_command_queue_inline_retire(device->inline_command_queues[i], false);
-    } while (progress);
-    pthread_mutex_unlock(&device->inline_mutex);
+        if (!try_only)
+            pthread_mutex_lock(&device->inline_mutex);
+        else if (pthread_mutex_trylock(&device->inline_mutex))
+            goto retire_transfers;
 
+        do
+        {
+            progress = false;
+            for (i = 0; i < device->inline_command_queue_count; i++)
+                progress |= d3d12_command_queue_inline_retire(device->inline_command_queues[i], false);
+        } while (progress);
+        pthread_mutex_unlock(&device->inline_mutex);
+    }
+
+retire_transfers:
     vkd3d_memory_transfer_queue_retire(&device->memory_transfers, false);
+}
+
+void d3d12_device_inline_retire(struct d3d12_device *device)
+{
+    d3d12_device_inline_retire_ex(device, false);
 }
 
 static HRESULT d3d12_command_queue_inline_init(struct d3d12_command_queue *queue)
