@@ -3145,9 +3145,10 @@ void vkd3d_driver_cache_probe_end(struct vkd3d_pipeline_library_disk_cache *cach
  *
  * Thermal band. With 2 slots the game's own ~2.7 CPUs and the compiles still took Tctl from 84.6 to 87.8 C in a
  * load burst (lab session 379), so the bound also follows the die temperature the KMD reports
- * (vkd3d_kmd_read_temperature), read at most every 250 ms: from 80 C one slot, below 80 C all of them. Never
- * fewer than one: a pause in compiles does not cool a die the GPU keeps hot, and it starved the game of pipelines
- * (380). A variant compiled at draw time blocks the thread that records commands, so it is exempt from the band
+ * (vkd3d_kmd_read_temperature), read at most every 250 ms: from 84 C one slot, below 82 C all of them (2 C exit
+ * hysteresis). Never fewer than one: a pause in compiles does not cool a die the GPU keeps hot, and it starved
+ * the game of pipelines (380). A variant compiled at draw time blocks the thread that records commands, so it is
+ * exempt from the band
  * and from the bound: it goes at once, past the slots the pool compiles hold, and does not queue behind the
  * creations (until BD-226 it needed a free slot of the fixed bound, and a pool compile that held a slot for
  * hundreds of milliseconds made the draw a frame-long stall). A failed reading counts
@@ -4810,6 +4811,8 @@ HRESULT d3d12_command_queue_create(struct d3d12_device *device,
         const D3D12_COMMAND_QUEUE_DESC *desc, uint32_t vk_family_index, struct d3d12_command_queue **queue);
 HRESULT d3d12_command_queue_create_inline(struct d3d12_device *device,
         const D3D12_COMMAND_QUEUE_DESC *desc, void *cookie, struct d3d12_command_queue **queue);
+#define VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES 4
+void d3d12_device_inline_retire_ex(struct d3d12_device *device, bool try_only);
 void d3d12_device_inline_retire(struct d3d12_device *device);
 HRESULT d3d12_device_inline_wait_semaphores(struct d3d12_device *device, uint32_t count,
         const VkSemaphore *semaphores, const uint64_t *values, const char *what);

@@ -339,7 +339,138 @@ static void test_inline_retire_fastpaths(void)
         }
     }
 
+    /* 5. Wave 6A bounded try_only retirement: enqueue 10 completed entries on q0;
+     *    try_only retires exactly VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES (4) per call, and
+     *    full d3d12_device_inline_retire drains the remaining entries to 0 with no leak/underflow. */
+    {
+        unsigned int cb_before = g_test.callback_calls;
+        unsigned int i;
+
+        g_test.val_q0 = 100;
+        for (i = 0; i < 10; i++)
+        {
+            memset(&fence_info, 0, sizeof(fence_info));
+            fence_info.vk_semaphore = g_test.sem_q0;
+            fence_info.vk_semaphore_value = 10 + i;
+            fence_info.release_callback = fake_release_callback;
+            hr = vkd3d_enqueue_timeline_semaphore(&q0->fence_worker, &fence_info, NULL);
+            CHECK(hr == S_OK, "enqueue bounded entry %u (hr=0x%08x)", i, (unsigned int)hr);
+        }
+
+        d3d12_device_inline_retire_ex(device, true);
+        CHECK(g_test.callback_calls == cb_before + VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
+                vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
+                        vkd3d_memory_order_acquire) == 10u - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire) == 10u - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                "first try_only retire capped at %u entries (cb_delta=%u q0=%u dev=%u)",
+                (unsigned int)VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                g_test.callback_calls - cb_before,
+                vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
+                        vkd3d_memory_order_acquire),
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire));
+
+        /* 6. Contended try_only with pending entries skips held inline_mutex without blocking or polling. */
+        {
+            unsigned int polls_before = g_test.polls_q0;
+            unsigned int cb_contended = g_test.callback_calls;
+            struct mutex_holder holder = { &device->inline_mutex, 0, 0 };
+            pthread_t th = NULL;
+            int rc = pthread_create(&th, NULL, hold_mutex_thread, &holder);
+            CHECK(rc == 0, "spawn contended try_only holder (rc=%d)", rc);
+            if (rc == 0)
+            {
+                while (!vkd3d_atomic_uint32_load_explicit(&holder.locked, vkd3d_memory_order_acquire))
+                    Sleep(1);
+                d3d12_device_inline_retire_ex(device, true);
+                CHECK(g_test.polls_q0 == polls_before && g_test.callback_calls == cb_contended,
+                        "contended try_only with pending entries returns without blocking or polling");
+                vkd3d_atomic_uint32_store_explicit(&holder.release, 1, vkd3d_memory_order_release);
+                pthread_join(th, NULL);
+            }
+        }
+
+        /* Second try_only retires another 4 entries, leaving 2; blocking retire drains remaining 2 to 0. */
+        d3d12_device_inline_retire_ex(device, true);
+        CHECK(g_test.callback_calls == cb_before + 2u * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire) == 10u - 2u * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                "second try_only retired another %u entries (dev=%u)",
+                (unsigned int)VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire));
+
+        d3d12_device_inline_retire(device);
+        CHECK(g_test.callback_calls == cb_before + 10u &&
+                vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
+                        vkd3d_memory_order_acquire) == 0 &&
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire) == 0,
+                "blocking retire drained remaining entries cleanly to 0 (cb_delta=%u q0=%u dev=%u)",
+                g_test.callback_calls - cb_before,
+                vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
+                        vkd3d_memory_order_acquire),
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire));
+    }
+
+    /* 7. Single-pass try_only across two active queues caps each queue at VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES
+     *    and visits each queue once (no multi-pass progress loop). */
+    {
+        unsigned int cb_before = g_test.callback_calls;
+        unsigned int polls_q0_before = g_test.polls_q0;
+        unsigned int polls_q1_before = g_test.polls_q1;
+        unsigned int i;
+
+        g_test.val_q0 = 200;
+        g_test.val_q1 = 200;
+        for (i = 0; i < 6; i++)
+        {
+            memset(&fence_info, 0, sizeof(fence_info));
+            fence_info.vk_semaphore = g_test.sem_q0;
+            fence_info.vk_semaphore_value = 110 + i;
+            fence_info.release_callback = fake_release_callback;
+            CHECK(vkd3d_enqueue_timeline_semaphore(&q0->fence_worker, &fence_info, NULL) == S_OK,
+                    "enqueue two-queue q0 entry %u", i);
+
+            fence_info.vk_semaphore = g_test.sem_q1;
+            fence_info.vk_semaphore_value = 110 + i;
+            CHECK(vkd3d_enqueue_timeline_semaphore(&q1->fence_worker, &fence_info, NULL) == S_OK,
+                    "enqueue two-queue q1 entry %u", i);
+        }
+
+        d3d12_device_inline_retire_ex(device, true);
+        CHECK(g_test.polls_q0 == polls_q0_before + 1 && g_test.polls_q1 == polls_q1_before + 1 &&
+                g_test.callback_calls == cb_before + 2u * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
+                vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
+                        vkd3d_memory_order_acquire) == 6u - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
+                vkd3d_atomic_uint32_load_explicit(&q1->fence_worker.enqueued_fence_count_atomic,
+                        vkd3d_memory_order_acquire) == 6u - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire) == 12u - 2u * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                "single-pass try_only polled each queue once and retired %u each (q0=%u q1=%u dev=%u)",
+                (unsigned int)VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
+                        vkd3d_memory_order_acquire),
+                vkd3d_atomic_uint32_load_explicit(&q1->fence_worker.enqueued_fence_count_atomic,
+                        vkd3d_memory_order_acquire),
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire));
+
+        d3d12_device_inline_retire(device);
+        CHECK(g_test.callback_calls == cb_before + 12u &&
+                vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
+                        vkd3d_memory_order_acquire) == 0 &&
+                vkd3d_atomic_uint32_load_explicit(&q1->fence_worker.enqueued_fence_count_atomic,
+                        vkd3d_memory_order_acquire) == 0 &&
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire) == 0,
+                "blocking retire drained both queues cleanly to 0");
+    }
+
     vkd3d_free(q0->fence_worker.enqueued_fences);
+    vkd3d_free(q1->fence_worker.enqueued_fences);
     pthread_cond_destroy(&q0->fence_worker.cond);
     pthread_mutex_destroy(&q0->fence_worker.mutex);
     pthread_cond_destroy(&q1->fence_worker.cond);

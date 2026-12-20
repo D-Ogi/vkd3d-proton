@@ -4010,9 +4010,11 @@ void vkd3d_driver_cache_probe_end(struct vkd3d_pipeline_library_disk_cache *cach
  * game that is killed (every lab trial and most player sessions) never reaches the line of the device's end. */
 #define VKD3D_COMPILE_LIMITER_PERIOD_NS (30ull * 1000000000ull)
 
-/* The thermal band, in millidegrees C of the KMD's die reading (the lab runner stops a game at 87 C): from
- * ONE_SLOT one slot, below it all slots. */
-#define VKD3D_COMPILE_THERMAL_ONE_SLOT_MC 80000
+/* The thermal band, in millidegrees C of the KMD's die reading (aligned with the KMD's 84 C raw / 86 C
+ * extrapolated soft zone and 82 C soft release; the lab runner stops a game at 87 C): enter 1 slot at
+ * ONE_SLOT_MC (84 C), return to all slots below EXIT_MC (82 C) for 2 C hysteresis without 250 ms flapping. */
+#define VKD3D_COMPILE_THERMAL_ONE_SLOT_MC 84000
+#define VKD3D_COMPILE_THERMAL_EXIT_MC     82000
 /* A reading is reused for this long; waiters the band delays look again this often. */
 #define VKD3D_COMPILE_THERMAL_READ_MS 250
 
@@ -4164,7 +4166,12 @@ static uint32_t vkd3d_compile_limiter_thermal_slots(struct vkd3d_pipeline_compil
         else
             limiter->thermal_read_failures++;
 
-        one_slot = limiter->temperature_valid && mc >= VKD3D_COMPILE_THERMAL_ONE_SLOT_MC;
+        if (!limiter->temperature_valid)
+            one_slot = false;
+        else if (limiter->one_slot)
+            one_slot = mc >= VKD3D_COMPILE_THERMAL_EXIT_MC;
+        else
+            one_slot = mc >= VKD3D_COMPILE_THERMAL_ONE_SLOT_MC;
         if (one_slot && !limiter->one_slot)
         {
             limiter->one_slot_begin_ns = now_ns;
