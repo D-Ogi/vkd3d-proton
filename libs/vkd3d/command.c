@@ -790,20 +790,31 @@ static void *vkd3d_waiting_fence_set_callback(struct vkd3d_fence_wait_info *fenc
 
 struct vkd3d_waiting_fence_submission_info
 {
-    struct d3d12_command_allocator **command_allocators;
-    size_t num_command_allocators;
+    uint32_t num_command_allocators;
+    uint32_t is_inline;
+    union
+    {
+        struct d3d12_command_allocator **heap;
+        struct d3d12_command_allocator *inline_allocators[VKD3D_SUBMISSION_INLINE_ALLOCATORS];
+    };
 };
+
+STATIC_ASSERT(sizeof(struct vkd3d_waiting_fence_submission_info) <= sizeof(((struct vkd3d_fence_wait_info *)0)->userdata));
+STATIC_ASSERT((offsetof(struct vkd3d_fence_wait_info, userdata) % _Alignof(struct vkd3d_waiting_fence_submission_info)) == 0);
+STATIC_ASSERT((_Alignof(struct vkd3d_fence_wait_info) % _Alignof(struct vkd3d_waiting_fence_submission_info)) == 0);
 
 static void vkd3d_waiting_fence_release_submission(struct vkd3d_fence_worker *worker,
         void *userdata, bool complete)
 {
     struct vkd3d_waiting_fence_submission_info *info = userdata;
+    struct d3d12_command_allocator *const *allocs = info->is_inline ? info->inline_allocators : info->heap;
     size_t i;
 
     for (i = 0; i < info->num_command_allocators; i++)
-        d3d12_command_allocator_dec_ref(info->command_allocators[i]);
+        d3d12_command_allocator_dec_ref(allocs[i]);
 
-    vkd3d_free(info->command_allocators);
+    if (!info->is_inline)
+        vkd3d_free(info->heap);
 }
 
 struct vkd3d_waiting_fence_sparse_bind_info
@@ -28234,6 +28245,16 @@ static unsigned int vkd3d_get_tile_index_from_region(const struct d3d12_sparse_i
     return tile_index < sparse->tile_count ? tile_index : VKD3D_INVALID_TILE_INDEX;
 }
 
+static void d3d12_command_queue_set_inline_submit_hr(struct d3d12_command_queue *queue, HRESULT hr)
+{
+    if (!queue->device->inline_queues)
+        return;
+
+    pthread_mutex_lock(&queue->queue_lock);
+    queue->inline_last_submit_hr = hr;
+    pthread_mutex_unlock(&queue->queue_lock);
+}
+
 VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueue *iface,
         ID3D12Resource *resource, UINT region_count, const D3D12_TILED_RESOURCE_COORDINATE *region_coords,
         const D3D12_TILE_REGION_SIZE *region_sizes, ID3D12Heap *heap, UINT range_count,
@@ -28253,6 +28274,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     D3D12_TILE_RANGE_FLAGS range_flag;
     UINT range_size, range_offset;
     size_t bind_infos_size = 0;
+    HRESULT fail_hr = S_OK;
     VkDeviceSize heap_offset;
     uint32_t *bound_tiles;
     unsigned int i;
@@ -28267,11 +28289,15 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     if (!(res->flags & VKD3D_RESOURCE_RESERVED))
     {
         WARN("Ignoring UpdateTileMapping calls on fallback reserved resource.\n");
+        d3d12_command_queue_set_inline_submit_hr(command_queue, S_OK);
         return;
     }
 
     if (!region_count || !range_count)
+    {
+        d3d12_command_queue_set_inline_submit_hr(command_queue, S_OK);
         return;
+    }
 
     sub.type = VKD3D_SUBMISSION_BIND_SPARSE;
     sub.bind_sparse.mode = VKD3D_SPARSE_MEMORY_BIND_MODE_UPDATE;
@@ -28308,6 +28334,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     if (!(bound_tiles = vkd3d_calloc(sparse->tile_count, sizeof(*bound_tiles))))
     {
         ERR("Failed to allocate tile mapping table.\n");
+        d3d12_command_queue_set_inline_submit_hr(command_queue, E_OUTOFMEMORY);
         return;
     }
 
@@ -28358,6 +28385,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
                             sub.bind_sparse.bind_count + 1, sizeof(*sub.bind_sparse.bind_infos)))
                     {
                         ERR("Failed to allocate bind info array.\n");
+                        fail_hr = E_OUTOFMEMORY;
                         goto fail;
                     }
 
@@ -28387,6 +28415,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
                     if (heap_offset + VKD3D_TILE_SIZE > memory_heap->desc.SizeInBytes)
                     {
                         ERR("Heap offset %"PRIu64" out of bounds, heap size is %"PRIu64".\n", heap_offset, memory_heap->desc.SizeInBytes);
+                        fail_hr = E_INVALIDARG;
                         goto fail;
                     }
 
@@ -28425,6 +28454,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_UpdateTileMappings(ID3D12CommandQueu
     return;
 
 fail:
+    d3d12_command_queue_set_inline_submit_hr(command_queue, fail_hr);
     vkd3d_free(bound_tiles);
     vkd3d_free(sub.bind_sparse.bind_infos);
 }
@@ -28446,6 +28476,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_CopyTileMappings(ID3D12CommandQueue 
             iface, dst_resource, dst_region_start_coordinate, src_resource,
             src_region_start_coordinate, region_size, flags);
 
+    if (!region_size->NumTiles)
+    {
+        d3d12_command_queue_set_inline_submit_hr(command_queue, S_OK);
+        return;
+    }
+
     sub.type = VKD3D_SUBMISSION_BIND_SPARSE;
     sub.bind_sparse.mode = VKD3D_SPARSE_MEMORY_BIND_MODE_COPY;
     sub.bind_sparse.bind_count = region_size->NumTiles;
@@ -28456,6 +28492,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_CopyTileMappings(ID3D12CommandQueue 
     if (!sub.bind_sparse.bind_infos)
     {
         ERR("Failed to allocate bind info array.\n");
+        d3d12_command_queue_set_inline_submit_hr(command_queue, E_OUTOFMEMORY);
         return;
     }
 
@@ -28472,6 +28509,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_CopyTileMappings(ID3D12CommandQueue 
             WARN("Tile coordinates out of bounds, src subresource %u @ (%u,%u,%u), dst subresource %u @ (%u,%u,%u), tile %u.\n",
                     src_region_start_coordinate->Subresource, src_region_start_coordinate->X, src_region_start_coordinate->Y, src_region_start_coordinate->Z,
                     dst_region_start_coordinate->Subresource, dst_region_start_coordinate->X, src_region_start_coordinate->Y, dst_region_start_coordinate->Z, i);
+            d3d12_command_queue_set_inline_submit_hr(command_queue, E_INVALIDARG);
             goto fail;
         }
     }
@@ -28617,16 +28655,20 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
     struct vkd3d_initial_transition *transitions;
     size_t num_transitions, num_command_buffers;
     VkCommandBufferSubmitInfo *buffers, *buffer;
-    struct d3d12_command_allocator **allocators;
+    struct d3d12_command_allocator **allocators = NULL;
+    struct d3d12_command_allocator **allocators_out;
     struct d3d12_command_queue_submission sub;
     unsigned int indirect_barrier_hoist_index;
     unsigned int fixup_sink_begin_index;
     struct d3d12_command_list *cmd_list;
+    VkCommandBufferSubmitInfo stack_buffers[16];
+    uint32_t stack_cmd_cost[16];
 #ifdef VKD3D_ENABLE_BREADCRUMBS
     unsigned int *breadcrumb_indices;
 #endif
     unsigned int cmd_submit_count;
     bool hazard_query_resets;
+    bool cmd_on_stack = false;
     uint32_t *cmd_cost;
     unsigned int iter;
     unsigned int i;
@@ -28637,6 +28679,7 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
 
     if (!command_list_count)
     {
+        d3d12_command_queue_set_inline_submit_hr(command_queue, S_OK);
         vkd3d_free(markers_owned_buf);
         return;
     }
@@ -28648,6 +28691,7 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
     {
         d3d12_device_mark_as_removed(command_queue->device, hr,
                 "Failed to execute pending memory clears.\n");
+        d3d12_command_queue_set_inline_submit_hr(command_queue, hr);
         vkd3d_free(markers_owned_buf);
         return;
     }
@@ -28680,6 +28724,7 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
         if (!cmd_list)
         {
             WARN("Unsupported command list type %p.\n", cmd_list);
+            d3d12_command_queue_set_inline_submit_hr(command_queue, E_INVALIDARG);
             vkd3d_free(markers_owned_buf);
             return;
         }
@@ -28714,28 +28759,57 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
             num_command_buffers++;
     }
 
-    if (!(buffers = vkd3d_calloc(num_command_buffers, sizeof(*buffers))))
+    if (command_queue->device->inline_queues && num_command_buffers <= ARRAY_SIZE(stack_buffers))
     {
-        ERR("Failed to allocate command buffer array.\n");
-        vkd3d_free(markers_owned_buf);
-        return;
+        cmd_on_stack = true;
+        buffers = stack_buffers;
+        cmd_cost = stack_cmd_cost;
+        if (num_command_buffers)
+        {
+            memset(buffers, 0, num_command_buffers * sizeof(*buffers));
+            memset(cmd_cost, 0, num_command_buffers * sizeof(*cmd_cost));
+        }
+    }
+    else
+    {
+        if (!(buffers = vkd3d_calloc(num_command_buffers, sizeof(*buffers))))
+        {
+            ERR("Failed to allocate command buffer array.\n");
+            d3d12_command_queue_set_inline_submit_hr(command_queue, E_OUTOFMEMORY);
+            vkd3d_free(markers_owned_buf);
+            return;
+        }
+
+        if (!(cmd_cost = vkd3d_calloc(num_command_buffers, sizeof(*cmd_cost))))
+        {
+            ERR("Failed to allocate command buffer cost array.\n");
+            d3d12_command_queue_set_inline_submit_hr(command_queue, E_OUTOFMEMORY);
+            vkd3d_free(buffers);
+            vkd3d_free(markers_owned_buf);
+            return;
+        }
     }
 
-    if (!(allocators = vkd3d_calloc(command_list_count, sizeof(*allocators))))
+    if (command_list_count <= VKD3D_SUBMISSION_INLINE_ALLOCATORS)
     {
-        ERR("Failed to allocate outstanding submissions count.\n");
-        vkd3d_free(buffers);
-        vkd3d_free(markers_owned_buf);
-        return;
+        allocators = NULL;
+        allocators_out = sub.execute.inline_allocators;
     }
-
-    if (!(cmd_cost = vkd3d_calloc(num_command_buffers, sizeof(*cmd_cost))))
+    else
     {
-        ERR("Failed to allocate command buffer cost array.\n");
-        vkd3d_free(allocators);
-        vkd3d_free(buffers);
-        vkd3d_free(markers_owned_buf);
-        return;
+        if (!(allocators = vkd3d_calloc(command_list_count, sizeof(*allocators))))
+        {
+            ERR("Failed to allocate outstanding submissions count.\n");
+            d3d12_command_queue_set_inline_submit_hr(command_queue, E_OUTOFMEMORY);
+            if (!cmd_on_stack)
+            {
+                vkd3d_free(cmd_cost);
+                vkd3d_free(buffers);
+            }
+            vkd3d_free(markers_owned_buf);
+            return;
+        }
+        allocators_out = allocators;
     }
 
 #ifdef VKD3D_ENABLE_BREADCRUMBS
@@ -28812,9 +28886,13 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
                         "Command list %p is not associated with an allocator.\n", command_lists[i]);
             }
 
+            d3d12_command_queue_set_inline_submit_hr(command_queue, DXGI_ERROR_INVALID_CALL);
             vkd3d_free(allocators);
-            vkd3d_free(buffers);
-            vkd3d_free(cmd_cost);
+            if (!cmd_on_stack)
+            {
+                vkd3d_free(buffers);
+                vkd3d_free(cmd_cost);
+            }
             vkd3d_free(markers_owned_buf);
 #ifdef VKD3D_ENABLE_BREADCRUMBS
             vkd3d_free(breadcrumb_indices);
@@ -28826,7 +28904,7 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
 
         num_transitions += cmd_list->init_transitions_count;
 
-        allocators[i] = cmd_list->submit_allocator;
+        allocators_out[i] = cmd_list->submit_allocator;
 
         /* If we cannot hoist, we need to break suspend-resume :'( */
         if (hazard_query_resets && cmd_list->cmd.vk_query_reset_commands)
@@ -28990,6 +29068,24 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
     else if (num_transitions != 0)
     {
         sub.execute.transitions = vkd3d_malloc(num_transitions * sizeof(*sub.execute.transitions));
+        if (!sub.execute.transitions)
+        {
+            ERR("Failed to allocate initial transitions array.\n");
+            d3d12_command_queue_set_inline_submit_hr(command_queue, E_OUTOFMEMORY);
+            vkd3d_free(allocators);
+            if (!cmd_on_stack)
+            {
+                vkd3d_free(buffers);
+                vkd3d_free(cmd_cost);
+            }
+            vkd3d_free(markers_owned_buf);
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+            vkd3d_free(breadcrumb_indices);
+#endif
+            vkd3d_queue_timeline_trace_complete_execute(&command_queue->device->queue_timeline_trace,
+                    NULL, timeline_cookie);
+            return;
+        }
         sub.execute.transition_count = num_transitions;
         transitions = sub.execute.transitions;
         for (i = 0; i < command_list_count; ++i)
@@ -29013,10 +29109,11 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
     sub.execute.cmd = buffers;
     sub.execute.cmd_cost = cmd_cost;
     sub.execute.cmd_count = cmd_submit_count;
+    sub.execute.cmd_on_stack = cmd_on_stack;
     sub.execute.command_allocators = allocators;
     sub.execute.num_command_allocators = command_list_count;
     for (i = 0; i < command_list_count; i++)
-        d3d12_command_allocator_inc_ref(allocators[i]);
+        d3d12_command_allocator_inc_ref(allocators_out[i]);
     sub.execute.low_latency_frame_id = d3d12_command_queue_latency_frame_id(command_queue);
 #ifdef VKD3D_ENABLE_BREADCRUMBS
     sub.execute.breadcrumb_indices = breadcrumb_indices;
@@ -29558,6 +29655,8 @@ static void d3d12_command_queue_flush_waiters(struct d3d12_command_queue *comman
     if (!(vk_queue = vkd3d_queue_acquire(command_queue->vkd3d_queue)))
     {
         ERR("Failed to acquire queue %p.\n", command_queue->vkd3d_queue);
+        if (SUCCEEDED(command_queue->inline_last_submit_hr))
+            command_queue->inline_last_submit_hr = DXGI_ERROR_DEVICE_REMOVED;
         return;
     }
 
@@ -29568,12 +29667,12 @@ static void d3d12_command_queue_flush_waiters(struct d3d12_command_queue *comman
 
     if (submit_info.waitSemaphoreInfoCount)
     {
-        command_queue->last_submission_timeline_value = ++command_queue->vkd3d_queue->submission_timeline_count;
+        uint64_t next_timeline_value = command_queue->vkd3d_queue->submission_timeline_count + 1;
 
         memset(&signal_semaphore, 0, sizeof(signal_semaphore));
         signal_semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
         signal_semaphore.semaphore = command_queue->vkd3d_queue->submission_timeline;
-        signal_semaphore.value = command_queue->last_submission_timeline_value;
+        signal_semaphore.value = next_timeline_value;
 
         submit_info.signalSemaphoreInfoCount = 1;
         submit_info.pSignalSemaphoreInfos = &signal_semaphore;
@@ -29581,11 +29680,22 @@ static void d3d12_command_queue_flush_waiters(struct d3d12_command_queue *comman
         if ((vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit_info, VK_NULL_HANDLE))))
             ERR("Failed to submit semaphore waits, vr %d.\n", vr);
 
-        if (vr == VK_SUCCESS && (wait_flags & VKD3D_WAIT_SEMAPHORES_SERIALIZING))
-            command_queue->serializing_semaphore_signaled = false;
+        if (vr == VK_SUCCESS)
+        {
+            command_queue->vkd3d_queue->submission_timeline_count = next_timeline_value;
+            command_queue->last_submission_timeline_value = next_timeline_value;
+            if (wait_flags & VKD3D_WAIT_SEMAPHORES_SERIALIZING)
+                command_queue->serializing_semaphore_signaled = false;
+        }
+        else if (SUCCEEDED(command_queue->inline_last_submit_hr))
+        {
+            HRESULT wait_hr = hresult_from_vk_result(vr);
+            command_queue->inline_last_submit_hr = FAILED(wait_hr) ? wait_hr : E_FAIL;
+        }
     }
 
     vkd3d_queue_release(command_queue->vkd3d_queue);
+    VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(command_queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
 
     d3d12_command_queue_finalize_waits(command_queue, vr);
 }
@@ -30330,7 +30440,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     VkQueue vk_queue;
     unsigned int i;
     bool fallback;
-    VkResult vr;
+    VkResult vr = VK_SUCCESS;
     HRESULT hr;
 
     TRACE("queue %p, command_list_count %u, command_lists %p.\n",
@@ -30341,9 +30451,12 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
 
     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
     {
+        struct d3d12_command_allocator *const *allocs = exec->command_allocators
+                ? exec->command_allocators : exec->inline_allocators;
         ERR("Failed to acquire queue %p.\n", vkd3d_queue);
+        command_queue->inline_last_submit_hr = DXGI_ERROR_DEVICE_REMOVED;
         for (i = 0; i < exec->num_command_allocators; i++)
-            d3d12_command_allocator_dec_ref(exec->command_allocators[i]);
+            d3d12_command_allocator_dec_ref(allocs[i]);
         vkd3d_free(exec->command_allocators);
         vkd3d_queue_timeline_trace_complete_execute(&command_queue->device->queue_timeline_trace,
                 NULL, exec->timeline_cookie);
@@ -30445,12 +30558,13 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
 
     while (cmd_index < exec->cmd_count)
     {
+        uint64_t next_timeline_value = vkd3d_queue->submission_timeline_count + 1;
         fallback = serialize_transition;
 
         memset(signal_semaphore_infos, 0, sizeof(signal_semaphore_infos));
         signal_semaphore_infos[0].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
         signal_semaphore_infos[0].semaphore = vkd3d_queue->submission_timeline;
-        signal_semaphore_infos[0].value = ++vkd3d_queue->submission_timeline_count;
+        signal_semaphore_infos[0].value = next_timeline_value;
         signal_semaphore_infos[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
         /* If the init command buffer is on fallback queue, we need to run it in isolation. */
@@ -30599,7 +30713,15 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
         VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(command_queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
 
         if (vr != VK_SUCCESS)
+        {
+            HRESULT submit_hr = hresult_from_vk_result(vr);
+            if (SUCCEEDED(command_queue->inline_last_submit_hr))
+                command_queue->inline_last_submit_hr = FAILED(submit_hr) ? submit_hr : E_FAIL;
             break;
+        }
+
+        /* Commit the queue's monotonic timeline counter only after the GPU submission succeeded. */
+        vkd3d_queue->submission_timeline_count = next_timeline_value;
 
         /* If serializing binary semaphore is not used, the serializing command buffer is always executed on the expected
          * queue at the end. If it is used, the last fallback queue submission signals the binary semaphore,
@@ -30621,13 +30743,23 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
 
             if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
             {
+                struct d3d12_command_allocator *const *allocs = exec->command_allocators
+                        ? exec->command_allocators : exec->inline_allocators;
                 ERR("Failed to acquire queue %p.\n", vkd3d_queue);
+                command_queue->last_submission_timeline_value = next_timeline_value;
+                if (SUCCEEDED(command_queue->inline_last_submit_hr))
+                    command_queue->inline_last_submit_hr = DXGI_ERROR_DEVICE_REMOVED;
+                for (i = 0; i < exec->num_command_allocators; i++)
+                    d3d12_command_allocator_dec_ref(allocs[i]);
+                vkd3d_free(exec->command_allocators);
+                vkd3d_queue_timeline_trace_complete_execute(&command_queue->device->queue_timeline_trace,
+                        NULL, exec->timeline_cookie);
                 return;
             }
         }
 
         /* Update timeline value *after* waiting for staggered submissions */
-        command_queue->last_submission_timeline_value = signal_semaphore_infos[0].value;
+        command_queue->last_submission_timeline_value = next_timeline_value;
         is_first = false;
         serialize_transition = false;
     }
@@ -30655,17 +30787,28 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     {
         memset(&fence_info, 0, sizeof(fence_info));
         fence_info.vk_semaphore = vkd3d_queue->submission_timeline;
-        fence_info.vk_semaphore_value = vr == VK_SUCCESS ? signal_semaphore_infos[0].value
-                : command_queue->last_submission_timeline_value;
+        fence_info.vk_semaphore_value = command_queue->last_submission_timeline_value;
 
         submission_info = vkd3d_waiting_fence_set_callback(&fence_info,
                 &vkd3d_waiting_fence_release_submission, sizeof(*submission_info));
-        submission_info->command_allocators = exec->command_allocators;
         submission_info->num_command_allocators = exec->num_command_allocators;
+        if (exec->command_allocators)
+        {
+            submission_info->is_inline = 0;
+            submission_info->heap = exec->command_allocators;
+        }
+        else
+        {
+            submission_info->is_inline = 1;
+            for (i = 0; i < exec->num_command_allocators; i++)
+                submission_info->inline_allocators[i] = exec->inline_allocators[i];
+        }
 
         if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, &exec->timeline_cookie)))
         {
             ERR("Failed to enqueue timeline semaphore.\n");
+            if (SUCCEEDED(command_queue->inline_last_submit_hr))
+                command_queue->inline_last_submit_hr = hr;
         }
     }
 }
@@ -30802,6 +30945,7 @@ static void d3d12_command_queue_bind_sparse(struct d3d12_command_queue *command_
     if (!(bind_ranges = vkd3d_malloc(count * sizeof(*bind_ranges))))
     {
         ERR("Failed to allocate bind range info.\n");
+        command_queue->inline_last_submit_hr = E_OUTOFMEMORY;
         goto cleanup;
     }
 
@@ -30816,6 +30960,7 @@ static void d3d12_command_queue_bind_sparse(struct d3d12_command_queue *command_
         if (!(memory_binds = vkd3d_malloc(count * sizeof(*memory_binds))))
         {
             ERR("Failed to allocate sparse memory bind info.\n");
+            command_queue->inline_last_submit_hr = E_OUTOFMEMORY;
             goto cleanup;
         }
 
@@ -30847,16 +30992,18 @@ static void d3d12_command_queue_bind_sparse(struct d3d12_command_queue *command_
 
         if (opaque_bind_count)
         {
-            if (!(memory_binds = vkd3d_malloc(opaque_bind_count * sizeof(*memory_binds))))
+            if (!(memory_binds = vkd3d_malloc(opaque_bind_count * sizeof(*memory_binds))) ||
+                    !vkd3d_array_reserve((void **)&command_queue->sparse.image_opaque_binds,
+                            &command_queue->sparse.image_opaque_binds_size,
+                            command_queue->sparse.image_opaque_binds_count + 1,
+                            sizeof(command_queue->sparse.image_opaque_binds[0])))
             {
                 ERR("Failed to allocate sparse memory bind info.\n");
+                vkd3d_free(memory_binds);
+                if (SUCCEEDED(command_queue->inline_last_submit_hr))
+                    command_queue->inline_last_submit_hr = E_OUTOFMEMORY;
                 goto cleanup;
             }
-
-            vkd3d_array_reserve((void **)&command_queue->sparse.image_opaque_binds,
-                    &command_queue->sparse.image_opaque_binds_size,
-                    command_queue->sparse.image_opaque_binds_count + 1,
-                    sizeof(command_queue->sparse.image_opaque_binds[0]));
 
             opaque_info = &command_queue->sparse.image_opaque_binds[command_queue->sparse.image_opaque_binds_count++];
             opaque_info->image = dst_resource->res.vk_image;
@@ -30866,16 +31013,23 @@ static void d3d12_command_queue_bind_sparse(struct d3d12_command_queue *command_
 
         if (image_bind_count)
         {
-            if (!(image_binds = vkd3d_malloc(image_bind_count * sizeof(*image_binds))))
+            if (!(image_binds = vkd3d_malloc(image_bind_count * sizeof(*image_binds))) ||
+                    !vkd3d_array_reserve((void **)&command_queue->sparse.image_binds,
+                            &command_queue->sparse.image_binds_size,
+                            command_queue->sparse.image_binds_count + 1,
+                            sizeof(command_queue->sparse.image_binds[0])))
             {
                 ERR("Failed to allocate sparse memory bind info.\n");
+                vkd3d_free(image_binds);
+                if (opaque_info)
+                {
+                    command_queue->sparse.image_opaque_binds_count--;
+                    vkd3d_free(memory_binds);
+                }
+                if (SUCCEEDED(command_queue->inline_last_submit_hr))
+                    command_queue->inline_last_submit_hr = E_OUTOFMEMORY;
                 goto cleanup;
             }
-
-            vkd3d_array_reserve((void **)&command_queue->sparse.image_binds,
-                    &command_queue->sparse.image_binds_size,
-                    command_queue->sparse.image_binds_count + 1,
-                    sizeof(command_queue->sparse.image_binds[0]));
 
             image_info = &command_queue->sparse.image_binds[command_queue->sparse.image_binds_count++];
             image_info->image = dst_resource->res.vk_image;
@@ -30994,6 +31148,8 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
     VkSemaphoreSubmitInfo signal_info;
     VkBindSparseInfo bind_sparse_info;
     uint64_t wait_semaphore_value;
+    uint64_t signal_semaphore_value;
+    HRESULT hr;
     VkResult vr;
     uint32_t i;
 
@@ -31003,6 +31159,9 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
     {
         return;
     }
+
+    if (command_queue->device->inline_queues && FAILED(command_queue->inline_last_submit_hr))
+        goto cleanup;
 
     cookie = vkd3d_queue_timeline_trace_register_generic_region(&command_queue->device->queue_timeline_trace, "SPARSE FLUSH");
 
@@ -31019,6 +31178,7 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
     if (!(vk_queue = vkd3d_queue_acquire(queue)))
     {
         ERR("Failed to acquire queue %p.\n", queue);
+        command_queue->inline_last_submit_hr = DXGI_ERROR_DEVICE_REMOVED;
         goto cleanup;
     }
 
@@ -31027,6 +31187,7 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
         if (!(vk_queue_sparse = vkd3d_queue_acquire(queue_sparse)))
         {
             ERR("Failed to acquire queue %p.\n", queue_sparse);
+            command_queue->inline_last_submit_hr = DXGI_ERROR_DEVICE_REMOVED;
             vkd3d_queue_release(queue);
             goto cleanup;
         }
@@ -31038,7 +31199,8 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
 
     /* Use the queue's submission timeline to serialize sparse binding with
      * regular command execution. Pending waiters are flushed beforehand. */
-    wait_semaphore_value = queue->submission_timeline_count++;
+    wait_semaphore_value = queue->submission_timeline_count;
+    signal_semaphore_value = wait_semaphore_value + 1;
 
     memset(&timeline_info, 0, sizeof(timeline_info));
     timeline_info.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
@@ -31046,7 +31208,7 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
     timeline_info.waitSemaphoreValueCount = 1;
     timeline_info.pWaitSemaphoreValues = &wait_semaphore_value;
     timeline_info.signalSemaphoreValueCount = 1;
-    timeline_info.pSignalSemaphoreValues = &queue->submission_timeline_count;
+    timeline_info.pSignalSemaphoreValues = &signal_semaphore_value;
 
     memset(&bind_sparse_info, 0, sizeof(bind_sparse_info));
     bind_sparse_info.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
@@ -31062,27 +31224,37 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
     bind_sparse_info.pImageBinds = command_queue->sparse.image_binds;
     bind_sparse_info.pImageOpaqueBinds = command_queue->sparse.image_opaque_binds;
 
-    if ((vr = VK_CALL(vkQueueBindSparse(vk_queue_sparse, 1, &bind_sparse_info, VK_NULL_HANDLE))) < 0)
+    if ((vr = VK_CALL(vkQueueBindSparse(vk_queue_sparse, 1, &bind_sparse_info, VK_NULL_HANDLE))) != VK_SUCCESS)
+    {
+        HRESULT bind_hr = hresult_from_vk_result(vr);
         ERR("Failed to perform sparse binding, vr %d.\n", vr);
+        if (SUCCEEDED(command_queue->inline_last_submit_hr))
+            command_queue->inline_last_submit_hr = FAILED(bind_hr) ? bind_hr : E_FAIL;
+    }
 
     if (queue != queue_sparse)
         vkd3d_queue_release(queue_sparse);
 
-    /* Ensure that subsequent submissions and signals can observe the effect
-     * of the sparse bind operation, but do not submit a wait immediately. */
-    memset(&signal_info, 0, sizeof(signal_info));
-    signal_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-    signal_info.semaphore = queue->submission_timeline;
-    signal_info.value = queue->submission_timeline_count;
-    signal_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    if (vr == VK_SUCCESS)
+    {
+        queue->submission_timeline_count = signal_semaphore_value;
 
-    d3d12_command_queue_add_wait_semaphores(command_queue, 1, &signal_info);
+        /* Ensure that subsequent submissions and signals can observe the effect
+         * of the sparse bind operation, but do not submit a wait immediately. */
+        memset(&signal_info, 0, sizeof(signal_info));
+        signal_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        signal_info.semaphore = queue->submission_timeline;
+        signal_info.value = signal_semaphore_value;
+        signal_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
-    command_queue->last_submission_timeline_value = queue->submission_timeline_count;
+        d3d12_command_queue_add_wait_semaphores(command_queue, 1, &signal_info);
+
+        command_queue->last_submission_timeline_value = signal_semaphore_value;
+    }
 
     memset(&fence_info, 0, sizeof(fence_info));
     fence_info.vk_semaphore = queue->submission_timeline;
-    fence_info.vk_semaphore_value = queue->submission_timeline_count;
+    fence_info.vk_semaphore_value = command_queue->last_submission_timeline_value;
 
     resource_info = vkd3d_waiting_fence_set_callback(&fence_info,
             &vkd3d_waiting_fence_release_sparse_resources, sizeof(*resource_info));
@@ -31102,8 +31274,12 @@ static void d3d12_command_queue_flush_bind_sparse(struct d3d12_command_queue *co
 
     cookie = vkd3d_queue_timeline_trace_register_sparse(&command_queue->device->queue_timeline_trace, command_queue->sparse.total_tiles);
 
-    if (FAILED(vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, &cookie)))
+    if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, &cookie)))
+    {
         ERR("Failed to enqueue timeline semaphore.\n");
+        if (SUCCEEDED(command_queue->inline_last_submit_hr))
+            command_queue->inline_last_submit_hr = hr;
+    }
 
 cleanup:
     for (i = 0; i < command_queue->sparse.buffer_binds_count; i++)
@@ -31268,8 +31444,11 @@ static void d3d12_command_queue_process_execute(struct d3d12_command_queue *queu
      * outstanding_submission_counters and queue_timeline_indices allocations.
      * The atomic counters are decremented when the submission is observed to be freed.
      * On error, the counters are freed early, so there is no risk of leak. */
-    vkd3d_free(execute->cmd);
-    vkd3d_free(execute->cmd_cost);
+    if (!execute->cmd_on_stack)
+    {
+        vkd3d_free(execute->cmd);
+        vkd3d_free(execute->cmd_cost);
+    }
     vkd3d_free(execute->transitions);
     vkd3d_free(execute->markers_owned_buf);
 #ifdef VKD3D_ENABLE_BREADCRUMBS
@@ -31317,10 +31496,12 @@ static void d3d12_command_queue_process_inline_locked(struct d3d12_command_queue
             break;
 
         case VKD3D_SUBMISSION_EXECUTE:
+            queue->inline_last_submit_hr = S_OK;
             d3d12_command_queue_process_execute(queue, queue->inline_transition_pool, &submission.execute);
             break;
 
         case VKD3D_SUBMISSION_BIND_SPARSE:
+            queue->inline_last_submit_hr = S_OK;
             d3d12_command_queue_flush_waiters(queue, VKD3D_WAIT_SEMAPHORES_EXTERNAL);
             d3d12_command_queue_bind_sparse(queue, submission.bind_sparse.mode,
                     submission.bind_sparse.dst_resource, submission.bind_sparse.src_resource,
@@ -31519,6 +31700,12 @@ static HRESULT d3d12_command_queue_inline_init(struct d3d12_command_queue *queue
         goto fail;
     }
     queue->vkd3d_queue->inline_bound = true;
+    /* A reused vkd3d_queue carries a non-zero submission_timeline_count from prior queues.
+     * Hold queue_lock because queue is already published in vkd3d_queue->command_queues[]. */
+    pthread_mutex_lock(&queue->queue_lock);
+    queue->last_submission_timeline_value = queue->vkd3d_queue->submission_timeline_count;
+    queue->inline_last_submit_hr = S_OK;
+    pthread_mutex_unlock(&queue->queue_lock);
 
     /* Grow and append in one critical section, since queues can be created on several threads at once.
      * BindQueue is the embedder's callback and runs before it, outside inline_mutex, which every
@@ -33205,4 +33392,52 @@ HRESULT vkd3d_command_queue_execute_command_lists_with_markers(ID3D12CommandQueu
     }
 
     return S_OK;
+}
+
+HRESULT vkd3d_command_queue_get_submission_timeline(ID3D12CommandQueue *command_queue,
+        VkSemaphore *out_semaphore, UINT64 *out_current_value)
+{
+    struct d3d12_command_queue *queue;
+
+    if (out_semaphore)
+        *out_semaphore = VK_NULL_HANDLE;
+    if (out_current_value)
+        *out_current_value = 0;
+
+    if (!(queue = d3d12_command_queue_from_iface(command_queue)) || !out_semaphore || !out_current_value)
+        return E_INVALIDARG;
+    if (!queue->device->inline_queues || !queue->vkd3d_queue)
+        return E_INVALIDARG;
+
+    pthread_mutex_lock(&queue->queue_lock);
+    *out_semaphore = queue->vkd3d_queue->submission_timeline;
+    *out_current_value = queue->last_submission_timeline_value;
+    pthread_mutex_unlock(&queue->queue_lock);
+    return S_OK;
+}
+
+HRESULT vkd3d_command_queue_query_submission_state(ID3D12CommandQueue *command_queue,
+        UINT64 *out_last_submitted_value)
+{
+    struct d3d12_command_queue *queue;
+    HRESULT removed_hr, submit_hr;
+
+    if (out_last_submitted_value)
+        *out_last_submitted_value = 0;
+
+    if (!(queue = d3d12_command_queue_from_iface(command_queue)) || !out_last_submitted_value)
+        return E_INVALIDARG;
+    if (!queue->device->inline_queues || !queue->vkd3d_queue)
+        return E_INVALIDARG;
+
+    pthread_mutex_lock(&queue->queue_lock);
+    *out_last_submitted_value = queue->last_submission_timeline_value;
+    submit_hr = queue->inline_last_submit_hr;
+    pthread_mutex_unlock(&queue->queue_lock);
+
+    if (FAILED(submit_hr))
+        return submit_hr;
+
+    removed_hr = d3d12_device_removed_reason(queue->device);
+    return removed_hr != S_OK ? removed_hr : S_OK;
 }

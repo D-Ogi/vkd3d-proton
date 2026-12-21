@@ -795,6 +795,8 @@ static void test_deferred_clear_sync(bool unified_layouts)
                 (g_mock.last_clear_sync_src_access & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) &&
                 (g_mock.last_clear_sync_dst_stage & VK_PIPELINE_STAGE_2_CLEAR_BIT),
                 "%s: ClearUnorderedAccessViewFloat must flush deferred clear and emit sync barrier before clear", mode);
+        /* uav_u32_tex leaves scope here; drop pending clear_uav references before test 8. */
+        memset(&list->cmd.clear_uav, 0, sizeof(list->cmd.clear_uav));
     }
 
     /* 8. Enhanced BUFFER barrier must NOT flush unrelated texture clears;

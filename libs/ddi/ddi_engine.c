@@ -1120,6 +1120,20 @@ static HRESULT APIENTRY bc250_execute_command_lists_with_markers(void *commandQu
             numCommandLists, (ID3D12CommandList *const *)commandLists, &info);
 }
 
+static HRESULT APIENTRY bc250_get_queue_submission_timeline(void *commandQueue,
+        VkSemaphore *outSemaphore, UINT64 *outCurrentValue)
+{
+    return vkd3d_command_queue_get_submission_timeline((ID3D12CommandQueue *)commandQueue,
+            outSemaphore, outCurrentValue);
+}
+
+static HRESULT APIENTRY bc250_query_queue_submission_state(void *commandQueue,
+        UINT64 *outLastSubmittedValue)
+{
+    return vkd3d_command_queue_query_submission_state((ID3D12CommandQueue *)commandQueue,
+            outLastSubmittedValue);
+}
+
 HRESULT APIENTRY Bc250Vkd3dEngineGetFuncs(UINT32 abiVersion, BC250_VKD3D_ENGINE_FUNCS *funcs)
 {
     BC250_VKD3D_ENGINE_FUNCS out;
@@ -1174,6 +1188,11 @@ HRESULT APIENTRY Bc250Vkd3dEngineGetFuncs(UINT32 abiVersion, BC250_VKD3D_ENGINE_
         out.WriteTimestamp = bc250_write_timestamp;
         out.ExecuteBundleWithTimestamps = bc250_execute_bundle_with_timestamps;
         out.ExecuteCommandListsWithMarkers = bc250_execute_command_lists_with_markers;
+    }
+    if (minor >= 16)
+    {
+        out.GetQueueSubmissionTimeline = bc250_get_queue_submission_timeline;
+        out.QueryQueueSubmissionState = bc250_query_queue_submission_state;
     }
     /* Fill at most Size bytes: a 1.0 structure ends before CreateCommandQueue, a 1.1 structure before
      * GetVulkanHandles, a 1.2 structure before QueryLinearImage, and a larger one keeps its zeroed tail. */

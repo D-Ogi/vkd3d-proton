@@ -363,6 +363,12 @@ HRESULT vkd3d_command_queue_execute_command_lists_with_markers(ID3D12CommandQueu
         UINT32 command_list_count, ID3D12CommandList * const *command_lists,
         const struct bc250_submit_markers_info *markers);
 
+/* Inline queue submission timeline (amdgpu-wddm fork, engine ABI 1.16). */
+HRESULT vkd3d_command_queue_get_submission_timeline(ID3D12CommandQueue *command_queue,
+        VkSemaphore *out_semaphore, UINT64 *out_current_value);
+HRESULT vkd3d_command_queue_query_submission_state(ID3D12CommandQueue *command_queue,
+        UINT64 *out_last_submitted_value);
+
 ULONG vkd3d_resource_decref(ID3D12Resource *resource);
 ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 

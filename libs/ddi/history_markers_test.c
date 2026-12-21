@@ -628,15 +628,51 @@ static void test_abi_1_14_vs_1_15_table(const char *dll_path)
         tail_untouched &= (((const BYTE *)&funcs)[k] == 0x5c);
     CHECK(tail_untouched, "ABI 1.15 with 1.14 Size must not overwrite bytes past SIZE_1_14");
 
-    /* 1.15 caller with full Size: all 3 entries MUST be populated. */
-    memset(&funcs, 0, sizeof(funcs));
+    /* 1.15 caller with full Size: all 3 1.15 entries MUST be populated, 1.16 entries MUST stay NULL. */
+    memset(&funcs, 0xaa, sizeof(funcs));
     funcs.Size = sizeof(funcs);
     CHECK(get_funcs((1u << 16) | 15u, &funcs) == S_OK &&
-            funcs.AbiVersion == ((1u << 16) | 15u) &&
+            funcs.AbiVersion == BC250_VKD3D_ENGINE_ABI_VERSION &&
             funcs.WriteTimestamp != NULL &&
             funcs.ExecuteBundleWithTimestamps != NULL &&
+            funcs.ExecuteCommandListsWithMarkers != NULL &&
+            funcs.GetQueueSubmissionTimeline == NULL &&
+            funcs.QueryQueueSubmissionState == NULL,
+            "ABI 1.15 caller must receive 1.15 entries and NULL for 1.16 entries");
+
+    /* 1.16 caller with 1.15 Size: tail past BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15 MUST remain untouched. */
+    memset(&funcs, 0x3d, sizeof(funcs));
+    funcs.Size = BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15;
+    CHECK(get_funcs((1u << 16) | 16u, &funcs) == S_OK &&
+            funcs.Size == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15 &&
             funcs.ExecuteCommandListsWithMarkers != NULL,
-            "ABI 1.15 caller must receive WriteTimestamp, ExecuteBundleWithTimestamps, ExecuteCommandListsWithMarkers");
+            "ABI 1.16 with 1.15 Size succeeds and fills up to ExecuteCommandListsWithMarkers");
+    tail_untouched = true;
+    for (k = BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15; k < sizeof(funcs); k++)
+        tail_untouched &= (((const BYTE *)&funcs)[k] == 0x3d);
+    CHECK(tail_untouched, "ABI 1.16 with 1.15 Size must not overwrite bytes past SIZE_1_15");
+
+    /* 1.16 caller with full Size: both 1.16 entries MUST be populated. */
+    memset(&funcs, 0, sizeof(funcs));
+    funcs.Size = sizeof(funcs);
+    CHECK(get_funcs((1u << 16) | 16u, &funcs) == S_OK &&
+            funcs.AbiVersion == BC250_VKD3D_ENGINE_ABI_VERSION &&
+            funcs.GetQueueSubmissionTimeline != NULL &&
+            funcs.QueryQueueSubmissionState != NULL,
+            "ABI 1.16 caller must receive GetQueueSubmissionTimeline and QueryQueueSubmissionState");
+
+    /* Direct export argument validation checks for 1.16 (no GPU). */
+    if (funcs.GetQueueSubmissionTimeline && funcs.QueryQueueSubmissionState)
+    {
+        VkSemaphore sem = (VkSemaphore)(uintptr_t)0xdead;
+        UINT64 val = 99u;
+        CHECK(funcs.GetQueueSubmissionTimeline(NULL, &sem, &val) == E_INVALIDARG &&
+                sem == VK_NULL_HANDLE && val == 0u,
+                "Export GetQueueSubmissionTimeline(NULL queue) returns E_INVALIDARG and zeroes outputs");
+        val = 77u;
+        CHECK(funcs.QueryQueueSubmissionState(NULL, &val) == E_INVALIDARG && val == 0u,
+                "Export QueryQueueSubmissionState(NULL queue) returns E_INVALIDARG and zeroes output");
+    }
 
     /* Direct export argument validation checks (no GPU). */
     if (funcs.WriteTimestamp && funcs.ExecuteBundleWithTimestamps && funcs.ExecuteCommandListsWithMarkers)
@@ -658,10 +694,10 @@ static void test_abi_1_14_vs_1_15_table(const char *dll_path)
                 "Export ExecuteCommandListsWithMarkers(Reserved != 0) must return E_INVALIDARG");
     }
 
-    /* Future ABI 1.16 must fail with E_NOINTERFACE. */
+    /* Future ABI 1.17 must fail with E_NOINTERFACE. */
     memset(&funcs, 0, sizeof(funcs));
     funcs.Size = sizeof(funcs);
-    CHECK(get_funcs((1u << 16) | 16u, &funcs) == E_NOINTERFACE, "ABI 1.16 must return E_NOINTERFACE");
+    CHECK(get_funcs((1u << 16) | 17u, &funcs) == E_NOINTERFACE, "ABI 1.17 must return E_NOINTERFACE");
 
     FreeLibrary(dll);
 }

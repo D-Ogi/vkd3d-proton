@@ -427,7 +427,8 @@ extern "C" {
 /* 1.13 answers BC250_VKD3D_FEATURE_VRS_CONTRACT (V17, M922 guard); BC250_VKD3D_ENGINE_FUNCS layout unchanged. */
 /* 1.14 appends QueryImagePlanes (V16 planar YUV: 1..3 contiguous colour planes such as NV12/P010/P016). */
 /* 1.15 appends WriteTimestamp, ExecuteBundleWithTimestamps, and ExecuteCommandListsWithMarkers (BD-506). */
-#define BC250_VKD3D_ENGINE_ABI_MINOR 15u
+/* 1.16 appends GetQueueSubmissionTimeline and QueryQueueSubmissionState for inline queue retirement. */
+#define BC250_VKD3D_ENGINE_ABI_MINOR 16u
 #define BC250_VKD3D_ENGINE_ABI_VERSION ((BC250_VKD3D_ENGINE_ABI_MAJOR << 16) | BC250_VKD3D_ENGINE_ABI_MINOR)
 
 #define BC250_VKD3D_QUEUE_MODE_THREADED 0u         /* V3; also the mode when the 1.1 fields are absent */
@@ -876,6 +877,22 @@ typedef struct BC250_VKD3D_ENGINE_FUNCS
      * cross-queue transition split is required). */
     HRESULT (APIENTRY *ExecuteCommandListsWithMarkers)(void *commandQueue, UINT32 numCommandLists,
             void *const *commandLists, const BC250_VKD3D_SUBMIT_MARKERS *markers);
+
+    /* 1.16. Returns the Vulkan timeline semaphore owned by the engine device for an inline-mode command queue
+     * and the queue's current last submitted value. The returned VkSemaphore stays valid until the device's
+     * final Release (not destroyed when commandQueue is released) and may be reused by a later queue mapped to
+     * the same underlying VkQueue, so callers must initialize retirement state from *outCurrentValue.
+     * Returns E_INVALIDARG for NULL pointers, non-queue objects, or non-inline queues. */
+    HRESULT (APIENTRY *GetQueueSubmissionTimeline)(void *commandQueue,
+            VkSemaphore *outSemaphore, UINT64 *outCurrentValue);
+
+    /* 1.16. Reads the queue's last submitted timeline value in inline mode and reports whether the device is
+     * removed or the most recent ExecuteCommandLists / ExecuteCommandListsWithMarkers / UpdateTileMappings /
+     * CopyTileMappings submission failed. Always writes *outLastSubmittedValue on a valid inline queue.
+     * Returns S_OK when the device is healthy and the preceding submission succeeded, otherwise a failing
+     * HRESULT. Returns E_INVALIDARG for NULL pointers, non-queue objects, or non-inline queues. */
+    HRESULT (APIENTRY *QueryQueueSubmissionState)(void *commandQueue,
+            UINT64 *outLastSubmittedValue);
 } BC250_VKD3D_ENGINE_FUNCS;
 
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_3 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, CreatePartialGraphicsLibrary))
@@ -887,6 +904,8 @@ typedef struct BC250_VKD3D_ENGINE_FUNCS
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryImagePlanes))
 /* The 1.14 layout of the function table ends with QueryImagePlanes; a 1.14 shell passes it. */
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_14 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, WriteTimestamp))
+/* The 1.15 layout of the function table ends with ExecuteCommandListsWithMarkers; a 1.15 shell passes it. */
+#define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, GetQueueSubmissionTimeline))
 
 typedef struct BC250_VKD3D_ENGINE_FUNCS_1_0
 {
@@ -970,7 +989,11 @@ BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_15_tail,
                 == offsetof(BC250_VKD3D_ENGINE_FUNCS, WriteTimestamp) + sizeof(void *)
         && offsetof(BC250_VKD3D_ENGINE_FUNCS, ExecuteCommandListsWithMarkers)
                 == offsetof(BC250_VKD3D_ENGINE_FUNCS, ExecuteBundleWithTimestamps) + sizeof(void *)
-        && sizeof(BC250_VKD3D_ENGINE_FUNCS) == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_14 + 3 * sizeof(void *));
+        && BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15 == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_14 + 3 * sizeof(void *));
+BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_16_tail,
+        offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryQueueSubmissionState)
+                == offsetof(BC250_VKD3D_ENGINE_FUNCS, GetQueueSubmissionTimeline) + sizeof(void *)
+        && sizeof(BC250_VKD3D_ENGINE_FUNCS) == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15 + 2 * sizeof(void *));
 BC250_VKD3D_STATIC_ASSERT(submit_markers_layout,
         sizeof(BC250_VKD3D_BATCHED_MARKER) == (sizeof(void *) == 8 ? 24 : 16)
         && offsetof(BC250_VKD3D_BATCHED_MARKER, CompletedSeqLow) == sizeof(void *)

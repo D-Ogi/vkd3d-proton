@@ -4623,11 +4623,14 @@ struct d3d12_command_queue_submission_signal
     UINT64 value;
 };
 
+#define VKD3D_SUBMISSION_INLINE_ALLOCATORS 3u
+
 struct d3d12_command_queue_submission_execute
 {
     VkCommandBufferSubmitInfo *cmd;
     uint32_t *cmd_cost;
     struct d3d12_command_allocator **command_allocators;
+    struct d3d12_command_allocator *inline_allocators[VKD3D_SUBMISSION_INLINE_ALLOCATORS];
     UINT cmd_count;
     UINT num_command_allocators;
     uint64_t low_latency_frame_id;
@@ -4648,6 +4651,7 @@ struct d3d12_command_queue_submission_execute
     void *markers_owned_buf;
 
     bool debug_capture;
+    bool cmd_on_stack;
 };
 
 struct d3d12_command_queue_submission_bind_sparse
@@ -4779,10 +4783,13 @@ struct d3d12_command_queue
 
     /* Inline queue mode: the embedder's cookie, and the transition pool the submission thread
      * would keep on its stack. fence_worker holds the retire list; it has no thread.
-     * inline_submission_hr is a failure of the submission being processed, under queue_lock. */
+     * inline_submission_hr is a failure of the submission being processed, under queue_lock.
+     * inline_last_submit_hr records the outcome of the most recent inline ExecuteCommandLists
+     * or BindSparse call so QueryQueueSubmissionState can report failures of void D3D12 methods. */
     void *inline_cookie;
     struct d3d12_command_queue_transition_pool *inline_transition_pool;
     HRESULT inline_submission_hr;
+    HRESULT inline_last_submit_hr;
 
     struct
     {

@@ -484,11 +484,511 @@ static void test_inline_retire_fastpaths(void)
     free(device);
 }
 
+static struct
+{
+    unsigned int submit_calls;
+    uint32_t last_cmd_count;
+    VkResult submit_result;
+    uint64_t last_signal_value;
+    unsigned int bind_calls;
+    unsigned int unbind_calls;
+    uintptr_t next_handle;
+} g_submit_test;
+
+static VkResult VKAPI_CALL fake_create_semaphore(VkDevice dev, const VkSemaphoreCreateInfo *info,
+        const VkAllocationCallbacks *alloc, VkSemaphore *sem)
+{
+    (void)dev;
+    (void)info;
+    (void)alloc;
+    *sem = (VkSemaphore)(++g_submit_test.next_handle);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL fake_destroy_semaphore(VkDevice dev, VkSemaphore sem, const VkAllocationCallbacks *alloc)
+{
+    (void)dev;
+    (void)sem;
+    (void)alloc;
+}
+
+static VkResult VKAPI_CALL fake_create_command_pool(VkDevice dev, const VkCommandPoolCreateInfo *info,
+        const VkAllocationCallbacks *alloc, VkCommandPool *pool)
+{
+    (void)dev;
+    (void)info;
+    (void)alloc;
+    *pool = (VkCommandPool)(++g_submit_test.next_handle);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL fake_destroy_command_pool(VkDevice dev, VkCommandPool pool, const VkAllocationCallbacks *alloc)
+{
+    (void)dev;
+    (void)pool;
+    (void)alloc;
+}
+
+static VkResult VKAPI_CALL fake_allocate_command_buffers(VkDevice dev, const VkCommandBufferAllocateInfo *info,
+        VkCommandBuffer *cmds)
+{
+    uint32_t i;
+    (void)dev;
+    for (i = 0; i < info->commandBufferCount; i++)
+        cmds[i] = (VkCommandBuffer)(++g_submit_test.next_handle);
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL fake_wait_semaphores(VkDevice dev, const VkSemaphoreWaitInfo *info, uint64_t timeout)
+{
+    (void)dev;
+    (void)info;
+    (void)timeout;
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL fake_queue_wait_idle(VkQueue vk_queue)
+{
+    (void)vk_queue;
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL fake_queue_bind_sparse(VkQueue vk_queue, uint32_t bind_info_count,
+        const VkBindSparseInfo *bind_infos, VkFence fence)
+{
+    (void)vk_queue;
+    (void)bind_info_count;
+    (void)bind_infos;
+    (void)fence;
+    return g_submit_test.submit_result;
+}
+
+static HRESULT APIENTRY fake_bind_queue(void *userdata, void *cookie, VkQueue queue)
+{
+    (void)userdata;
+    (void)cookie;
+    (void)queue;
+    g_submit_test.bind_calls++;
+    return S_OK;
+}
+
+static void APIENTRY fake_unbind_queue(void *userdata, void *cookie, VkQueue queue)
+{
+    (void)userdata;
+    (void)cookie;
+    (void)queue;
+    g_submit_test.unbind_calls++;
+}
+
+static VkResult VKAPI_CALL fake_queue_submit2(VkQueue vk_queue, uint32_t submit_count,
+        const VkSubmitInfo2 *submits, VkFence fence)
+{
+    uint32_t i;
+    (void)vk_queue;
+    (void)fence;
+    g_submit_test.submit_calls++;
+    for (i = 0; i < submit_count; i++)
+    {
+        g_submit_test.last_cmd_count += submits[i].commandBufferInfoCount;
+        if (submits[i].signalSemaphoreInfoCount && submits[i].pSignalSemaphoreInfos)
+            g_submit_test.last_signal_value = submits[i].pSignalSemaphoreInfos[0].value;
+    }
+    return g_submit_test.submit_result;
+}
+
+static ULONG STDMETHODCALLTYPE fake_allocator_release(ID3D12CommandAllocator *iface)
+{
+    struct d3d12_command_allocator *a = CONTAINING_RECORD(iface, struct d3d12_command_allocator, ID3D12CommandAllocator_iface);
+    return InterlockedDecrement(&a->refcount);
+}
+
+static ULONG STDMETHODCALLTYPE fake_allocator_addref(ID3D12CommandAllocator *iface)
+{
+    struct d3d12_command_allocator *a = CONTAINING_RECORD(iface, struct d3d12_command_allocator, ID3D12CommandAllocator_iface);
+    return InterlockedIncrement(&a->refcount);
+}
+
+static void test_abi16_submission_timeline_and_zero_alloc_ecl(void)
+{
+    struct d3d12_device *device = calloc(1, sizeof(*device));
+    struct vkd3d_queue *vq = calloc(1, sizeof(*vq));
+    struct vkd3d_queue_family_info fam;
+    struct d3d12_command_queue *q = NULL;
+    struct d3d12_command_allocator *allocs[10] = {0};
+    struct d3d12_command_list *lists[10] = {0};
+    ID3D12CommandList *ifaces[10] = {0};
+    ID3D12CommandAllocatorVtbl alloc_vtbl;
+    D3D12_COMMAND_QUEUE_DESC qdesc;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    UINT64 val = 0;
+    HRESULT hr;
+    unsigned int i;
+
+    CHECK(device && vq, "alloc ABI 1.16 test fixtures");
+    if (!device || !vq)
+        goto out;
+
+    memset(&alloc_vtbl, 0, sizeof(alloc_vtbl));
+    alloc_vtbl.AddRef = fake_allocator_addref;
+    alloc_vtbl.Release = fake_allocator_release;
+
+    memset(&g_test, 0, sizeof(g_test));
+    memset(&g_submit_test, 0, sizeof(g_submit_test));
+    g_test.sem_q0 = (VkSemaphore)(uintptr_t)0x3003;
+    g_test.val_q0 = 42;
+    g_submit_test.submit_result = VK_SUCCESS;
+    g_submit_test.next_handle = 0x10000;
+
+    device->refcount = 10;
+    device->inline_queues = true;
+    device->inline_callbacks.pfn_bind_queue = fake_bind_queue;
+    device->inline_callbacks.pfn_unbind_queue = fake_unbind_queue;
+    device->vk_procs.vkGetSemaphoreCounterValue = fake_get_semaphore_counter_value;
+    device->vk_procs.vkCreateSemaphore = fake_create_semaphore;
+    device->vk_procs.vkDestroySemaphore = fake_destroy_semaphore;
+    device->vk_procs.vkCreateCommandPool = fake_create_command_pool;
+    device->vk_procs.vkDestroyCommandPool = fake_destroy_command_pool;
+    device->vk_procs.vkAllocateCommandBuffers = fake_allocate_command_buffers;
+    device->vk_procs.vkWaitSemaphores = fake_wait_semaphores;
+    device->vk_procs.vkQueueWaitIdle = fake_queue_wait_idle;
+    device->vk_procs.vkQueueSubmit2 = fake_queue_submit2;
+    device->vk_procs.vkQueueBindSparse = fake_queue_bind_sparse;
+    pthread_mutex_init(&device->inline_mutex, NULL);
+    pthread_mutex_init(&device->global_submission_mutex, NULL);
+    pthread_mutex_init(&device->memory_transfers.mutex, NULL);
+    pthread_mutex_init(&device->mutex, NULL);
+    vkd3d_private_store_init(&device->private_store);
+
+    /* Simulate a reused vkd3d_queue starting at non-zero submission_timeline_count = 42. */
+    vq->vk_queue = (VkQueue)(uintptr_t)0x5005;
+    vq->device = device;
+    vq->vk_family_index = 0;
+    vq->vk_queue_index = 0;
+    vq->vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT |
+            VK_QUEUE_SPARSE_BINDING_BIT;
+    vq->submission_timeline = g_test.sem_q0;
+    vq->submission_timeline_count = 42;
+    pthread_mutex_init(&vq->mutex, NULL);
+    pthread_mutex_init(&vq->command_queue_mutex, NULL);
+    device->memory_transfers.vkd3d_queue = vq;
+
+    memset(&fam, 0, sizeof(fam));
+    fam.queues = &vq;
+    fam.queue_count = 1;
+    fam.vk_family_index = 0;
+    fam.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+    device->queue_families[VKD3D_QUEUE_FAMILY_GRAPHICS] = &fam;
+
+    for (i = 0; i < 10; i++)
+    {
+        allocs[i] = calloc(1, sizeof(*allocs[i]));
+        CHECK(allocs[i] != NULL, "alloc allocator %u", i);
+        if (!allocs[i])
+            goto out;
+        hr = d3d12_command_list_create(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, &lists[i]);
+        CHECK(SUCCEEDED(hr) && lists[i] != NULL, "create list %u (hr=0x%08x)", i, (unsigned int)hr);
+        if (FAILED(hr) || !lists[i])
+            goto out;
+        allocs[i]->ID3D12CommandAllocator_iface.lpVtbl = &alloc_vtbl;
+        allocs[i]->refcount = 1;
+        allocs[i]->internal_refcount = 1;
+        allocs[i]->device = device;
+        lists[i]->is_recording = false;
+        lists[i]->submit_allocator = allocs[i];
+        lists[i]->cmd.iterations[0].vk_command_buffer = (VkCommandBuffer)(uintptr_t)(0x7000 + i * 2);
+        lists[i]->cmd.iterations[0].estimated_cost = 1;
+        lists[i]->cmd.iterations[1].vk_command_buffer = (VkCommandBuffer)(uintptr_t)(0x7001 + i * 2);
+        lists[i]->cmd.iterations[1].estimated_cost = 1;
+        lists[i]->cmd.iteration_count = 1;
+        ifaces[i] = (ID3D12CommandList *)&lists[i]->ID3D12GraphicsCommandList_iface;
+    }
+
+    /* 1. NULL and foreign COM vtbl checks. */
+    CHECK(vkd3d_command_queue_get_submission_timeline(NULL, &sem, &val) == E_INVALIDARG &&
+            sem == VK_NULL_HANDLE && val == 0,
+            "get_submission_timeline rejects NULL queue");
+    CHECK(vkd3d_command_queue_query_submission_state(NULL, &val) == E_INVALIDARG && val == 0,
+            "query_submission_state rejects NULL queue");
+    {
+        ID3D12CommandQueueVtbl bogus_vtbl;
+        ID3D12CommandQueue bogus_iface;
+        memset(&bogus_vtbl, 0, sizeof(bogus_vtbl));
+        bogus_iface.lpVtbl = &bogus_vtbl;
+        sem = (VkSemaphore)(uintptr_t)0x9999;
+        val = 123;
+        CHECK(vkd3d_command_queue_get_submission_timeline(&bogus_iface, &sem, &val) == E_INVALIDARG &&
+                sem == VK_NULL_HANDLE && val == 0,
+                "get_submission_timeline rejects foreign vtbl");
+        val = 123;
+        CHECK(vkd3d_command_queue_query_submission_state(&bogus_iface, &val) == E_INVALIDARG && val == 0,
+                "query_submission_state rejects foreign vtbl");
+    }
+
+    /* 2. Create real inline command queue on reused vkd3d_queue (submission_timeline_count = 42). */
+    memset(&qdesc, 0, sizeof(qdesc));
+    qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qdesc.NodeMask = 1;
+    hr = d3d12_command_queue_create_inline(device, &qdesc, (void *)(uintptr_t)0xCAFE, &q);
+    CHECK(hr == S_OK && q != NULL && g_submit_test.bind_calls == 1,
+            "create inline command queue on reused vkd3d_queue (hr=0x%08x bind=%u)",
+            (unsigned int)hr, g_submit_test.bind_calls);
+    if (FAILED(hr) || !q)
+        goto out;
+
+    /* Initial timeline must start at 42 (not 0). */
+    hr = vkd3d_command_queue_get_submission_timeline(&q->ID3D12CommandQueue_iface, &sem, &val);
+    CHECK(hr == S_OK && sem == g_test.sem_q0 && val == 42,
+            "reused vkd3d_queue reports initial timeline value 42 (hr=0x%08x val=%llu)",
+            (unsigned int)hr, (unsigned long long)val);
+
+    /* Non-inline device flag must be rejected. */
+    device->inline_queues = false;
+    CHECK(vkd3d_command_queue_get_submission_timeline(&q->ID3D12CommandQueue_iface, &sem, &val) == E_INVALIDARG &&
+            sem == VK_NULL_HANDLE && val == 0,
+            "get_submission_timeline rejects non-inline queue");
+    CHECK(vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val) == E_INVALIDARG && val == 0,
+            "query_submission_state rejects non-inline queue");
+    device->inline_queues = true;
+
+    /* 3. Empty ExecuteCommandLists(0, NULL): keeps val=42, returns S_OK. */
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 0, NULL);
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == S_OK && val == 42 && g_submit_test.submit_calls == 0,
+            "empty ExecuteCommandLists preserves initial val 42 without submit (hr=0x%08x val=%llu)",
+            (unsigned int)hr, (unsigned long long)val);
+
+    /* 4. Single-list ExecuteCommandLists (inline 1..3 allocator + stack <=16 cmd buffer fast path). */
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == S_OK && val == 43 && g_submit_test.submit_calls == 1 && g_submit_test.last_cmd_count == 1 &&
+            allocs[0]->internal_refcount == 2,
+            "1-list inline ECL bumped timeline to 43 and held allocator ref (hr=0x%08x val=%llu ref=%ld)",
+            (unsigned int)hr, (unsigned long long)val, (long)allocs[0]->internal_refcount);
+
+    /* 5. 3-list ExecuteCommandLists (upper boundary of VKD3D_SUBMISSION_INLINE_ALLOCATORS = 3). */
+    g_submit_test.last_cmd_count = 0;
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 3, ifaces);
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == S_OK && val == 44 && g_submit_test.last_cmd_count == 3 &&
+            allocs[0]->internal_refcount == 3 && allocs[1]->internal_refcount == 2 && allocs[2]->internal_refcount == 2,
+            "3-list inline ECL bumped timeline to 44 and refcounted all 3 inline allocators");
+
+    /* 6. 4-list ExecuteCommandLists (heap allocator fallback > 3, still stack cmd buffers <= 16). */
+    g_submit_test.last_cmd_count = 0;
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 4, ifaces);
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == S_OK && val == 45 && g_submit_test.last_cmd_count == 4 &&
+            allocs[3]->internal_refcount == 2,
+            "4-list heap-allocator ECL bumped timeline to 45 (hr=0x%08x val=%llu)",
+            (unsigned int)hr, (unsigned long long)val);
+
+    /* 7. Exact boundary: 16 cmd buffers (stack fast path) vs 17 cmd buffers (heap fallback),
+     *    plus early error return (is_recording == true) while cmd_on_stack == true. */
+    for (i = 0; i < 8; i++)
+        lists[i]->cmd.iteration_count = 2;
+    g_submit_test.last_cmd_count = 0;
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 8, ifaces);
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == S_OK && val == 46 && g_submit_test.last_cmd_count == 16,
+            "16-cmd-buffer exact stack boundary ECL bumped timeline to 46 (hr=0x%08x val=%llu cmds=%u)",
+            (unsigned int)hr, (unsigned long long)val, g_submit_test.last_cmd_count);
+
+    lists[8]->cmd.iteration_count = 1;
+    g_submit_test.last_cmd_count = 0;
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 9, ifaces);
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == S_OK && val == 47 && g_submit_test.last_cmd_count == 17,
+            "17-cmd-buffer heap fallback ECL bumped timeline to 47 (hr=0x%08x val=%llu cmds=%u)",
+            (unsigned int)hr, (unsigned long long)val, g_submit_test.last_cmd_count);
+
+    for (i = 0; i < 10; i++)
+        lists[i]->cmd.iteration_count = 2;
+    g_submit_test.last_cmd_count = 0;
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 10, ifaces);
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == S_OK && val == 48 && g_submit_test.last_cmd_count == 20,
+            "20-cmd-buffer heap fallback ECL bumped timeline to 48 (hr=0x%08x val=%llu cmds=%u)",
+            (unsigned int)hr, (unsigned long long)val, g_submit_test.last_cmd_count);
+    for (i = 0; i < 10; i++)
+        lists[i]->cmd.iteration_count = 1;
+
+    /* Partial-NULL out-params on valid inline queue. */
+    sem = (VkSemaphore)(uintptr_t)0x9999;
+    val = 123;
+    CHECK(vkd3d_command_queue_get_submission_timeline(&q->ID3D12CommandQueue_iface, &sem, NULL) == E_INVALIDARG &&
+            sem == VK_NULL_HANDLE,
+            "get_submission_timeline rejects NULL out_current_value and zeroes out_semaphore");
+    CHECK(vkd3d_command_queue_get_submission_timeline(&q->ID3D12CommandQueue_iface, NULL, &val) == E_INVALIDARG &&
+            val == 0,
+            "get_submission_timeline rejects NULL out_semaphore and zeroes out_current_value");
+    CHECK(vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, NULL) == E_INVALIDARG,
+            "query_submission_state rejects NULL out_last_submitted_value");
+
+    /* Retire all submissions and confirm every allocator internal_refcount drops back to 1. */
+    g_test.val_q0 = 48;
+    d3d12_device_inline_retire(device);
+    CHECK(allocs[0]->internal_refcount == 1 && allocs[1]->internal_refcount == 1 &&
+            allocs[2]->internal_refcount == 1 && allocs[3]->internal_refcount == 1 &&
+            allocs[9]->internal_refcount == 1,
+            "inline retire released all inline and heap allocator arrays cleanly (%ld,%ld,%ld,%ld,%ld)",
+            (long)allocs[0]->internal_refcount, (long)allocs[1]->internal_refcount,
+            (long)allocs[2]->internal_refcount, (long)allocs[3]->internal_refcount,
+            (long)allocs[9]->internal_refcount);
+
+    /* 8. Failed vkQueueSubmit2 (non-fatal VK_ERROR_OUT_OF_HOST_MEMORY): QueryQueueSubmissionState
+     *    reports failure AND neither last_submission_timeline_value nor vq->submission_timeline_count advances. */
+    g_submit_test.submit_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == E_OUTOFMEMORY && val == 48 && vq->submission_timeline_count == 48,
+            "failed vkQueueSubmit2 rolled back timeline counter (hr=0x%08x val=%llu vq=%llu)",
+            (unsigned int)hr, (unsigned long long)val, (unsigned long long)vq->submission_timeline_count);
+    d3d12_device_inline_retire(device);
+    CHECK(allocs[0]->internal_refcount == 1,
+            "failed inline ECL still released its allocator reference on retire (%ld)",
+            (long)allocs[0]->internal_refcount);
+
+    /* 8b. Failed UpdateTileMappings (vkQueueBindSparse error) rolls back timeline counter and
+     *     propagates failure through QueryQueueSubmissionState; next valid bind succeeds cleanly. */
+    {
+        extern CONST_VTBL struct ID3D12Resource2Vtbl d3d12_resource_vtbl;
+        struct d3d12_resource sparse_buf;
+        struct d3d12_sparse_tile sparse_tile;
+        D3D12_SUBRESOURCE_TILING sparse_tiling;
+        D3D12_TILED_RESOURCE_COORDINATE coord;
+        D3D12_TILE_REGION_SIZE region;
+        D3D12_TILE_RANGE_FLAGS rflag = D3D12_TILE_RANGE_FLAG_NULL;
+        UINT rcount = 1;
+
+        memset(&sparse_buf, 0, sizeof(sparse_buf));
+        memset(&sparse_tile, 0, sizeof(sparse_tile));
+        memset(&sparse_tiling, 0, sizeof(sparse_tiling));
+        memset(&coord, 0, sizeof(coord));
+        memset(&region, 0, sizeof(region));
+        sparse_buf.ID3D12Resource_iface.lpVtbl = &d3d12_resource_vtbl;
+        sparse_buf.refcount = 2;
+        sparse_buf.internal_refcount = 2;
+        sparse_buf.device = device;
+        sparse_buf.flags = VKD3D_RESOURCE_RESERVED;
+        sparse_buf.desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        sparse_buf.desc.Width = VKD3D_TILE_SIZE;
+        sparse_buf.res.vk_buffer = (VkBuffer)(uintptr_t)0x9001;
+        sparse_tile.buffer.offset = 0;
+        sparse_tile.buffer.length = VKD3D_TILE_SIZE;
+        sparse_tiling.WidthInTiles = 1;
+        sparse_tiling.HeightInTiles = 1;
+        sparse_tiling.DepthInTiles = 1;
+        sparse_buf.sparse.tiles = &sparse_tile;
+        sparse_buf.sparse.tile_count = 1;
+        sparse_buf.sparse.tilings = &sparse_tiling;
+        sparse_buf.sparse.tiling_count = 1;
+        region.NumTiles = 1;
+
+        g_submit_test.submit_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        ID3D12CommandQueue_UpdateTileMappings(&q->ID3D12CommandQueue_iface,
+                (ID3D12Resource *)&sparse_buf.ID3D12Resource_iface,
+                1, &coord, &region, NULL, 1, &rflag, NULL, &rcount, D3D12_TILE_MAPPING_FLAG_NONE);
+        hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+        CHECK(hr == E_OUTOFMEMORY && val == 48 && vq->submission_timeline_count == 48,
+                "failed vkQueueBindSparse rolled back timeline counter (hr=0x%08x val=%llu vq=%llu)",
+                (unsigned int)hr, (unsigned long long)val, (unsigned long long)vq->submission_timeline_count);
+
+        g_submit_test.submit_result = VK_SUCCESS;
+        ID3D12CommandQueue_UpdateTileMappings(&q->ID3D12CommandQueue_iface,
+                (ID3D12Resource *)&sparse_buf.ID3D12Resource_iface,
+                1, &coord, &region, NULL, 1, &rflag, NULL, &rcount, D3D12_TILE_MAPPING_FLAG_NONE);
+        hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+        CHECK(hr == S_OK && val == 49 && vq->submission_timeline_count == 49,
+                "valid vkQueueBindSparse after failure advanced timeline cleanly to 49 (hr=0x%08x val=%llu vq=%llu)",
+                (unsigned int)hr, (unsigned long long)val, (unsigned long long)vq->submission_timeline_count);
+        g_test.val_q0 = 49;
+        d3d12_device_inline_retire(device);
+        CHECK(sparse_buf.internal_refcount == 2,
+                "sparse buffer refcount restored after retire (%ld)", (long)sparse_buf.internal_refcount);
+    }
+
+    /* 8c. Release Q1 (which flushes the sparse wait semaphore -> 50) and create Q2 reusing the
+     *     exact same vkd3d_queue after failed submissions: Q2 must initialize cleanly at 50
+     *     (matching vq->submission_timeline_count, never poisoned ahead of GPU) and advance to 51. */
+    ID3D12CommandQueue_Release(&q->ID3D12CommandQueue_iface);
+    q = NULL;
+    CHECK(g_submit_test.unbind_calls == 1, "Q1 release called UnbindQueue once (%u)", g_submit_test.unbind_calls);
+
+    hr = d3d12_command_queue_create_inline(device, &qdesc, (void *)(uintptr_t)0xBABE, &q);
+    CHECK(hr == S_OK && q != NULL && g_submit_test.bind_calls == 2,
+            "create Q2 reusing vkd3d_queue after failures (hr=0x%08x bind=%u)",
+            (unsigned int)hr, g_submit_test.bind_calls);
+    if (FAILED(hr) || !q)
+        goto out;
+    hr = vkd3d_command_queue_get_submission_timeline(&q->ID3D12CommandQueue_iface, &sem, &val);
+    CHECK(hr == S_OK && sem == g_test.sem_q0 && val == 50 && vq->submission_timeline_count == 50,
+            "Q2 reusing vkd3d_queue starts cleanly at 50 (hr=0x%08x val=%llu vq=%llu)",
+            (unsigned int)hr, (unsigned long long)val, (unsigned long long)vq->submission_timeline_count);
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == S_OK && val == 51 && vq->submission_timeline_count == 51,
+            "Q2 first submit advanced timeline cleanly to 51 (hr=0x%08x val=%llu vq=%llu)",
+            (unsigned int)hr, (unsigned long long)val, (unsigned long long)vq->submission_timeline_count);
+    g_test.val_q0 = 51;
+    d3d12_device_inline_retire(device);
+
+    /* 9. Early error return while cmd_on_stack == true (recording list marks device removed
+     *    without freeing stack buffer or advancing timeline), and propagates through no-op ECL. */
+    lists[0]->is_recording = true;
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+    lists[0]->is_recording = false;
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == DXGI_ERROR_INVALID_CALL && val == 51 && vq->submission_timeline_count == 51,
+            "recording list on stack fast path returned DXGI_ERROR_INVALID_CALL without advancing timeline (hr=0x%08x val=%llu)",
+            (unsigned int)hr, (unsigned long long)val);
+
+    g_submit_test.submit_result = VK_SUCCESS;
+    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 0, NULL);
+    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+    CHECK(hr == DXGI_ERROR_INVALID_CALL && val == 51,
+            "device removed reason propagates through QueryQueueSubmissionState after no-op ECL (hr=0x%08x val=%llu)",
+            (unsigned int)hr, (unsigned long long)val);
+
+    /* Cleanly release Q2 (verifies unbind + unmap). */
+    ID3D12CommandQueue_Release(&q->ID3D12CommandQueue_iface);
+    q = NULL;
+    CHECK(g_submit_test.unbind_calls == 2, "Q2 release called UnbindQueue second time (%u)", g_submit_test.unbind_calls);
+
+out:
+    vkd3d_free(device ? device->inline_command_queues : NULL);
+    for (i = 0; i < 10; i++)
+    {
+        if (lists[i])
+        {
+            lists[i]->submit_allocator = NULL;
+            ID3D12GraphicsCommandList10_Release(&lists[i]->ID3D12GraphicsCommandList_iface);
+        }
+        free(allocs[i]);
+    }
+    if (vq)
+    {
+        vkd3d_free(vq->command_queues);
+        pthread_mutex_destroy(&vq->command_queue_mutex);
+        pthread_mutex_destroy(&vq->mutex);
+    }
+    if (device)
+    {
+        vkd3d_private_store_destroy(&device->private_store);
+        pthread_mutex_destroy(&device->mutex);
+        pthread_mutex_destroy(&device->memory_transfers.mutex);
+        pthread_mutex_destroy(&device->global_submission_mutex);
+        pthread_mutex_destroy(&device->inline_mutex);
+    }
+    free(vq);
+    free(device);
+}
+
 int main(void)
 {
     test_trylock();
     test_memory_transfer_fastpaths();
     test_inline_retire_fastpaths();
+    test_abi16_submission_timeline_and_zero_alloc_ecl();
 
     printf("ddi-inline-retire-fastpath: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
