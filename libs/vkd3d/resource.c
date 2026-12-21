@@ -7632,7 +7632,7 @@ static void vkd3d_create_buffer_srv(vkd3d_cpu_descriptor_va_t desc_va,
             /* We implement this as a raw VA in the aux buffer. */
             VkDeviceAddress *raw_addresses = d.heap->raw_va_aux_buffer.host_ptr;
             uint32_t descriptor_index = d.offset;
-            raw_addresses[descriptor_index] = desc->RaytracingAccelerationStructure.Location;
+            raw_addresses[descriptor_index] = va;
             d.view->info.buffer.flags = VKD3D_DESCRIPTOR_FLAG_RAW_VA_AUX_BUFFER |
                     VKD3D_DESCRIPTOR_FLAG_NON_NULL;
             d.types->set_info_mask = 0;
@@ -10872,6 +10872,7 @@ static HRESULT d3d12_descriptor_heap_init_data_buffer(struct d3d12_descriptor_he
             device->device_info.properties2.properties.limits.nonCoherentAtomSize);
     VkDeviceSize raw_va_buffer_size = 0, offset_buffer_size = 0;
     VKD3D_UNUSED VkDeviceSize descriptor_heap_info_size = 0;
+    VkMemoryAllocateFlags allocate_flags = 0;
     VkMemoryPropertyFlags property_flags;
     D3D12_RESOURCE_DESC1 buffer_desc;
     VkDeviceSize buffer_size, offset;
@@ -10924,8 +10925,11 @@ static HRESULT d3d12_descriptor_heap_init_data_buffer(struct d3d12_descriptor_he
 
         property_flags = device->memory_info.descriptor_heap_memory_properties;
 
+        if (device->device_info.zero_initialize_device_memory_features.zeroInitializeDeviceMemory)
+            allocate_flags |= VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
+
         if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, descriptor_heap->vk_buffer,
-                property_flags, 0, &descriptor_heap->device_allocation)))
+                property_flags, allocate_flags, &descriptor_heap->device_allocation)))
             return hr;
 
         if ((vr = VK_CALL(vkMapMemory(device->vk_device, descriptor_heap->device_allocation.vk_memory,
@@ -10934,6 +10938,9 @@ static HRESULT d3d12_descriptor_heap_init_data_buffer(struct d3d12_descriptor_he
             ERR("Failed to map buffer, vr %d.\n", vr);
             return hresult_from_vk_result(vr);
         }
+
+        if (!(allocate_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT))
+            memset(descriptor_heap->host_memory, 0, buffer_size);
     }
     else
     {
