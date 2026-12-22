@@ -149,6 +149,7 @@
 #define ABI_1_13 0x0001000du
 #define ABI_1_14 0x0001000eu
 #define ABI_1_15 0x0001000fu
+#define ABI_1_16 0x00010010u
 
 static unsigned int failures;
 
@@ -6264,10 +6265,12 @@ int main(int argc, char **argv)
                 && (funcs.QueryImagePlanes == NULL) == (k < 14)
                 && (funcs.WriteTimestamp == NULL) == (k < 15)
                 && (funcs.ExecuteBundleWithTimestamps == NULL) == (k < 15)
-                && (funcs.ExecuteCommandListsWithMarkers == NULL) == (k < 15),
+                && (funcs.ExecuteCommandListsWithMarkers == NULL) == (k < 15)
+                && (funcs.GetQueueSubmissionTimeline == NULL) == (k < 16)
+                && (funcs.QueryQueueSubmissionState == NULL) == (k < 16),
                 "GetFuncs(1.%u) fills the entries up to 1.%u, the 1.11 entries %s, the 1.12 entry %s, the 1.14 entry %s, "
-                "the 1.15 entries %s, and reports provider ABI", k, k, k < 11 ? "NULL" : "set",
-                k < 12 ? "NULL" : "set", k < 14 ? "NULL" : "set", k < 15 ? "NULL" : "set");
+                "the 1.15 entries %s, the 1.16 entries %s, and reports provider ABI", k, k, k < 11 ? "NULL" : "set",
+                k < 12 ? "NULL" : "set", k < 14 ? "NULL" : "set", k < 15 ? "NULL" : "set", k < 16 ? "NULL" : "set");
     }
     /* A 1.10 shell's table ends before QueryLinearImageLayouts; the engine fills that much and no more. */
     memset(&funcs, 0x5e, sizeof(funcs));
@@ -6295,10 +6298,11 @@ int main(int argc, char **argv)
             (unsigned int)BC250_VKD3D_ENGINE_FUNCS_SIZE_1_11);
     memset(&funcs, 0, sizeof(funcs));
     funcs.Size = sizeof(funcs);
-    check(get_funcs(ABI_1_12, &funcs) == S_OK && funcs.AbiVersion == ABI_1_15
+    check(get_funcs(ABI_1_12, &funcs) == S_OK && funcs.AbiVersion == BC250_VKD3D_ENGINE_ABI_VERSION
             && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
-            && funcs.QueryImageSurface && !funcs.QueryImagePlanes && !funcs.WriteTimestamp,
-            "GetFuncs(1.12) stays compatible on ABI 1.15 engine and leaves 1.14+ entries NULL");
+            && funcs.QueryImageSurface && !funcs.QueryImagePlanes && !funcs.WriteTimestamp
+            && !funcs.GetQueueSubmissionTimeline && !funcs.QueryQueueSubmissionState,
+            "GetFuncs(1.12) stays compatible on the current engine ABI and leaves 1.14+ entries NULL");
     /* A 1.13 shell's table ends before QueryImagePlanes; the engine fills that much and no more. */
     memset(&funcs, 0x5e, sizeof(funcs));
     funcs.Size = BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13;
@@ -6311,10 +6315,11 @@ int main(int argc, char **argv)
             (unsigned int)BC250_VKD3D_ENGINE_FUNCS_SIZE_1_13);
     memset(&funcs, 0, sizeof(funcs));
     funcs.Size = sizeof(funcs);
-    check(get_funcs(ABI_1_13, &funcs) == S_OK && funcs.AbiVersion == ABI_1_15
+    check(get_funcs(ABI_1_13, &funcs) == S_OK && funcs.AbiVersion == BC250_VKD3D_ENGINE_ABI_VERSION
             && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
-            && funcs.QueryImageSurface && !funcs.QueryImagePlanes && !funcs.WriteTimestamp,
-            "GetFuncs(1.13) stays compatible on ABI 1.15 engine and leaves 1.14+ entries NULL");
+            && funcs.QueryImageSurface && !funcs.QueryImagePlanes && !funcs.WriteTimestamp
+            && !funcs.GetQueueSubmissionTimeline && !funcs.QueryQueueSubmissionState,
+            "GetFuncs(1.13) stays compatible on the current engine ABI and leaves 1.14+ entries NULL");
     /* A 1.14 shell's table ends before WriteTimestamp; the engine fills that much and no more. */
     memset(&funcs, 0x5e, sizeof(funcs));
     funcs.Size = BC250_VKD3D_ENGINE_FUNCS_SIZE_1_14;
@@ -6327,20 +6332,39 @@ int main(int argc, char **argv)
             (unsigned int)BC250_VKD3D_ENGINE_FUNCS_SIZE_1_14);
     memset(&funcs, 0, sizeof(funcs));
     funcs.Size = sizeof(funcs);
-    check(get_funcs(ABI_1_14, &funcs) == S_OK && funcs.AbiVersion == ABI_1_15
+    check(get_funcs(ABI_1_14, &funcs) == S_OK && funcs.AbiVersion == BC250_VKD3D_ENGINE_ABI_VERSION
             && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
             && funcs.QueryImageSurface && funcs.QueryImagePlanes
             && !funcs.WriteTimestamp && !funcs.ExecuteBundleWithTimestamps
-            && !funcs.ExecuteCommandListsWithMarkers,
-            "GetFuncs(1.14) stays compatible on ABI 1.15 engine and leaves 1.15 entries NULL");
+            && !funcs.ExecuteCommandListsWithMarkers
+            && !funcs.GetQueueSubmissionTimeline && !funcs.QueryQueueSubmissionState,
+            "GetFuncs(1.14) stays compatible on the current engine ABI and leaves 1.15+ entries NULL");
+    /* A 1.15 shell's table ends before GetQueueSubmissionTimeline; the engine fills that much and no more. */
+    memset(&funcs, 0x5e, sizeof(funcs));
+    funcs.Size = BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15;
+    check(get_funcs(ABI_1_16, &funcs) == S_OK && funcs.ExecuteCommandListsWithMarkers,
+            "GetFuncs(1.16) with the 1.15 Size");
+    for (k = BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15, tail_kept = TRUE; k < sizeof(funcs); ++k)
+        tail_kept &= ((const BYTE *)&funcs)[k] == 0x5e;
+    checkf(funcs.Size == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15 && tail_kept,
+            "GetFuncs(1.16) with the 1.15 Size (%u) writes nothing past it",
+            (unsigned int)BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15);
     memset(&funcs, 0, sizeof(funcs));
     funcs.Size = sizeof(funcs);
-    check(get_funcs(ABI_1_15, &funcs) == S_OK && funcs.AbiVersion == ABI_1_15
+    check(get_funcs(ABI_1_16, &funcs) == S_OK && funcs.AbiVersion == BC250_VKD3D_ENGINE_ABI_VERSION
+            && funcs.WriteTimestamp && funcs.ExecuteBundleWithTimestamps && funcs.ExecuteCommandListsWithMarkers
+            && funcs.GetQueueSubmissionTimeline && funcs.QueryQueueSubmissionState,
+            "GetFuncs(1.16) fills the submission timeline entries");
+    memset(&funcs, 0, sizeof(funcs));
+    funcs.Size = sizeof(funcs);
+    check(get_funcs(ABI_1_15, &funcs) == S_OK && funcs.AbiVersion == BC250_VKD3D_ENGINE_ABI_VERSION
             && funcs.QueryLinearImageLayouts && funcs.CreateLinearPlacedResource2
             && funcs.QueryImageSurface && funcs.QueryImagePlanes
             && funcs.WriteTimestamp && funcs.ExecuteBundleWithTimestamps
-            && funcs.ExecuteCommandListsWithMarkers,
-            "GetFuncs(1.15) returns ABI 1.15 and fills the timestamp and marker entries; the suites use this table");
+            && funcs.ExecuteCommandListsWithMarkers
+            && !funcs.GetQueueSubmissionTimeline && !funcs.QueryQueueSubmissionState,
+            "GetFuncs(1.15) fills the timestamp and marker entries and leaves the 1.16 entries NULL; "
+            "the suites use this table");
     if (!funcs.CreateDevice || !funcs.CreateCommandQueue || !funcs.GetVulkanHandles || !funcs.CreateHeapFromMemory
             || !funcs.MapHeap || !funcs.UnmapHeap || !funcs.QueryAdapterCaps || !funcs.QueryLinearImage
             || !funcs.CreateLinearPlacedResource)
