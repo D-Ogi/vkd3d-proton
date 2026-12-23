@@ -1,5 +1,5 @@
 /*
- * Copyright 2016 JĂłzef Kucia for CodeWeavers
+ * Copyright 2016 Józef Kucia for CodeWeavers
  * Copyright 2016 Henri Verbeet for CodeWeavers
  *
  * This library is free software; you can redistribute it and/or
@@ -16,6 +16,7 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
+/* Changes for Nagi (amdgpu-wddm), 2026-09-28 to 2026-12-23: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE. */
 
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
