@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 RWStructuredBuffer<uint> RWBuf : register(u0);
 
 // A 256-byte input record. The first and the last dword are read, so that a record that is cut short is seen.

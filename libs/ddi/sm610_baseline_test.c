@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Offline host tests of the Shader Model 6.10 baseline and Agility SDK 1.621 support:
  * - Retail 1.621 IDL enum values, struct sizes, PSO/SO DebugBreak flags, and vkd3d_shader_meta layout.
  * - Multi-GPU SM 6.10 capability derivation (GFX10 without WMMA, GFX11+ with WMMA, GPUs without

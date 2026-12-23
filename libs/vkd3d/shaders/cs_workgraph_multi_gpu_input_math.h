@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 #ifndef CS_WORKGRAPH_MULTI_GPU_INPUT_MATH_H_
 #define CS_WORKGRAPH_MULTI_GPU_INPUT_MATH_H_
 

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Host test of the admission rules of the pipeline compile limiter (vkd3d_compile_admission.h) and of the V14 private
  * data of bc250_vkd3d_engine.h: urgent creations (BD-226). No GPU, no device, no thread. Prints PASSED or FAILED and

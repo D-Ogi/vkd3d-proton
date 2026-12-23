@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Offline host unit tests for BD-574 #4 (legacy D3D12_RESOURCE_BARRIER_TYPE_ALIASING):
  * 1. Committed resources (VKD3D_RESOURCE_ALLOCATION) are never silently dropped

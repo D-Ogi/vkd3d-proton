@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Offline check of the root descriptor remap of the descriptor-heap interface.
  *
  * The descriptor-heap path maps a root SRV or UAV SSBO to a push address, which has

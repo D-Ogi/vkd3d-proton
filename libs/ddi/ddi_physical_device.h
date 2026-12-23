@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * The Vulkan physical device of an adapter LUID (BD-331). Only Vulkan and Windows types: the engine
  * (ddi_engine.c) and a host test without a device (physical_device_test.c) use it.

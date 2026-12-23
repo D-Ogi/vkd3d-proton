@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Blend factor rewrite for alpha-less DXGI B8G8R8X8_* formats backed by
  * alpha-bearing VK_FORMAT_B8G8R8A8_* formats (BD-457).

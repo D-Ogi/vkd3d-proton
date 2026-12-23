@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Offline test: root descriptor accesses that need a buffer size, with VK_EXT_descriptor_heap. No GPU.
  *
  * On the descriptor heap path a root SRV or UAV is a raw virtual address in the push data, and a local one is an

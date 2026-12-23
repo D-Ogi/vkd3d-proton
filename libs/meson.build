@@ -1,3 +1,5 @@
+# Changes for Nagi (amdgpu-wddm), 2026-09-28 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE.
+
 subdir('vkd3d-common')
 subdir('vkd3d-shader')
 subdir('vkd3d')

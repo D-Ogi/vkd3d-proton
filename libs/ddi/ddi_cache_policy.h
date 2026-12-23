@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * amdgpu_wddm_vkd3d.dll: the decisions about the per-user disk cache that need no file and no device, so that a host
  * test (cache_policy_test.c) can check them. ddi_engine.c applies them to %LOCALAPPDATA%\amdgpu-wddm\vkd3d.

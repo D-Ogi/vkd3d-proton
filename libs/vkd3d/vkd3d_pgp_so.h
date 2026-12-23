@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Private hosted PGP stream-output contract. Query before supplying this pNext.
  */
 #ifndef RADV_PGP_SO_H

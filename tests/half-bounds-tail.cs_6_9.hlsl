@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Nonzero byte offsets into the final component must stay valid for every
 // in-bounds element. Accessing element NumElements must not touch the next one.
 StructuredBuffer<vector<half, 5> > input5 : register(t0);

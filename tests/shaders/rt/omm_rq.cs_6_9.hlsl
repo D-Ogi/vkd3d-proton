@@ -1,3 +1,5 @@
+// Changes for Nagi (amdgpu-wddm), 2026-10-25 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE.
+
 RaytracingAccelerationStructure AS : register(t0);
 StructuredBuffer<float4> Origins : register(t1);
 RWStructuredBuffer<float> Buf : register(u0);

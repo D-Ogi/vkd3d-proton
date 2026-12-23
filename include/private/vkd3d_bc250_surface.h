@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * amdgpu-wddm fork: the engine's copy of the private surface queries of the hosted ICD (radv_bc250_surface.h of the
  * Mesa fork, BD-430). This is not a Vulkan extension. The names, the revision and the layouts are the contract; the

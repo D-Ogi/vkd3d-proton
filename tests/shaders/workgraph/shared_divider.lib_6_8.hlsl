@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 RWStructuredBuffer<uint> RWBuf : register(u0);
 
 // A shared reader with more than 32768 records, for test_workgraph_shared_divider. The lab flavour of the amdgpu-wddm

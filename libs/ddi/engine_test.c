@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * amdgpu_wddm_vkd3d_engine_test: checks amdgpu_wddm_vkd3d.dll (bc250_vkd3d_engine.h) on its own, the way the
  * D3D12 shell will use it, without the Microsoft runtime.

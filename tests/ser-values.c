@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Headless subset of the native D3D12 cross-test client. */
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 #define INITGUID

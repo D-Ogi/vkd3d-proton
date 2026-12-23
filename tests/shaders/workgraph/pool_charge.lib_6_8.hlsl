@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 RWStructuredBuffer<uint> RWBuf : register(u0);
 
 // The charge of a group that is not full (test_workgraph_drain_retention). Entry (grid 1) writes 17 records into A and

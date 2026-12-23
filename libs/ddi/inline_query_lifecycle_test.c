@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Offline host unit tests for BD-560 (inline virtual query lifecycle across render passes):
  * 1. Interleaved EndQuery + ResolveQueryData across 2 render passes:

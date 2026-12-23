@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 typedef float16_t V0;
 StructuredBuffer<V0> I0 : register(t0);
 RWStructuredBuffer<V0> O0 : register(u0);

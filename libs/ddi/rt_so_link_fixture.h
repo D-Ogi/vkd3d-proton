@@ -1,4 +1,5 @@
 /* Copyright (c) 2026 the amdgpu-wddm fork of vkd3d-proton
+/* Copyright (c) 2026 D-Ogi */
  * SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Authentic DXC lib_6_3 fixtures for BD-497 cross-library DXIL function linking tests.

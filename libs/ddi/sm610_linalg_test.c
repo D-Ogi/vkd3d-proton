@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Host test of the cooperative matrix capability cache that HLSL Linear Algebra and the FSR4 / AGS
  * WMMA gate both read (vkd3d_cooperative_matrix.h), and of the tier decision above it.

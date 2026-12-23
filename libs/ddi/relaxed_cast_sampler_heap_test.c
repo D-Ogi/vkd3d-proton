@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Offline host unit tests for:
  * - BD-579 (D3D12 RelaxedCasting): DXGI_FORMAT_R16_UINT and DXGI_FORMAT_R16_SINT

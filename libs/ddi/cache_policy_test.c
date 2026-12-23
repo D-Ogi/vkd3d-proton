@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Host test of the disk cache decisions of amdgpu_wddm_vkd3d.dll (ddi_cache_policy.h) and of libvkd3d's file calls on
  * a path outside every ANSI code page (vkd3d_file_utils.h). No GPU, no device. The files go to a directory under the

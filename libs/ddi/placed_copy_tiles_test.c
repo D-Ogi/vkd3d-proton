@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Offline host unit tests for BD-558 (CopyTiles & GetResourceTiling on non-reserved
  * Placed and Committed 64KB-swizzled 2D and 3D textures):

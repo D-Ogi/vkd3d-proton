@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: LGPL-2.1-or-later
 """Evaluate generated SPIR-V store addresses, not shader floating-point values or a GPU.
 
 Only recursively needed address instructions are interpreted. Unknown instructions

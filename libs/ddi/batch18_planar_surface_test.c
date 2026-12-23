@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Offline host unit tests for Batch 18 Map Default Texture Bug 3:
  * Planar YUV (NV12/P010/P016) CPU-visible surface queries and create-time checks in vkd3d-proton.

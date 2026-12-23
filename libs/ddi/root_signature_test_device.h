@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * A d3d12_device for offline tests of root signatures and shader interfaces. No GPU and no Vulkan driver.
  *
  * The physical device reports the values of RADV on a GFX10 GPU (Mesa src/amd/vulkan/radv_physical_device.c and

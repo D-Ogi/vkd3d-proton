@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Offline test: the root signature cost limit of the API and of the DDI. No GPU.
  *
  * An application root signature costs at most D3D12_MAX_ROOT_COST (64 DWORDs). The runtime can pass a driver a

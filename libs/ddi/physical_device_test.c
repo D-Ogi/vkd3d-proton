@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Host test of the LUID search of ddi_physical_device.h (BD-331): a fake vkGetInstanceProcAddr, a fake device list,
  * a failing allocator. No GPU, no Vulkan driver. Prints PASSED or FAILED and returns 0 or 1.

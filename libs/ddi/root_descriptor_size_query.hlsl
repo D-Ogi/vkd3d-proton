@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Root descriptor accesses that need a buffer size (root_descriptor_size_query_test.c).
  *
  * u0 in space 1 is a root UAV for the results. A root descriptor is a GPU virtual address without a size.

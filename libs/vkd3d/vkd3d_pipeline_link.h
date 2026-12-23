@@ -1,3 +1,4 @@
+/* Copyright (c) 2026 D-Ogi */
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 #ifndef VKD3D_PIPELINE_LINK_H
 #define VKD3D_PIPELINE_LINK_H

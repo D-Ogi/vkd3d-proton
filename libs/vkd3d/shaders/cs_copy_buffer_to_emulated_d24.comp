@@ -1,3 +1,5 @@
+// Changes for Nagi (amdgpu-wddm), 2026-12-12 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE.
+
 #version 450
 
 #extension GL_EXT_buffer_reference : enable

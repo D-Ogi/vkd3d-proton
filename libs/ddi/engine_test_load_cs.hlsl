@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Compute shader of amdgpu_wddm_vkd3d_engine_test, V15 linear layouts: reads one subresource (mip, layer) of an
 // R8G8B8A8_UINT Texture2DArray through an SRV and writes each texel, packed, to a raw UAV at word base + y * width
 // + x. The root signature is embedded (RTS0 part of the DXIL container). engine_test_load_cs.h is generated from

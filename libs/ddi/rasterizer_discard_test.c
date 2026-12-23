@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Host test of the rasterizer discard decision (vkd3d_rasterizer_discard.h, BD-433). No GPU, no device. Prints one
  * PASS or FAIL line per check, then PASSED or FAILED, and returns 0 or 1.

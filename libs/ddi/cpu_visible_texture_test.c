@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Host test of the placement rule of a texture on a CPU-visible heap (vkd3d_cpu_visible_texture.h, engine ABI V16 of
  * bc250_vkd3d_engine.h). No GPU, no device. Prints PASSED or FAILED and returns 0 or 1.

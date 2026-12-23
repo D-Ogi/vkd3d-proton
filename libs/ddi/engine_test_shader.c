@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Offline shader-wrapper regression. No device, Vulkan loader or runtime shader compiler is used.
  */
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_SHADER

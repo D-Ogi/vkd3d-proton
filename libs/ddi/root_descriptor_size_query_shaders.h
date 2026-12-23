@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Shader containers compiled from root_descriptor_size_query.hlsl with the commands in that file
  * (dxc 1.8.2502.11 and fxc 10.0.26100.6584 of the Windows SDK 10.0.26100.0):
  *   root_size_query_dxc_plain   dxc cs_6_0

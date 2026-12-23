@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Offline host tests for BD-495: indirect ray tracing with root arguments via
  * VK_EXT_device_generated_commands (VK_INDIRECT_COMMANDS_TOKEN_TYPE_TRACE_RAYS2_EXT).
  * No GPU or Vulkan driver required.

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * amdgpu-wddm: the machine profile file of vkd3d-proton (profile_file.h). This file does not log: the caller in
  * device_workarounds.c logs the result.

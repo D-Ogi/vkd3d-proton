@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Private hosted-driver contract for suspending active pipeline statistics
  * queries around internal meta compute dispatches (BD-500).
  * This is not a Vulkan extension and is used only after the named query succeeds.

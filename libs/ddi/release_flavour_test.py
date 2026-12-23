@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: LGPL-2.1-or-later
 """BD-167: the amdgpu-wddm release flavour of vkd3d-proton compiles no lookup of a forbidden override variable.
 
     python libs/ddi/release_flavour_test.py [--root <vkd3d-proton source tree>]

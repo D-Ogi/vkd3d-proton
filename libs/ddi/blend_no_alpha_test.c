@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Host test of the B8G8R8X8_* destination-alpha blend factor rewrite (vkd3d_blend_no_alpha.h, BD-457).
  * No GPU, no device. Prints PASSED or FAILED and returns 0 or 1.

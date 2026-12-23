@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 RWStructuredBuffer<uint> RWBuf : register(u0);
 
 // Shared output budgets for test_workgraph_drain_layout, which does not dispatch the graph. Wide (64-byte records)

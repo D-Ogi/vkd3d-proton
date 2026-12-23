@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // The version resource of vkd3d_engine_version_test.exe: an Unreal Engine 5.3.2 executable to the engine detection.
 #include <winver.h>
 

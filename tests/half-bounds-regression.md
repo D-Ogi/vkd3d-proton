@@ -1,3 +1,5 @@
+<!-- Copyright (c) 2026 D-Ogi -->
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
 # Native half structured-buffer bounds
 
 The Vulkan storage-buffer robustness range can round up to a device granularity.

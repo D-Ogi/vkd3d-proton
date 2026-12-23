@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 // Compute shader of amdgpu_wddm_vkd3d_engine_test: fills a raw UAV reached through a shader-visible
 // descriptor table.
 // The root signature is embedded (RTS0 part of the DXIL container), so the test needs no serializer from the

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Offline host unit tests for BD-506 Layer B (vkd3d-proton Engine ABI 1.15):
  * 1. ABI 1.14 vs 1.15 table population & size boundary via Bc250Vkd3dEngineGetFuncs

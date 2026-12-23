@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Offline host tests for BD-500: AtomicCopyBufferUINT / AtomicCopyBufferUINT64
  * meta compute shaders, lazy pipeline creation, barriers, conditional rendering,
  * copy-queue fallback, and copy-queue enhanced global barrier legality.

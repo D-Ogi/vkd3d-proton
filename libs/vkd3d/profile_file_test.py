@@ -1,3 +1,5 @@
+# Copyright (c) 2026 D-Ogi
+# SPDX-License-Identifier: LGPL-2.1-or-later
 """amdgpu-wddm: build and run the host test of the machine profile file (profile_file_test.c).
 
     python libs/vkd3d/profile_file_test.py --clang-cl <clang-cl.exe> [--work <empty work dir>]

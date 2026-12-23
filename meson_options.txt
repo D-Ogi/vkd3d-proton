@@ -1,3 +1,5 @@
+# Changes for Nagi (amdgpu-wddm), 2026-09-28 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE.
+
 option('enable_tests',              type : 'boolean', value : false)
 option('enable_extras',             type : 'boolean', value : false)
 option('enable_profiling',          type : 'boolean', value : false)

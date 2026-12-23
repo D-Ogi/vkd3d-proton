@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * Offline host unit tests for 4a5f233e (D3D12 Resource Serialization):
  * Deferred clear flushing and post-flush synchronization across:

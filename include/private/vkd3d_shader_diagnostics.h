@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT */
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 #ifndef VKD3D_SHADER_DIAGNOSTICS_H
 #define VKD3D_SHADER_DIAGNOSTICS_H
 

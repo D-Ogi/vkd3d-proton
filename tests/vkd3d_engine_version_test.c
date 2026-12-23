@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
  * Host test of the Windows engine detection and program name of libs/vkd3d-common/platform.c.
  *

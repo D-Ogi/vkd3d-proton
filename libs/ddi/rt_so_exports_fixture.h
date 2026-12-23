@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 #if 0
 ; shader hash: cc9f2723ef298af5ba229e26eab98abb
 ;

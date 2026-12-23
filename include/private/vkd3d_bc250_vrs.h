@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * amdgpu-wddm fork: private hosted-driver VRS provenance query contract
  * (matching Mesa radv_bc250_vrs.h). Resolved via vkGetInstanceProcAddr(VK_NULL_HANDLE,

@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * Offline host tests for BD-480 (non-mesh IO signature validation) and
  * BD-482 (GS InputPatch<1..32> dxil-spirv lowering, synthetic TCS/TES SPIR-V,
  * and VS+StreamOut PATCHLIST classification). No GPU or Vulkan device required.

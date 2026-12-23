@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 RWStructuredBuffer<uint> RWBuf : register(u0);
 
 // Three levels: Entry (level 0) sends 8 Mid records, each Mid record launches 8 thread groups (level 1), and each of

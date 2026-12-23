@@ -1,3 +1,5 @@
+# Changes for Nagi (amdgpu-wddm), 2026-10-01 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE.
+
 vkd3d_shaders =[
   'shaders/cs_clear_uav_buffer_float.comp',
   'shaders/cs_clear_uav_buffer_raw.comp',

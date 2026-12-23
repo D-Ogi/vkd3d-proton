@@ -1,3 +1,5 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later */
 /* Auto-generated offline test fixtures for GS InputPatch<N> (BD-482). */
 #pragma once
 #include <stdint.h>

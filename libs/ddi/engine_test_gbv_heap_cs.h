@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * DXIL binary compiled from engine_test_gbv_heap_cs.hlsl with:
  *   dxc -Qstrip_reflect -Qstrip_debug -Vd -T cs_6_6 -E main
  */

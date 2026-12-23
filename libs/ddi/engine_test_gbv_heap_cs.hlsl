@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+// Copyright (c) 2026 D-Ogi
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  * SM 6.6 compute shader combining an unbounded descriptor table in the D3D12
  * OS-reserved register space 0xFFFFFFFF (D3D12_OS_RESERVED_REGISTER_SPACE_VALUES_END,
  * used by Debug Layer GBV) with an SM 6.6 ResourceDescriptorHeap lookup.

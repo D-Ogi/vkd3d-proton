@@ -1,3 +1,5 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
 RaytracingAccelerationStructure AS : register(t0);
 StructuredBuffer<float4> Origins : register(t1);
 RWStructuredBuffer<float> Buf : register(u0);

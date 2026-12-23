@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
  *
  * amdgpu-wddm: the machine profile file of vkd3d-proton, "<system drive>\ProgramData\amdgpu-wddm\profiles\
  * vkd3d-proton.conf". An administrator adds config flags for an executable there, without a new build:
