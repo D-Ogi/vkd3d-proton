@@ -21,7 +21,7 @@
 
 /* These tests check for loading of d3d12core.dll,
  * so they need to be run at the very beginning. */
-/* Changes for Nagi (amdgpu-wddm), 2026-10-24 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE. */
+/* Changes for Nagi (amdgpu-wddm), 2026-10-24 to 2026-12-09: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE. */
 
 decl_test(test_sdk_configuration_creation);
 decl_test(test_sdk_configuration_set_sdk_path);

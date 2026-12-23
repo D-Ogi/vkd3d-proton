@@ -1,5 +1,5 @@
 # For maintainers: remember to update vcs_tag(fallback) as well
-# Changes for Nagi (amdgpu-wddm), 2026-10-14 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE.
+# Changes for Nagi (amdgpu-wddm), 2026-10-14 to 2026-12-09: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE.
 
 project('vkd3d-proton', ['c', 'cpp'], version : '3.2.0', meson_version : '>= 0.49', default_options : [
   'warning_level=2', 'c_std=c11', 'cpp_std=c++17'

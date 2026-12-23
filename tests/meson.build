@@ -1,4 +1,4 @@
-# Changes for Nagi (amdgpu-wddm), 2026-10-26 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE.
+# Changes for Nagi (amdgpu-wddm), 2026-10-26 to 2026-10-26: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE.
 
 vkd3d_test_flags = []
 vkd3d_test_deps = [ lib_d3d12, vkd3d_common_dep ]

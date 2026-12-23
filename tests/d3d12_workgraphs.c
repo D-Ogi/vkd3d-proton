@@ -15,7 +15,7 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
-/* Changes for Nagi (amdgpu-wddm), 2026-10-24 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE. */
+/* Changes for Nagi (amdgpu-wddm), 2026-10-24 to 2026-10-25: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE. */
 
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 #include "d3d12_crosstest.h"

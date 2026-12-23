@@ -14,18 +14,27 @@ SPDX-PackageName = "vkd3d-proton, the fork for Nagi (amdgpu-wddm)"
 SPDX-PackageSupplier = "D-Ogi <6542335+D-Ogi@users.noreply.github.com>"
 SPDX-PackageDownloadLocation = "https://github.com/D-Ogi/vkd3d-proton"
 
-# The pull request template, which holds the box about the contribution terms of D-Ogi.
+# The pull request template of the upstream project, which holds the box about the contribution
+# terms of D-Ogi. The file carries no comment that a reader of the template would not see, so the
+# dates of our changes stand here, as point 2b of the GNU LGPL 2.1 asks.
 [[annotations]]
 path = [".github/pull_request_template.md"]
 precedence = "aggregate"
-SPDX-FileCopyrightText = "2026 D-Ogi, and the authors that the Git history of vkd3d-proton names"
+SPDX-FileCopyrightText = "Changes for Nagi (amdgpu-wddm), 2026-12-23 to 2026-12-23: Copyright (c) 2026 D-Ogi, and the authors that the Git history of vkd3d-proton names"
 SPDX-License-Identifier = "LGPL-2.1-or-later"
 
-# Compiled shader byte arrays, one for each HLSL file next to them, and the submodule list. A
-# shader compiler and Git write these files, and a test reads the array of each one.
+# The submodule list of the upstream project, with the submodules of this fork. Git writes the file
+# and no comment of ours may stand in it, so the dates of our changes stand here.
+[[annotations]]
+path = [".gitmodules"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Changes for Nagi (amdgpu-wddm), 2026-09-30 to 2026-09-30: Copyright (c) 2026 D-Ogi, and the authors that the Git history of vkd3d-proton names"
+SPDX-License-Identifier = "LGPL-2.1-or-later"
+
+# Compiled shader byte arrays, one for each HLSL file next to them. A shader compiler writes these
+# files, and a test reads the array of each one.
 [[annotations]]
 path = [
-  ".gitmodules",
   "tests/shaders/rt/headers/omm_rq_legacy.h",
   "tests/shaders/rt/headers/ser_values.h",
   "tests/shaders/tessellation/headers/nop_hs_null_dxil.h",
@@ -61,12 +70,13 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 D-Ogi"
 SPDX-License-Identifier = "LGPL-2.1-or-later"
 
-# The same, for two generated arrays of upstream that this fork regenerated.
+# The same, for two generated arrays of the upstream project that this fork compiled again. The
+# bytes are the output of a shader compiler, so the dates of our changes stand here.
 [[annotations]]
 path = [
   "tests/shaders/rt/headers/omm.h",
   "tests/shaders/rt/headers/omm_rq.h",
 ]
 precedence = "aggregate"
-SPDX-FileCopyrightText = "2026 D-Ogi, and the authors that the Git history of vkd3d-proton names"
+SPDX-FileCopyrightText = "Changes for Nagi (amdgpu-wddm), 2026-10-25 to 2026-10-25: Copyright (c) 2026 D-Ogi, and the authors that the Git history of vkd3d-proton names"
 SPDX-License-Identifier = "LGPL-2.1-or-later"

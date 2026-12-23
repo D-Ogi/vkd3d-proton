@@ -1,5 +1,5 @@
 /* This file can be included multiple times depending on context. */
-/* Changes for Nagi (amdgpu-wddm), 2026-10-24 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE. */
+/* Changes for Nagi (amdgpu-wddm), 2026-10-24 to 2026-12-17: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE. */
 
 VKD3D_DECL_CONFIG("vk_debug", VULKAN_DEBUG)
 VKD3D_DECL_CONFIG("skip_application_workarounds", SKIP_APPLICATION_WORKAROUNDS)

@@ -8,7 +8,10 @@
 #define BC250_PGP_SO_QUERY_NAME "bc250GetPartialStreamOutputContract"
 #define BC250_PGP_SO_REVISION 4u
 #define BC250_STRUCTURE_TYPE_PGP_SO ((VkStructureType)0x7fbc2504)
-/* SPDX-License-Identifier: MIT */
+/* The part below is the contract header of our Mesa fork, src/amd/common/ac_pgp_so.h, which D-Ogi
+ * added to that fork on 2026-10-27. The two parts must stay equal, and both are ours: this copy
+ * takes the licence of this file.
+ */
 #ifndef AC_PGP_SO_H
 #define AC_PGP_SO_H
 #include <stdint.h>

@@ -19,4 +19,11 @@ The LGPL gives you rights that no other license of this project takes away. You 
 amdgpu_wddm_vkd3d.dll with a changed version of this engine. The main repository of Nagi states the same permission
 for the files that load the engine.
 
+Contact
+
+The changes of D-Ogi in this fork are under the GNU Lesser General Public License, version 2.1 or later, and carry no
+other condition. Other parts of the driver project are under the PolyForm Noncommercial License 1.0.0, which does not
+reach the files of this fork. The GitHub profile of the author, https://github.com/D-Ogi, answers a question about a
+paid license for those other parts. The project has no mail address.
+
 Required Notice: Unofficial community project, not affiliated with or endorsed by AMD, ASRock or Microsoft. Genuine releases are published only by D-Ogi, as source code with signed checksums (see SECURITY.md). Tester pre-releases are binary zips published by D-Ogi on the GitHub releases page of D-Ogi/amdgpu-wddm, with their SHA256 in the release notes and in manifest.json. A binary obtained anywhere else does not come from this project.

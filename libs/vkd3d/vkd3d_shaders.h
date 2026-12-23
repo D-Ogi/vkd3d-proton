@@ -15,7 +15,7 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
-/* Changes for Nagi (amdgpu-wddm), 2026-10-01 to 2026-12-21: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE. */
+/* Changes for Nagi (amdgpu-wddm), 2026-10-01 to 2026-12-13: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE. */
 
 #ifndef __VKD3D_SPV_SHADERS_H
 #define __VKD3D_SPV_SHADERS_H
