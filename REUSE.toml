@@ -1,0 +1,72 @@
+# REUSE 3.3. The files of this fork whose bytes must not change, and that therefore carry no
+# licence comment: generated shader byte arrays that a test compares, the submodule list and the
+# pull request template. Every other file of D-Ogi in this fork names its licence in its own first
+# lines, and a file whose format holds no comment names it in a `<name>.license` file beside it.
+#
+# tools/quality/licence_tags.py of https://github.com/D-Ogi/amdgpu-wddm reads this file. It never
+# changes a file that an entry here matches, and its gate fails when an entry matches no file.
+#
+# This file states the licence of the files of D-Ogi only. A file that D-Ogi did not change is not
+# listed, and keeps the terms that it states itself.
+
+version = 1
+SPDX-PackageName = "vkd3d-proton, the fork for Nagi (amdgpu-wddm)"
+SPDX-PackageSupplier = "D-Ogi <6542335+D-Ogi@users.noreply.github.com>"
+SPDX-PackageDownloadLocation = "https://github.com/D-Ogi/vkd3d-proton"
+
+# The pull request template, which holds the box about the contribution terms of D-Ogi.
+[[annotations]]
+path = [".github/pull_request_template.md"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 D-Ogi, and the authors that the Git history of vkd3d-proton names"
+SPDX-License-Identifier = "LGPL-2.1-or-later"
+
+# Compiled shader byte arrays, one for each HLSL file next to them, and the submodule list. A
+# shader compiler and Git write these files, and a test reads the array of each one.
+[[annotations]]
+path = [
+  ".gitmodules",
+  "tests/shaders/rt/headers/omm_rq_legacy.h",
+  "tests/shaders/rt/headers/ser_values.h",
+  "tests/shaders/tessellation/headers/nop_hs_null_dxil.h",
+  "tests/shaders/workgraph/headers/depth_limit_32.h",
+  "tests/shaders/workgraph/headers/depth_limit_33.h",
+  "tests/shaders/workgraph/headers/drain_dispatch.h",
+  "tests/shaders/workgraph/headers/empty_count64.h",
+  "tests/shaders/workgraph/headers/empty_entry.h",
+  "tests/shaders/workgraph/headers/level_count.h",
+  "tests/shaders/workgraph/headers/level_sinks.h",
+  "tests/shaders/workgraph/headers/lrat_order.h",
+  "tests/shaders/workgraph/headers/multi_input_count.h",
+  "tests/shaders/workgraph/headers/node_order.h",
+  "tests/shaders/workgraph/headers/output_bounds.h",
+  "tests/shaders/workgraph/headers/output_counts.h",
+  "tests/shaders/workgraph/headers/output_index_bounds.h",
+  "tests/shaders/workgraph/headers/output_zero_counts.h",
+  "tests/shaders/workgraph/headers/pool_charge.h",
+  "tests/shaders/workgraph/headers/pool_empty.h",
+  "tests/shaders/workgraph/headers/pool_retain.h",
+  "tests/shaders/workgraph/headers/pool_shared.h",
+  "tests/shaders/workgraph/headers/pool_shared_reader.h",
+  "tests/shaders/workgraph/headers/pool_straddle.h",
+  "tests/shaders/workgraph/headers/pool_wide_pair.h",
+  "tests/shaders/workgraph/headers/rw_entry_input.h",
+  "tests/shaders/workgraph/headers/scalar_self_recursion.h",
+  "tests/shaders/workgraph/headers/shared_divider.h",
+  "tests/shaders/workgraph/headers/sparse_self_recursion.h",
+  "tests/shaders/workgraph/headers/track_rw_entry.h",
+  "tests/shaders/workgraph/headers/two_entry.h",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 D-Ogi"
+SPDX-License-Identifier = "LGPL-2.1-or-later"
+
+# The same, for two generated arrays of upstream that this fork regenerated.
+[[annotations]]
+path = [
+  "tests/shaders/rt/headers/omm.h",
+  "tests/shaders/rt/headers/omm_rq.h",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 D-Ogi, and the authors that the Git history of vkd3d-proton names"
+SPDX-License-Identifier = "LGPL-2.1-or-later"

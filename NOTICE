@@ -1,0 +1,22 @@
+vkd3d-proton, the fork that holds the Direct3D 12 engine of Nagi (amdgpu-wddm)
+
+This product uses vkd3d-proton with changes for Nagi (amdgpu-wddm), https://github.com/D-Ogi/vkd3d-proton, under the GNU Lesser General Public License, version 2.1 or later.
+
+vkd3d-proton is under the GNU Lesser General Public License, version 2.1 or later. The changes of D-Ogi are under the
+same license, because the license of the original permits nothing else. LICENSE holds that text.
+
+A file of vkd3d-proton with changes of D-Ogi keeps the notice and the license of its author, with one line under them
+that names the changes and the dates of the first and of the last change, as point 2b of the GNU LGPL 2.1 asks. A file
+that D-Ogi added carries the copyright line of D-Ogi and one SPDX-License-Identifier: LGPL-2.1-or-later. A file whose
+format holds no comment, such as strict JSON, has that line in the file <name>.license beside it.
+
+Submodules of this repository, which carry their own licenses and notices:
+  khronos/SPIRV-Headers (https://github.com/KhronosGroup/SPIRV-Headers) at commit f88a2d766840fc825af1fc065977953ba1fa4a91
+  khronos/Vulkan-Headers (https://github.com/KhronosGroup/Vulkan-Headers) at commit ee2ec5fd83dafce291024683b50dc89219333076
+  subprojects/dxil-spirv (https://github.com/D-Ogi/dxil-spirv) at commit 8894a8c60440fcbd02c7ee313ba2cd3f230dc03b
+
+The LGPL gives you rights that no other license of this project takes away. You may replace
+amdgpu_wddm_vkd3d.dll with a changed version of this engine. The main repository of Nagi states the same permission
+for the files that load the engine.
+
+Required Notice: Unofficial community project, not affiliated with or endorsed by AMD, ASRock or Microsoft. Genuine releases are published only by D-Ogi, as source code with signed checksums (see SECURITY.md). Tester pre-releases are binary zips published by D-Ogi on the GitHub releases page of D-Ogi/amdgpu-wddm, with their SHA256 in the release notes and in manifest.json. A binary obtained anywhere else does not come from this project.

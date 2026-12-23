@@ -1,4 +1,8 @@
+<!-- Changes for Nagi (amdgpu-wddm), 2026-10-28 to 2026-12-23: Copyright (c) 2026 D-Ogi. GNU LGPL 2.1 or later, see NOTICE. -->
+
 > **amdgpu-wddm fork.** This branch, `amdgpu-wddm/main`, is the vkd3d-proton source of the Direct3D 12 engine `amdgpu_wddm_vkd3d.dll` (x64 and x86) in the amdgpu-wddm tester release 0.7.216.105-tester.33: commit [`d0f1fab2`](https://github.com/D-Ogi/vkd3d-proton/commit/d0f1fab2d7d2d5827f6b13db1f522e76b2aa80e6), plus this note. The driver project is https://github.com/D-Ogi/amdgpu-wddm. The other `amdgpu-wddm/*` branches hold work in progress and older release lines. The upstream project is https://github.com/HansKristian-Work/vkd3d-proton; its README follows unchanged.
+>
+> **License.** vkd3d-proton is under the GNU Lesser General Public License, version 2.1 or later ([LICENSE](LICENSE)), and the changes of D-Ogi are under the same license, because the license of the original permits nothing else. Each changed file says that D-Ogi changed it and in which year; the Git history of this fork has the date of each change. Files that D-Ogi added carry `SPDX-License-Identifier: LGPL-2.1-or-later`. The LGPL gives you rights that no license of the driver project takes away: you may replace `amdgpu_wddm_vkd3d.dll` with a changed version of this engine. [NOTICE](NOTICE) holds the complete statement.
 
 ---
 
