@@ -2585,6 +2585,9 @@ static ULONG STDMETHODCALLTYPE d3d12_resource_Release(d3d12_resource_iface *ifac
 
     if (!refcount)
     {
+        if (d3d12_resource_is_uav_primary_candidate(resource))
+            vkd3d_uav_primary_tracker_remove(&device->uav_primary_tracker, resource);
+
         d3d_destruction_notifier_notify(&resource->destruction_notifier);
         retain = (resource->flags & VKD3D_RESOURCE_RETAINED_GPU_REFERENCE) ||
                  VKD3D_CONFIG_FLAG_IS_SET(DEFER_RESOURCE_DESTRUCTION) ||
@@ -4163,6 +4166,9 @@ void d3d12_resource_decref_retained(struct d3d12_resource *resource)
 static void d3d12_resource_destroy(struct d3d12_resource *resource, struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+
+    if (d3d12_resource_is_uav_primary_candidate(resource))
+        vkd3d_uav_primary_tracker_remove(&device->uav_primary_tracker, resource);
 
     if (resource->flags & VKD3D_RESOURCE_RESERVED)
         d3d12_resource_wait_for_sparse_init(resource);

@@ -7778,6 +7778,41 @@ static void d3d12_command_list_add_transition(struct d3d12_command_list *list, s
     list->init_transitions[list->init_transitions_count++] = *transition;
 }
 
+static void d3d12_command_list_record_uav_primary_event(struct d3d12_command_list *list,
+        struct d3d12_resource *resource, bool in_uav, bool barrier_emitted)
+{
+    size_t i;
+
+    for (i = 0; i < list->uav_primary_events_count; i++)
+    {
+        if (list->uav_primary_events[i].resource == resource)
+        {
+            list->uav_primary_events[i].in_uav = in_uav;
+            list->uav_primary_events[i].barrier_emitted |= barrier_emitted;
+            return;
+        }
+    }
+
+    if (!vkd3d_array_reserve((void **)&list->uav_primary_events, &list->uav_primary_events_size,
+            list->uav_primary_events_count + 1, sizeof(*list->uav_primary_events)))
+    {
+        ERR("Failed to allocate UAV primary events.\n");
+        return;
+    }
+
+    list->uav_primary_events[list->uav_primary_events_count].resource = resource;
+    list->uav_primary_events[list->uav_primary_events_count].in_uav = in_uav;
+    list->uav_primary_events[list->uav_primary_events_count].barrier_emitted = barrier_emitted;
+    list->uav_primary_events_count++;
+}
+
+static bool d3d12_barrier_layout_is_uav(D3D12_BARRIER_LAYOUT layout)
+{
+    return layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS ||
+            layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS ||
+            layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS;
+}
+
 static void d3d12_command_list_track_resource_usage(struct d3d12_command_list *list,
         struct d3d12_resource *resource, bool perform_initial_transition)
 {
@@ -7899,6 +7934,7 @@ ULONG STDMETHODCALLTYPE d3d12_command_list_Release(d3d12_command_list_iface *ifa
         vkd3d_free(list->rtv_resolves);
         vkd3d_free(list->rtv_resolve_regions);
         vkd3d_free(list->init_transitions);
+        vkd3d_free(list->uav_primary_events);
         vkd3d_free(list->query_ranges.ranges);
         vkd3d_free(list->active_queries);
         vkd3d_free(list->active_query_segments);
@@ -8490,8 +8526,10 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
 #endif
 
     list->has_replaced_shaders = false;
+    list->has_shader_work = false;
 
     list->init_transitions_count = 0;
+    list->uav_primary_events_count = 0;
     list->query_ranges.count = 0;
     list->active_queries_count = 0;
     list->active_query_segments_count = 0;
@@ -11388,6 +11426,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced_one_view(d3d12_co
         return;
     }
 
+    list->has_shader_work = true;
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
     if (!list->predication.fallback_enabled)
@@ -11517,6 +11556,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced_one_view(d
         return;
     }
 
+    list->has_shader_work = true;
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
     d3d12_command_list_check_index_buffer_strip_cut_value(list);
@@ -11733,6 +11773,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_Dispatch(d3d12_command_list_ifa
         return;
     }
 
+    list->has_shader_work = true;
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
     if (!list->predication.fallback_enabled)
@@ -17410,6 +17451,9 @@ static void d3d12_command_list_process_aliasing_barrier(struct d3d12_command_lis
     /* Update staging copies of aliased images before the current barrier batch gets submitted. */
     d3d12_command_list_flush_subresource_updates(list);
 
+    if (before && d3d12_resource_is_uav_primary_candidate(before))
+        d3d12_command_list_record_uav_primary_event(list, before, false, false);
+
     d3d12_command_list_debug_mark_label(list, "Aliasing", 1.0f, 1.0f, 0.0f, 1.0f);
 }
 
@@ -17654,6 +17698,17 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                         d3d12_command_list_consume_clear_uav_barrier_batch(list, &batch, preserve_resource, &vk_transition);
 
                     d3d12_command_list_barrier_batch_add_layout_transition(list, &batch, &vk_transition);
+
+                    if (d3d12_resource_is_uav_primary_candidate(preserve_resource))
+                    {
+                        bool before_uav = transition->StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        bool after_uav = transition->StateAfter == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                        bool full_subresource = transition->Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+                        if (after_uav || before_uav || full_subresource)
+                            d3d12_command_list_record_uav_primary_event(list, preserve_resource,
+                                    after_uav, after_uav);
+                    }
                 }
                 else
                 {
@@ -17746,12 +17801,29 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                     uav_src_stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
                     uav_src_access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
                 }
-                d3d12_command_list_barrier_batch_add_resource_transition(list, &batch, preserve_resource,
-                        uav_src_stages, uav_src_access, uav_dst_stages, uav_dst_access);
+                if (d3d12_resource_is_uav_primary_candidate(preserve_resource))
+                {
+                    VkImageMemoryBarrier2 vk_uav_barrier;
 
-                /* FIXME: Emit a normal image barrier if preserve resource is not NULL?
-                 * Don't need to add more dstStages since it's already done by the commands above anyway. */
-                d3d12_command_list_consume_clear_uav_global_barrier(&list->cmd.clear_uav, &batch.vk_memory_barrier, 0);
+                    vk_image_memory_barrier_for_transition(&vk_uav_barrier,
+                            preserve_resource,
+                            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                            uav_src_stages, uav_src_access,
+                            uav_dst_stages, uav_dst_access, 0);
+                    d3d12_command_list_consume_clear_uav_barrier_batch(list, &batch, preserve_resource, &vk_uav_barrier);
+                    d3d12_command_list_barrier_batch_add_layout_transition(list, &batch, &vk_uav_barrier);
+                    d3d12_command_list_record_uav_primary_event(list, preserve_resource, true, true);
+                }
+                else
+                {
+                    d3d12_command_list_barrier_batch_add_resource_transition(list, &batch, preserve_resource,
+                            uav_src_stages, uav_src_access, uav_dst_stages, uav_dst_access);
+
+                    /* FIXME: Emit a normal image barrier if preserve resource is not NULL?
+                     * Don't need to add more dstStages since it's already done by the commands above anyway. */
+                    d3d12_command_list_consume_clear_uav_global_barrier(&list->cmd.clear_uav, &batch.vk_memory_barrier, 0);
+                }
                 list->cmd.clear_uav.has_visible_clear_stage = false;
 
                 VKD3D_BARRIER_STAT(list, uav);
@@ -17793,6 +17865,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
 static void STDMETHODCALLTYPE d3d12_command_list_ExecuteBundle(d3d12_command_list_iface *iface,
         ID3D12GraphicsCommandList *command_list)
 {
+    struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
     struct d3d12_bundle *bundle;
 
     TRACE("iface %p, command_list %p.\n", iface, command_list);
@@ -17803,6 +17876,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteBundle(d3d12_command_lis
         return;
     }
 
+    list->has_shader_work = true;
     d3d12_bundle_execute(bundle, iface);
 }
 
@@ -20980,6 +21054,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewUint(d3
     if (!resource_impl || !metadata.view)
         return;
 
+    if (d3d12_resource_is_texture(resource_impl))
+        list->has_shader_work = true;
+
     if (!vkd3d_clear_uav_info_from_metadata(&args, metadata.view))
         return;
 
@@ -21157,6 +21234,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_ClearUnorderedAccessViewFloat(d
 
     if (!resource_impl || !metadata.view)
         return;
+
+    if (d3d12_resource_is_texture(resource_impl))
+        list->has_shader_work = true;
 
     if (!vkd3d_clear_uav_info_from_metadata(&args, metadata.view))
         return;
@@ -23158,6 +23238,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
     struct d3d12_view_draw_scope scope;
     uint32_t view;
+
+    list->has_shader_work = true;
 
     if (impl_from_ID3D12CommandSignature(command_signature)->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE ||
             impl_from_ID3D12CommandSignature(command_signature)->pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING)
@@ -25694,6 +25776,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteMetaCommand(d3d12_comman
     TRACE("iface %p, meta_command %p, parameter_data %p, parameter_size %zu.\n",
             iface, meta_command, parameter_data, parameter_size);
 
+    list->has_shader_work = true;
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
     /* The only meta commands we understand are compute related, so this cannot possibly work. */
@@ -26608,6 +26691,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchRays(d3d12_command_list
         return;
     }
 
+    list->has_shader_work = true;
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
     raygen_table.deviceAddress = desc->RayGenerationShaderRecord.StartAddress;
@@ -26799,6 +26883,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchMesh_one_view(d3d12_com
         return;
     }
 
+    list->has_shader_work = true;
     list->cmd.estimated_cost += VKD3D_COMMAND_COST_HIGH;
 
     if (!list->predication.fallback_enabled)
@@ -27533,6 +27618,19 @@ static void d3d12_command_list_process_enhanced_barrier_texture(struct d3d12_com
 
     d3d12_command_list_barrier_batch_add_layout_transition(list, batch, &vk_transition);
 
+    if (d3d12_resource_is_uav_primary_candidate(resource))
+    {
+        bool in_uav = d3d12_barrier_layout_is_uav(barrier->LayoutAfter);
+        bool before_uav = d3d12_barrier_layout_is_uav(barrier->LayoutBefore) ||
+                ((barrier->AccessBefore & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS) != 0);
+        bool barrier_emitted = ((barrier->AccessAfter & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS) != 0) &&
+                vk_transition.newLayout == VK_IMAGE_LAYOUT_GENERAL;
+        bool full_subresource = d3d12_barrier_subresource_range_covers_resource(resource, &barrier->Subresources);
+
+        if (in_uav || before_uav || full_subresource || barrier_emitted)
+            d3d12_command_list_record_uav_primary_event(list, resource, in_uav, barrier_emitted);
+    }
+
     discarding_transition = vk_transition.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
             vk_transition.newLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
             d3d12_barrier_subresource_range_covers_resource(resource, &barrier->Subresources);
@@ -27746,6 +27844,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_DispatchGraph(
      * that is deferred while a render pass resume is still possible, so that the graph is predicated. */
     d3d12_command_list_check_render_pass_validation(list, NULL, true);
     d3d12_command_list_flush_dgc_batch(list);
+    list->has_shader_work = true;
     d3d12_command_list_workgraph_dispatch(list, desc);
 }
 
@@ -29103,6 +29202,76 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
         sub.execute.transition_count = 0;
     }
 
+    {
+        size_t total_uav_events = 0;
+        bool has_shader_work = false;
+
+        for (i = 0; i < command_list_count; ++i)
+        {
+            cmd_list = unsafe_impl_from_ID3D12CommandList(command_lists[i]);
+            has_shader_work |= cmd_list->has_shader_work;
+            total_uav_events += cmd_list->uav_primary_events_count;
+        }
+
+        sub.execute.has_shader_work = has_shader_work;
+        if (total_uav_events)
+        {
+            struct vkd3d_uav_primary_event *dst_events = sub.execute.inline_uav_primary_events;
+            struct vkd3d_uav_primary_event *heap_events = NULL;
+            size_t dst_cap = ARRAY_SIZE(sub.execute.inline_uav_primary_events);
+            size_t dst_count = 0;
+            bool oom = false;
+            size_t j, k;
+
+            for (i = 0; i < command_list_count; ++i)
+            {
+                cmd_list = unsafe_impl_from_ID3D12CommandList(command_lists[i]);
+                for (j = 0; j < cmd_list->uav_primary_events_count; ++j)
+                {
+                    const struct vkd3d_uav_primary_event *src = &cmd_list->uav_primary_events[j];
+                    for (k = 0; k < dst_count; ++k)
+                    {
+                        if (dst_events[k].resource == src->resource)
+                        {
+                            dst_events[k].in_uav = src->in_uav;
+                            dst_events[k].barrier_emitted |= src->barrier_emitted;
+                            break;
+                        }
+                    }
+                    if (k == dst_count)
+                    {
+                        if (dst_count == dst_cap)
+                        {
+                            size_t new_cap = max(total_uav_events, dst_cap * 2);
+                            struct vkd3d_uav_primary_event *grown = vkd3d_malloc(new_cap * sizeof(*grown));
+                            if (!grown)
+                            {
+                                if (!oom)
+                                {
+                                    ERR("Failed to allocate UAV primary events array.\n");
+                                    oom = true;
+                                }
+                                if (!src->in_uav)
+                                    vkd3d_uav_primary_tracker_remove(&command_queue->device->uav_primary_tracker,
+                                            src->resource);
+                                continue;
+                            }
+                            memcpy(grown, dst_events, dst_count * sizeof(*grown));
+                            vkd3d_free(heap_events);
+                            heap_events = grown;
+                            dst_events = grown;
+                            dst_cap = new_cap;
+                        }
+                        d3d12_resource_incref(src->resource);
+                        dst_events[dst_count++] = *src;
+                    }
+                }
+            }
+            sub.execute.uav_primary_events = heap_events;
+            sub.execute.uav_primary_events_count = dst_count;
+        }
+    }
+
     assert(cmd_submit_count == num_command_buffers);
 
     sub.type = VKD3D_SUBMISSION_EXECUTE;
@@ -29984,7 +30153,10 @@ static void d3d12_command_queue_defer_release_resource(struct d3d12_command_queu
     release_info->resource = resource;
 
     if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, NULL)))
+    {
         ERR("Failed to enqueue timeline semaphore, hr #%x.\n", (int)hr);
+        d3d12_resource_decref(resource);
+    }
 }
 
 #define VKD3D_COMMAND_QUEUE_NUM_TRANSITION_BUFFERS 16
@@ -30274,6 +30446,320 @@ static void d3d12_command_queue_transition_pool_build(struct d3d12_command_queue
     *timeline_value = pool->timeline_value;
 }
 
+int vkd3d_uav_primary_tracker_init(struct vkd3d_uav_primary_tracker *tracker)
+{
+    int rc;
+
+    memset(tracker, 0, sizeof(*tracker));
+    if ((rc = pthread_mutex_init(&tracker->mutex, NULL)))
+        return rc;
+    if ((rc = pthread_cond_init(&tracker->snapshot_cond, NULL)))
+    {
+        pthread_mutex_destroy(&tracker->mutex);
+        return rc;
+    }
+    return 0;
+}
+
+void vkd3d_uav_primary_tracker_cleanup(struct vkd3d_uav_primary_tracker *tracker)
+{
+    vkd3d_free(tracker->entries);
+    tracker->entries = NULL;
+    tracker->entry_count = 0;
+    tracker->entry_size = 0;
+    vkd3d_atomic_uint32_store_explicit(&tracker->active_count, 0, vkd3d_memory_order_release);
+    vkd3d_atomic_uint32_store_explicit(&tracker->active_snapshots, 0, vkd3d_memory_order_release);
+    pthread_cond_destroy(&tracker->snapshot_cond);
+    pthread_mutex_destroy(&tracker->mutex);
+}
+
+void vkd3d_uav_primary_tracker_remove(struct vkd3d_uav_primary_tracker *tracker,
+        const struct d3d12_resource *resource)
+{
+    size_t i;
+
+    if (!vkd3d_atomic_uint32_load_explicit(&tracker->active_count, vkd3d_memory_order_acquire) &&
+            !vkd3d_atomic_uint32_load_explicit(&tracker->active_snapshots, vkd3d_memory_order_acquire))
+        return;
+
+    pthread_mutex_lock(&tracker->mutex);
+    for (i = 0; i < tracker->entry_count; i++)
+    {
+        if (tracker->entries[i].resource == resource)
+        {
+            tracker->entries[i] = tracker->entries[--tracker->entry_count];
+            vkd3d_atomic_uint32_store_explicit(&tracker->active_count,
+                    (uint32_t)tracker->entry_count, vkd3d_memory_order_release);
+            break;
+        }
+    }
+    while (tracker->active_snapshots > 0)
+        pthread_cond_wait(&tracker->snapshot_cond, &tracker->mutex);
+    pthread_mutex_unlock(&tracker->mutex);
+}
+
+static void vkd3d_uav_primary_tracker_end_snapshot(struct vkd3d_uav_primary_tracker *tracker)
+{
+    uint32_t remaining;
+
+    pthread_mutex_lock(&tracker->mutex);
+    assert(tracker->active_snapshots > 0);
+    remaining = tracker->active_snapshots - 1;
+    vkd3d_atomic_uint32_store_explicit(&tracker->active_snapshots, remaining, vkd3d_memory_order_release);
+    if (remaining == 0)
+        pthread_cond_broadcast(&tracker->snapshot_cond);
+    pthread_mutex_unlock(&tracker->mutex);
+}
+
+static bool d3d12_command_queue_event_emitted_barrier(
+        const struct vkd3d_uav_primary_event *events, size_t event_count,
+        const struct d3d12_resource *resource)
+{
+    size_t i;
+
+    for (i = 0; i < event_count; i++)
+    {
+        if (events[i].resource == resource)
+            return events[i].barrier_emitted;
+    }
+    return false;
+}
+
+static size_t vkd3d_uav_primary_tracker_snapshot(struct vkd3d_uav_primary_tracker *tracker,
+        const struct vkd3d_uav_primary_event *events, size_t event_count,
+        struct vkd3d_uav_primary_entry *stack_entries, size_t stack_cap,
+        struct vkd3d_uav_primary_entry **out_entries, bool *out_borrowed_snapshot)
+{
+    struct vkd3d_uav_primary_entry *dst = stack_entries;
+    bool borrowed_snapshot = false;
+    size_t dst_cap = stack_cap;
+    size_t dst_count = 0;
+    size_t i;
+
+    *out_entries = stack_entries;
+    *out_borrowed_snapshot = false;
+
+    if (!vkd3d_atomic_uint32_load_explicit(&tracker->active_count, vkd3d_memory_order_acquire))
+        return 0;
+
+    pthread_mutex_lock(&tracker->mutex);
+    for (i = 0; i < tracker->entry_count; i++)
+    {
+        const struct vkd3d_uav_primary_entry *entry = &tracker->entries[i];
+        bool is_borrowed;
+
+        if (d3d12_command_queue_event_emitted_barrier(events, event_count, entry->resource))
+            continue;
+
+        if (dst_count == dst_cap)
+        {
+            size_t new_cap = dst_cap ? dst_cap * 2 : 16;
+            struct vkd3d_uav_primary_entry *heap_dst = vkd3d_malloc(new_cap * sizeof(*heap_dst));
+            if (!heap_dst)
+            {
+                ERR("Failed to allocate UAV primary snapshot.\n");
+                break;
+            }
+            memcpy(heap_dst, dst, dst_count * sizeof(*heap_dst));
+            if (dst != stack_entries)
+                vkd3d_free(dst);
+            dst = heap_dst;
+            dst_cap = new_cap;
+            *out_entries = dst;
+        }
+
+        is_borrowed = entry->resource->heap && d3d12_heap_is_borrowed(entry->resource->heap);
+        if (is_borrowed)
+        {
+            if (!vkd3d_atomic_uint32_load_explicit((uint32_t *)&entry->resource->refcount,
+                    vkd3d_memory_order_acquire))
+                continue;
+            borrowed_snapshot = true;
+            dst[dst_count] = *entry;
+            dst[dst_count].pinned = false;
+            dst_count++;
+        }
+        else
+        {
+            if (!d3d12_resource_try_incref(entry->resource))
+                continue;
+            dst[dst_count] = *entry;
+            dst[dst_count].pinned = true;
+            dst_count++;
+        }
+    }
+    if (borrowed_snapshot)
+    {
+        vkd3d_atomic_uint32_store_explicit(&tracker->active_snapshots,
+                tracker->active_snapshots + 1, vkd3d_memory_order_release);
+        *out_borrowed_snapshot = true;
+    }
+    pthread_mutex_unlock(&tracker->mutex);
+
+    return dst_count;
+}
+
+static void vkd3d_uav_primary_tracker_apply_events(struct vkd3d_uav_primary_tracker *tracker,
+        const struct vkd3d_uav_primary_event *events, size_t event_count)
+{
+    size_t i, j;
+
+    if (!event_count)
+        return;
+
+    if (!vkd3d_atomic_uint32_load_explicit(&tracker->active_count, vkd3d_memory_order_acquire))
+    {
+        bool any_in_uav = false;
+        for (i = 0; i < event_count; i++)
+        {
+            if (events[i].in_uav)
+            {
+                any_in_uav = true;
+                break;
+            }
+        }
+        if (!any_in_uav)
+            return;
+    }
+
+    pthread_mutex_lock(&tracker->mutex);
+    for (i = 0; i < event_count; i++)
+    {
+        struct d3d12_resource *resource = events[i].resource;
+
+        if (events[i].in_uav &&
+                vkd3d_atomic_uint32_load_explicit((uint32_t *)&resource->refcount,
+                        vkd3d_memory_order_acquire) != 0)
+        {
+            VkImageAspectFlags aspect_mask = resource->format
+                    ? vkd3d_format_get_vk_image_aspect_mask(resource->format)
+                    : VK_IMAGE_ASPECT_COLOR_BIT;
+            if (!aspect_mask)
+                aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+
+            for (j = 0; j < tracker->entry_count; j++)
+            {
+                if (tracker->entries[j].resource == resource)
+                {
+                    tracker->entries[j].vk_image = resource->res.vk_image;
+                    tracker->entries[j].aspect_mask = aspect_mask;
+                    break;
+                }
+            }
+            if (j == tracker->entry_count)
+            {
+                if (vkd3d_array_reserve((void **)&tracker->entries, &tracker->entry_size,
+                        tracker->entry_count + 1, sizeof(*tracker->entries)))
+                {
+                    tracker->entries[tracker->entry_count].resource = resource;
+                    tracker->entries[tracker->entry_count].vk_image = resource->res.vk_image;
+                    tracker->entries[tracker->entry_count].aspect_mask = aspect_mask;
+                    tracker->entries[tracker->entry_count].pinned = false;
+                    tracker->entry_count++;
+                }
+                else
+                {
+                    ERR("Failed to allocate UAV primary tracker entry.\n");
+                }
+            }
+        }
+        else
+        {
+            for (j = 0; j < tracker->entry_count; j++)
+            {
+                if (tracker->entries[j].resource == resource)
+                {
+                    tracker->entries[j] = tracker->entries[--tracker->entry_count];
+                    break;
+                }
+            }
+        }
+    }
+    vkd3d_atomic_uint32_store_explicit(&tracker->active_count,
+            (uint32_t)tracker->entry_count, vkd3d_memory_order_release);
+    pthread_mutex_unlock(&tracker->mutex);
+}
+
+static void d3d12_command_queue_transition_pool_build_uav_primary(
+        struct d3d12_command_queue_transition_pool *pool,
+        struct d3d12_device *device, VkQueueFlags queue_flags,
+        const struct vkd3d_uav_primary_entry *entries, size_t count,
+        VkCommandBuffer *vk_cmd_buffer, uint64_t *timeline_value)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkPipelineStageFlags2 dst_stage = (queue_flags & VK_QUEUE_COMPUTE_BIT)
+            ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkCommandBufferBeginInfo begin_info;
+    unsigned int command_index;
+    VkDependencyInfo dep_info;
+    VkCommandBuffer cmd;
+    size_t i;
+
+    *vk_cmd_buffer = VK_NULL_HANDLE;
+    if (!count)
+        return;
+
+    if (!vkd3d_array_reserve((void **)&pool->barriers, &pool->barriers_size,
+            count, sizeof(*pool->barriers)))
+    {
+        ERR("Failed to allocate UAV primary barriers.\n");
+        return;
+    }
+
+    for (i = 0; i < count; i++)
+    {
+        VkImageMemoryBarrier2 *barrier = &pool->barriers[i];
+
+        memset(barrier, 0, sizeof(*barrier));
+        barrier->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        barrier->srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        barrier->srcAccessMask = VK_ACCESS_2_NONE;
+        barrier->dstStageMask = dst_stage;
+        barrier->dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        barrier->oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier->newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        barrier->srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier->dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier->image = entries[i].vk_image;
+        barrier->subresourceRange.aspectMask = entries[i].aspect_mask;
+        barrier->subresourceRange.baseMipLevel = 0;
+        barrier->subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+        barrier->subresourceRange.baseArrayLayer = 0;
+        barrier->subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+    }
+
+    pool->timeline_value++;
+    command_index = pool->timeline_value % VKD3D_COMMAND_QUEUE_NUM_TRANSITION_BUFFERS;
+    cmd = pool->cmd[command_index];
+
+    if (pool->timeline_value > VKD3D_COMMAND_QUEUE_NUM_TRANSITION_BUFFERS &&
+            !d3d12_command_queue_transition_pool_wait(pool, device,
+                    pool->timeline_value - VKD3D_COMMAND_QUEUE_NUM_TRANSITION_BUFFERS) &&
+            device->inline_queues)
+    {
+        pool->timeline_value--;
+        return;
+    }
+
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.pNext = NULL;
+    begin_info.pInheritanceInfo = NULL;
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CALL(vkResetCommandBuffer(cmd, 0));
+    VK_CALL(vkBeginCommandBuffer(cmd, &begin_info));
+
+    memset(&dep_info, 0, sizeof(dep_info));
+    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep_info.imageMemoryBarrierCount = (uint32_t)count;
+    dep_info.pImageMemoryBarriers = pool->barriers;
+    VK_CALL(vkCmdPipelineBarrier2(cmd, &dep_info));
+    VK_CALL(vkEndCommandBuffer(cmd));
+
+    *vk_cmd_buffer = cmd;
+    *timeline_value = pool->timeline_value;
+}
+
 static VkResult d3d12_command_queue_submit_split_locked(struct d3d12_device *device,
         VkQueue vk_queue, uint32_t num_submits, const VkSubmitInfo2 *submits)
 {
@@ -30415,7 +30901,10 @@ unlock:
 static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queue,
         const struct d3d12_command_queue_submission_execute *exec,
         VkCommandBufferSubmitInfo *transition_cmd,
-        const VkSemaphoreSubmitInfo *transition_semaphore)
+        const VkSemaphoreSubmitInfo *transition_semaphore,
+        const VkCommandBufferSubmitInfo *uav_primary_cmd,
+        const VkSemaphoreSubmitInfo *uav_primary_semaphore,
+        bool *uav_primary_signaled_out)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &command_queue->device->vk_procs;
     struct vkd3d_queue *vkd3d_queue = command_queue->vkd3d_queue;
@@ -30425,7 +30914,9 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     struct bc250_submit_markers_info markers_copy;
     VkSemaphoreSubmitInfo transition_wait_semaphore_info;
     struct dxgi_vk_swap_chain *low_latency_swapchain;
-    VkSemaphoreSubmitInfo signal_semaphore_infos[2];
+    VkCommandBufferSubmitInfo uav_stack_cmds[17];
+    VkCommandBufferSubmitInfo *uav_heap_cmds = NULL;
+    VkSemaphoreSubmitInfo signal_semaphore_infos[3];
     VkSemaphoreSubmitInfo *binary_semaphore_info;
     bool stagger_submissions, is_first, is_last;
     VkSemaphoreSubmitInfo wait_semaphore_info;
@@ -30435,6 +30926,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     static uint32_t r1_refusal_count = 0;
     bool need_fallback_wait_semaphore;
     VKD3D_UNUSED bool debug_capture;
+    bool prepend_uav_primary;
     bool serialize_transition;
     uint32_t num_submits;
     VkQueue vk_queue;
@@ -30446,8 +30938,14 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     TRACE("queue %p, command_list_count %u, command_lists %p.\n",
           command_queue, exec->cmd_count, exec->cmd);
 
+    if (uav_primary_signaled_out)
+        *uav_primary_signaled_out = false;
+
     active_markers = exec->markers;
     stagger_submissions = d3d12_command_queue_needs_staggered_submissions(command_queue);
+    prepend_uav_primary = uav_primary_cmd && uav_primary_cmd->commandBuffer != VK_NULL_HANDLE;
+    if (prepend_uav_primary || (exec->has_shader_work && exec->uav_primary_events_count > 0))
+        stagger_submissions = false;
 
     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
     {
@@ -30559,6 +31057,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
     while (cmd_index < exec->cmd_count)
     {
         uint64_t next_timeline_value = vkd3d_queue->submission_timeline_count + 1;
+        bool submitted_uav_primary_this_iter = false;
         fallback = serialize_transition;
 
         memset(signal_semaphore_infos, 0, sizeof(signal_semaphore_infos));
@@ -30621,6 +31120,31 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
         /* Clear out any shenanigans we added due to fallback submit. */
         for (i = 0; i < cmd_count; i++)
             exec->cmd[cmd_index + i].deviceMask = 0;
+
+        if (prepend_uav_primary && !serialize_transition && !fallback)
+        {
+            VkCommandBufferSubmitInfo *merged_cmds = uav_stack_cmds;
+
+            if (cmd_count + 1 > ARRAY_SIZE(uav_stack_cmds))
+            {
+                uav_heap_cmds = vkd3d_malloc((cmd_count + 1) * sizeof(*uav_heap_cmds));
+                merged_cmds = uav_heap_cmds;
+            }
+            if (merged_cmds)
+            {
+                merged_cmds[0] = *uav_primary_cmd;
+                memcpy(&merged_cmds[1], &exec->cmd[cmd_index], cmd_count * sizeof(*merged_cmds));
+                submit->commandBufferInfoCount = cmd_count + 1;
+                submit->pCommandBufferInfos = merged_cmds;
+                signal_semaphore_infos[submit->signalSemaphoreInfoCount++] = *uav_primary_semaphore;
+                submitted_uav_primary_this_iter = true;
+            }
+            else
+            {
+                ERR("Failed to allocate command buffer array for UAV primary barrier.\n");
+            }
+            prepend_uav_primary = false;
+        }
 
         if (transition_cmd->commandBuffer && is_first)
         {
@@ -30707,6 +31231,9 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
             ERR("Failed to submit queue(s), vr %d.\n", vr);
         }
 
+        vkd3d_free(uav_heap_cmds);
+        uav_heap_cmds = NULL;
+
         if (is_first)
             d3d12_command_queue_finalize_waits(command_queue, vr);
 
@@ -30722,6 +31249,8 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
 
         /* Commit the queue's monotonic timeline counter only after the GPU submission succeeded. */
         vkd3d_queue->submission_timeline_count = next_timeline_value;
+        if (submitted_uav_primary_this_iter && uav_primary_signaled_out)
+            *uav_primary_signaled_out = true;
 
         /* If serializing binary semaphore is not used, the serializing command buffer is always executed on the expected
          * queue at the end. If it is used, the last fallback queue submission signals the binary semaphore,
@@ -31416,8 +31945,18 @@ static bool d3d12_command_queue_exec_submit_needs_fallback_queue(
 static void d3d12_command_queue_process_execute(struct d3d12_command_queue *queue,
         struct d3d12_command_queue_transition_pool *pool, struct d3d12_command_queue_submission_execute *execute)
 {
+    const struct vkd3d_uav_primary_event *uav_events = execute->uav_primary_events
+            ? execute->uav_primary_events : execute->inline_uav_primary_events;
+    struct vkd3d_uav_primary_entry uav_stack_entries[16];
+    struct vkd3d_uav_primary_entry *uav_entries = uav_stack_entries;
+    VkSemaphoreSubmitInfo uav_primary_semaphore;
+    VkCommandBufferSubmitInfo uav_primary_cmd;
     VkSemaphoreSubmitInfo transition_semaphore;
     VkCommandBufferSubmitInfo transition_cmd;
+    bool borrowed_snapshot = false;
+    bool uav_primary_signaled = false;
+    size_t uav_entry_count = 0;
+    size_t k;
     VKD3D_UNUSED unsigned int i;
 
     memset(&transition_cmd, 0, sizeof(transition_cmd));
@@ -31427,6 +31966,14 @@ static void d3d12_command_queue_process_execute(struct d3d12_command_queue *queu
     transition_semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     transition_semaphore.semaphore = pool->timeline;
     transition_semaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+    memset(&uav_primary_cmd, 0, sizeof(uav_primary_cmd));
+    uav_primary_cmd.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+
+    memset(&uav_primary_semaphore, 0, sizeof(uav_primary_semaphore));
+    uav_primary_semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    uav_primary_semaphore.semaphore = pool->timeline;
+    uav_primary_semaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
     if (d3d12_command_queue_exec_submit_needs_fallback_queue(queue, execute))
         transition_cmd.deviceMask = VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE;
@@ -31438,7 +31985,55 @@ static void d3d12_command_queue_process_execute(struct d3d12_command_queue *queu
             &transition_cmd.commandBuffer,
             &transition_semaphore.value);
 
-    d3d12_command_queue_execute(queue, execute, &transition_cmd, &transition_semaphore);
+    if (queue->desc.Type != D3D12_COMMAND_LIST_TYPE_COPY &&
+            (queue->vkd3d_queue->vk_queue_flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) &&
+            execute->has_shader_work && execute->cmd_count > 0 &&
+            vkd3d_atomic_uint32_load_explicit(&queue->device->uav_primary_tracker.active_count,
+                    vkd3d_memory_order_acquire) > 0)
+    {
+        uav_entry_count = vkd3d_uav_primary_tracker_snapshot(&queue->device->uav_primary_tracker,
+                uav_events, execute->uav_primary_events_count,
+                uav_stack_entries, ARRAY_SIZE(uav_stack_entries), &uav_entries, &borrowed_snapshot);
+        if (uav_entry_count)
+        {
+            d3d12_command_queue_transition_pool_build_uav_primary(pool, queue->device,
+                    queue->vkd3d_queue->vk_queue_flags, uav_entries, uav_entry_count,
+                    &uav_primary_cmd.commandBuffer, &uav_primary_semaphore.value);
+        }
+    }
+
+    d3d12_command_queue_execute(queue, execute, &transition_cmd, &transition_semaphore,
+            &uav_primary_cmd, &uav_primary_semaphore, &uav_primary_signaled);
+
+    if (uav_primary_cmd.commandBuffer != VK_NULL_HANDLE && !uav_primary_signaled)
+    {
+        assert(pool->timeline_value == uav_primary_semaphore.value);
+        pool->timeline_value--;
+    }
+
+    if (borrowed_snapshot)
+        vkd3d_uav_primary_tracker_end_snapshot(&queue->device->uav_primary_tracker);
+
+    for (k = 0; k < uav_entry_count; k++)
+    {
+        if (!uav_entries[k].pinned)
+            continue;
+        if (uav_primary_signaled)
+            d3d12_command_queue_defer_release_resource(queue, uav_entries[k].resource);
+        else
+            d3d12_resource_decref(uav_entries[k].resource);
+    }
+    if (uav_entries != uav_stack_entries)
+        vkd3d_free(uav_entries);
+
+    if (execute->uav_primary_events_count)
+    {
+        vkd3d_uav_primary_tracker_apply_events(&queue->device->uav_primary_tracker,
+                uav_events, execute->uav_primary_events_count);
+        for (k = 0; k < execute->uav_primary_events_count; k++)
+            d3d12_resource_decref(uav_events[k].resource);
+        vkd3d_free(execute->uav_primary_events);
+    }
 
     /* command_queue_execute takes ownership of the
      * outstanding_submission_counters and queue_timeline_indices allocations.
@@ -33234,6 +33829,7 @@ HRESULT vkd3d_command_list_execute_bundle_with_timestamps(ID3D12GraphicsCommandL
     parent->bundle_timestamp_heap = heap;
     parent->bundle_timestamp_base_slot = base_slot;
 
+    parent->has_shader_work = true;
     d3d12_bundle_execute(bundle, &parent->ID3D12GraphicsCommandList_iface);
 
     parent->bundle_timestamp_heap = prev_heap;

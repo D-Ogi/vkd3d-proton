@@ -4270,6 +4270,7 @@ static void d3d12_device_destroy(struct d3d12_device *device)
     VK_CALL(vkDestroyDevice(device->vk_device, NULL));
     rwlock_destroy(&device->fragment_output_lock);
     rwlock_destroy(&device->vertex_input_lock);
+    vkd3d_uav_primary_tracker_cleanup(&device->uav_primary_tracker);
     pthread_mutex_destroy(&device->mutex);
     if (device->inline_queues)
     {
@@ -11434,6 +11435,13 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
         goto out_free_inline_mutex;
     }
 
+    if ((rc = vkd3d_uav_primary_tracker_init(&device->uav_primary_tracker)))
+    {
+        ERR("Failed to initialize UAV primary tracker, error %d.\n", rc);
+        hr = hresult_from_errno(rc);
+        goto out_free_mutex;
+    }
+
     spinlock_init(&device->low_latency_swapchain_spinlock);
 
     device->ID3D12DeviceExt_iface.lpVtbl = &d3d12_device_vkd3d_ext_vtbl;
@@ -11445,7 +11453,7 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     if ((rc = rwlock_init(&device->vertex_input_lock)))
     {
         hr = hresult_from_errno(rc);
-        goto out_free_mutex;
+        goto out_free_uav_primary_tracker;
     }
 
     if ((rc = rwlock_init(&device->fragment_output_lock)))
@@ -11679,6 +11687,8 @@ out_free_fragment_output_lock:
     rwlock_destroy(&device->fragment_output_lock);
 out_free_vertex_input_lock:
     rwlock_destroy(&device->vertex_input_lock);
+out_free_uav_primary_tracker:
+    vkd3d_uav_primary_tracker_cleanup(&device->uav_primary_tracker);
 out_free_mutex:
     pthread_mutex_destroy(&device->mutex);
 out_free_inline_mutex:

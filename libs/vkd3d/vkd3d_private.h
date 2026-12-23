@@ -1313,6 +1313,16 @@ static inline bool d3d12_resource_is_texture(const struct d3d12_resource *resour
     return resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
 }
 
+static inline bool d3d12_resource_is_uav_primary_candidate(const struct d3d12_resource *resource)
+{
+    if (!resource || !d3d12_resource_is_texture(resource))
+        return false;
+    if (!(resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        return false;
+    return (resource->flags & (VKD3D_RESOURCE_EXTERNAL | VKD3D_RESOURCE_LINEAR_IMAGE)) ||
+            (resource->heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY);
+}
+
 static inline VkImageLayout d3d12_resource_pick_layout(const struct d3d12_resource *resource, VkImageLayout layout)
 {
     return resource->flags & VKD3D_RESOURCE_GENERAL_LAYOUT ?
@@ -1321,6 +1331,53 @@ static inline VkImageLayout d3d12_resource_pick_layout(const struct d3d12_resour
 
 ULONG d3d12_resource_incref(struct d3d12_resource *resource);
 ULONG d3d12_resource_decref(struct d3d12_resource *resource);
+
+static inline bool d3d12_resource_try_incref(struct d3d12_resource *resource)
+{
+    uint32_t cur = vkd3d_atomic_uint32_load_explicit(
+            (uint32_t *)&resource->internal_refcount, vkd3d_memory_order_relaxed);
+    while (cur != 0)
+    {
+        uint32_t prev = vkd3d_atomic_uint32_compare_exchange(
+                (uint32_t *)&resource->internal_refcount, cur, cur + 1,
+                vkd3d_memory_order_acquire, vkd3d_memory_order_relaxed);
+        if (prev == cur)
+            return true;
+        cur = prev;
+    }
+    return false;
+}
+
+struct vkd3d_uav_primary_entry
+{
+    struct d3d12_resource *resource;
+    VkImage vk_image;
+    VkImageAspectFlags aspect_mask;
+    bool pinned;
+};
+
+struct vkd3d_uav_primary_tracker
+{
+    pthread_mutex_t mutex;
+    pthread_cond_t snapshot_cond;
+    struct vkd3d_uav_primary_entry *entries;
+    size_t entry_count;
+    size_t entry_size;
+    uint32_t active_count;
+    uint32_t active_snapshots;
+};
+
+struct vkd3d_uav_primary_event
+{
+    struct d3d12_resource *resource;
+    bool in_uav;
+    bool barrier_emitted;
+};
+
+int vkd3d_uav_primary_tracker_init(struct vkd3d_uav_primary_tracker *tracker);
+void vkd3d_uav_primary_tracker_cleanup(struct vkd3d_uav_primary_tracker *tracker);
+void vkd3d_uav_primary_tracker_remove(struct vkd3d_uav_primary_tracker *tracker,
+        const struct d3d12_resource *resource);
 
 HRESULT d3d12_resource_validate_heap_properties(const D3D12_RESOURCE_DESC1 *desc,
         const D3D12_HEAP_PROPERTIES *heap_properties, D3D12_RESOURCE_STATES initial_state);
@@ -4189,6 +4246,7 @@ struct d3d12_command_list
     bool is_out_of_memory;
     bool debug_capture;
     bool has_replaced_shaders;
+    bool has_shader_work;
 
     struct vkd3d_index_buffer index_buffer;
     struct vkd3d_dgc_batch dgc_batch;
@@ -4267,6 +4325,10 @@ struct d3d12_command_list
     struct vkd3d_initial_transition *init_transitions;
     size_t init_transitions_size;
     size_t init_transitions_count;
+
+    struct vkd3d_uav_primary_event *uav_primary_events;
+    size_t uav_primary_events_count;
+    size_t uav_primary_events_size;
 
     struct vkd3d_query_ranges query_ranges;
 
@@ -4624,6 +4686,7 @@ struct d3d12_command_queue_submission_signal
 };
 
 #define VKD3D_SUBMISSION_INLINE_ALLOCATORS 3u
+#define VKD3D_SUBMISSION_INLINE_UAV_PRIMARY_EVENTS 4u
 
 struct d3d12_command_queue_submission_execute
 {
@@ -4637,6 +4700,11 @@ struct d3d12_command_queue_submission_execute
 
     struct vkd3d_initial_transition *transitions;
     size_t transition_count;
+
+    struct vkd3d_uav_primary_event *uav_primary_events;
+    struct vkd3d_uav_primary_event inline_uav_primary_events[VKD3D_SUBMISSION_INLINE_UAV_PRIMARY_EVENTS];
+    size_t uav_primary_events_count;
+    bool has_shader_work;
 
 #ifdef VKD3D_ENABLE_BREADCRUMBS
     /* Replays commands in submission order for heavy debug. */
@@ -7272,6 +7340,7 @@ struct d3d12_device
 
     struct vkd3d_device_swapchain_info swapchain_info;
     struct vkd3d_device_frame_markers frame_markers;
+    struct vkd3d_uav_primary_tracker uav_primary_tracker;
 
     struct
     {
