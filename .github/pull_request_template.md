@@ -1,6 +1,8 @@
 ### By opening this pull request, I confirm that:
 - [ ] I have not copy-pasted an LLM-generated response into the description.
 - [ ] I am able to explain and understand the code I have submitted.
+<!-- Copyright (c) 2026 D-Ogi -->
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 ## License of this contribution
 
 - [ ] I accept the contribution terms of this project: D-Ogi may use, change, distribute and
