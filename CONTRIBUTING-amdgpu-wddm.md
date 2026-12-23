@@ -1,4 +1,5 @@
-<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+<!-- Copyright (c) 2026 D-Ogi -->
+<!-- SPDX-License-Identifier: LGPL-2.1-or-later -->
 # Contributing to the Nagi (amdgpu-wddm) parts of this repository
 
 This file is about the parts of this repository that name Nagi (amdgpu-wddm) or D-Ogi as the author.
