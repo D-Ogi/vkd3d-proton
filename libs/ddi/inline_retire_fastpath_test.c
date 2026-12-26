@@ -501,12 +501,45 @@ static struct
 {
     unsigned int submit_calls;
     uint32_t last_cmd_count;
+    uint32_t last_wait_sem_count;
+    uint32_t last_signal_sem_count;
+    VkCommandBuffer last_cmd_buffers[8];
     VkResult submit_result;
     uint64_t last_signal_value;
     unsigned int bind_calls;
     unsigned int unbind_calls;
+    unsigned int barrier_record_calls;
+    VkCommandBufferUsageFlags last_begin_flags;
+    VkMemoryBarrier2 last_memory_barrier;
     uintptr_t next_handle;
 } g_submit_test;
+
+static void VKAPI_CALL fake_get_device_queue(VkDevice dev, uint32_t family, uint32_t idx, VkQueue *queue)
+{
+    (void)dev; (void)family; (void)idx;
+    *queue = (VkQueue)(++g_submit_test.next_handle);
+}
+
+static VkResult VKAPI_CALL fake_begin_command_buffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo *info)
+{
+    (void)cmd;
+    g_submit_test.last_begin_flags = info ? info->flags : 0;
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL fake_end_command_buffer(VkCommandBuffer cmd)
+{
+    (void)cmd;
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL fake_cmd_pipeline_barrier2(VkCommandBuffer cmd, const VkDependencyInfo *dep)
+{
+    (void)cmd;
+    g_submit_test.barrier_record_calls++;
+    if (dep && dep->memoryBarrierCount && dep->pMemoryBarriers)
+        g_submit_test.last_memory_barrier = dep->pMemoryBarriers[0];
+}
 
 static VkResult VKAPI_CALL fake_create_semaphore(VkDevice dev, const VkSemaphoreCreateInfo *info,
         const VkAllocationCallbacks *alloc, VkSemaphore *sem)
@@ -596,12 +629,19 @@ static void APIENTRY fake_unbind_queue(void *userdata, void *cookie, VkQueue que
 static VkResult VKAPI_CALL fake_queue_submit2(VkQueue vk_queue, uint32_t submit_count,
         const VkSubmitInfo2 *submits, VkFence fence)
 {
-    uint32_t i;
+    uint32_t i, j;
     (void)vk_queue;
     (void)fence;
     g_submit_test.submit_calls++;
+    g_submit_test.last_wait_sem_count = 0;
+    g_submit_test.last_signal_sem_count = 0;
     for (i = 0; i < submit_count; i++)
     {
+        g_submit_test.last_wait_sem_count += submits[i].waitSemaphoreInfoCount;
+        g_submit_test.last_signal_sem_count += submits[i].signalSemaphoreInfoCount;
+        for (j = 0; j < submits[i].commandBufferInfoCount && g_submit_test.last_cmd_count + j < 8; j++)
+            g_submit_test.last_cmd_buffers[g_submit_test.last_cmd_count + j] =
+                    submits[i].pCommandBufferInfos[j].commandBuffer;
         g_submit_test.last_cmd_count += submits[i].commandBufferInfoCount;
         if (submits[i].signalSemaphoreInfoCount && submits[i].pSignalSemaphoreInfos)
             g_submit_test.last_signal_value = submits[i].pSignalSemaphoreInfos[0].value;
@@ -1220,12 +1260,213 @@ out:
     free(device);
 }
 
+static void test_fast_path_1k_inline_barrier_command_buffer(void)
+{
+    struct d3d12_device *device = calloc(1, sizeof(*device));
+    struct vkd3d_queue *vq_radv_inline = NULL;
+    struct vkd3d_queue *vq_radv_non_inline = NULL;
+    struct vkd3d_queue *vq_other_inline = NULL;
+    struct vkd3d_queue *vq_video_inline = NULL;
+    struct vkd3d_queue_family_info fam;
+    struct d3d12_command_queue *q = NULL;
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list = NULL;
+    ID3D12CommandList *iface;
+    ID3D12CommandAllocatorVtbl alloc_vtbl;
+    VkQueueFamilyProperties props;
+    D3D12_COMMAND_QUEUE_DESC qdesc;
+    HRESULT hr;
+
+    CHECK(device != NULL, "alloc FP1K test device");
+    if (!device)
+        return;
+
+    memset(&alloc_vtbl, 0, sizeof(alloc_vtbl));
+    alloc_vtbl.AddRef = fake_allocator_addref;
+    alloc_vtbl.Release = fake_allocator_release;
+
+    memset(&g_test, 0, sizeof(g_test));
+    memset(&g_submit_test, 0, sizeof(g_submit_test));
+    g_submit_test.submit_result = VK_SUCCESS;
+    g_submit_test.next_handle = 0x20000;
+
+    device->refcount = 10;
+    device->inline_callbacks.pfn_bind_queue = fake_bind_queue;
+    device->inline_callbacks.pfn_unbind_queue = fake_unbind_queue;
+    device->vk_procs.vkGetDeviceQueue = fake_get_device_queue;
+    device->vk_procs.vkGetSemaphoreCounterValue = fake_get_semaphore_counter_value;
+    device->vk_procs.vkCreateSemaphore = fake_create_semaphore;
+    device->vk_procs.vkDestroySemaphore = fake_destroy_semaphore;
+    device->vk_procs.vkCreateCommandPool = fake_create_command_pool;
+    device->vk_procs.vkDestroyCommandPool = fake_destroy_command_pool;
+    device->vk_procs.vkAllocateCommandBuffers = fake_allocate_command_buffers;
+    device->vk_procs.vkBeginCommandBuffer = fake_begin_command_buffer;
+    device->vk_procs.vkEndCommandBuffer = fake_end_command_buffer;
+    device->vk_procs.vkCmdPipelineBarrier2 = fake_cmd_pipeline_barrier2;
+    device->vk_procs.vkWaitSemaphores = fake_wait_semaphores;
+    device->vk_procs.vkQueueWaitIdle = fake_queue_wait_idle;
+    device->vk_procs.vkQueueSubmit2 = fake_queue_submit2;
+    device->vk_procs.vkQueueBindSparse = fake_queue_bind_sparse;
+    pthread_mutex_init(&device->inline_mutex, NULL);
+    pthread_mutex_init(&device->global_submission_mutex, NULL);
+    pthread_mutex_init(&device->memory_transfers.mutex, NULL);
+    pthread_mutex_init(&device->mutex, NULL);
+    vkd3d_private_store_init(&device->private_store);
+
+    memset(&props, 0, sizeof(props));
+    props.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+    props.timestampValidBits = 64;
+
+    /* Case A: RADV + inline_queues=true -> barrier_command_buffer created (no HOST_BIT),
+     * serializing_semaphore stays VK_NULL_HANDLE, consecutive ECLs have 0 wait semaphores
+     * and 1 signal semaphore (timeline only), appending barrier_command_buffer last. */
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+    device->inline_queues = true;
+    hr = vkd3d_queue_create(device, 0, 0, &props, &vq_radv_inline);
+    CHECK(hr == S_OK && vq_radv_inline != NULL &&
+            vq_radv_inline->barrier_command_buffer != VK_NULL_HANDLE &&
+            g_submit_test.barrier_record_calls == 1 &&
+            g_submit_test.last_begin_flags == VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT &&
+            g_submit_test.last_memory_barrier.srcStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT &&
+            g_submit_test.last_memory_barrier.srcAccessMask == VK_ACCESS_2_MEMORY_WRITE_BIT &&
+            g_submit_test.last_memory_barrier.dstStageMask == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT &&
+            g_submit_test.last_memory_barrier.dstAccessMask == VK_ACCESS_2_MEMORY_READ_BIT,
+            "FP1K Case A: RADV inline_queues creates SIMULTANEOUS_USE barrier CB without HOST_BIT (hr=0x%08x calls=%u)",
+            (unsigned int)hr, g_submit_test.barrier_record_calls);
+
+    if (vq_radv_inline)
+    {
+        g_test.sem_q0 = vq_radv_inline->submission_timeline;
+        g_test.val_q0 = 0;
+        device->memory_transfers.vkd3d_queue = vq_radv_inline;
+
+        memset(&fam, 0, sizeof(fam));
+        fam.queues = &vq_radv_inline;
+        fam.queue_count = 1;
+        fam.vk_family_index = 0;
+        fam.vk_queue_flags = props.queueFlags;
+        device->queue_families[VKD3D_QUEUE_FAMILY_GRAPHICS] = &fam;
+
+        memset(&qdesc, 0, sizeof(qdesc));
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qdesc.NodeMask = 1;
+        hr = d3d12_command_queue_create_inline(device, &qdesc, (void *)(uintptr_t)0xF101, &q);
+        CHECK(hr == S_OK && q != NULL && q->serializing_semaphore == VK_NULL_HANDLE,
+                "FP1K Case A: inline queue with barrier CB skips serializing_semaphore (hr=0x%08x)",
+                (unsigned int)hr);
+
+        alloc = calloc(1, sizeof(*alloc));
+        CHECK(alloc != NULL, "FP1K Case A: alloc command allocator");
+        if (q && alloc)
+        {
+            hr = d3d12_command_list_create(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, &list);
+            CHECK(SUCCEEDED(hr) && list != NULL,
+                    "FP1K Case A: create command list (hr=0x%08x)", (unsigned int)hr);
+        }
+        if (q && alloc && list)
+        {
+            alloc->ID3D12CommandAllocator_iface.lpVtbl = &alloc_vtbl;
+            alloc->refcount = 1;
+            alloc->internal_refcount = 1;
+            alloc->device = device;
+            list->is_recording = false;
+            list->submit_allocator = alloc;
+            list->cmd.iterations[0].vk_command_buffer = (VkCommandBuffer)(uintptr_t)0x8100;
+            list->cmd.iterations[0].estimated_cost = 1;
+            list->cmd.iteration_count = 1;
+            iface = (ID3D12CommandList *)&list->ID3D12GraphicsCommandList_iface;
+
+            /* Submit #1 */
+            g_submit_test.last_cmd_count = 0;
+            ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, &iface);
+            CHECK(g_submit_test.submit_calls == 1 &&
+                    g_submit_test.last_wait_sem_count == 0 &&
+                    g_submit_test.last_signal_sem_count == 1 &&
+                    g_submit_test.last_cmd_count == 2 &&
+                    g_submit_test.last_cmd_buffers[0] == (VkCommandBuffer)(uintptr_t)0x8100 &&
+                    g_submit_test.last_cmd_buffers[1] == vq_radv_inline->barrier_command_buffer,
+                    "FP1K Case A submit #1: 0 waits, 1 signal, barrier CB appended (w=%u s=%u c=%u)",
+                    g_submit_test.last_wait_sem_count, g_submit_test.last_signal_sem_count,
+                    g_submit_test.last_cmd_count);
+
+            /* Submit #2 back-to-back while #1 is in flight: STILL 0 wait semaphores! */
+            g_submit_test.last_cmd_count = 0;
+            ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, &iface);
+            CHECK(g_submit_test.submit_calls == 2 &&
+                    g_submit_test.last_wait_sem_count == 0 &&
+                    g_submit_test.last_signal_sem_count == 1 &&
+                    g_submit_test.last_cmd_count == 2 &&
+                    g_submit_test.last_cmd_buffers[1] == vq_radv_inline->barrier_command_buffer,
+                    "FP1K Case A submit #2: back-to-back ECL still has 0 wait semaphores and 1 signal (w=%u s=%u c=%u)",
+                    g_submit_test.last_wait_sem_count, g_submit_test.last_signal_sem_count,
+                    g_submit_test.last_cmd_count);
+
+            g_test.val_q0 = vq_radv_inline->submission_timeline_count;
+            d3d12_device_inline_retire(device);
+
+            list->submit_allocator = NULL;
+            ID3D12GraphicsCommandList10_Release(&list->ID3D12GraphicsCommandList_iface);
+        }
+        free(alloc);
+        if (q)
+            ID3D12CommandQueue_Release(&q->ID3D12CommandQueue_iface);
+    }
+
+    /* Case B: RADV + inline_queues=false preserves upstream behavior (no barrier CB). */
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+    device->inline_queues = false;
+    hr = vkd3d_queue_create(device, 0, 0, &props, &vq_radv_non_inline);
+    CHECK(hr == S_OK && vq_radv_non_inline != NULL &&
+            vq_radv_non_inline->barrier_command_buffer == VK_NULL_HANDLE,
+            "FP1K Case B: RADV non-inline preserves NULL barrier_command_buffer (hr=0x%08x)",
+            (unsigned int)hr);
+
+    /* Case C: non-implicit-host-sync driver + inline_queues=true keeps HOST_BIT | HOST_READ_BIT. */
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
+    device->inline_queues = true;
+    memset(&g_submit_test.last_memory_barrier, 0, sizeof(g_submit_test.last_memory_barrier));
+    hr = vkd3d_queue_create(device, 0, 0, &props, &vq_other_inline);
+    CHECK(hr == S_OK && vq_other_inline != NULL &&
+            vq_other_inline->barrier_command_buffer != VK_NULL_HANDLE &&
+            (g_submit_test.last_memory_barrier.dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) != 0 &&
+            (g_submit_test.last_memory_barrier.dstAccessMask & VK_ACCESS_2_HOST_READ_BIT) != 0,
+            "FP1K Case C: non-implicit-host-sync driver retains HOST_BIT | HOST_READ_BIT");
+
+    /* Case D: RADV + inline_queues=true on video-only queue skips barrier CB. */
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_MESA_RADV;
+    device->inline_queues = true;
+    props.queueFlags = VK_QUEUE_VIDEO_DECODE_BIT_KHR;
+    hr = vkd3d_queue_create(device, 0, 0, &props, &vq_video_inline);
+    CHECK(hr == S_OK && vq_video_inline != NULL &&
+            vq_video_inline->barrier_command_buffer == VK_NULL_HANDLE,
+            "FP1K Case D: video-only queue skips barrier_command_buffer (hr=0x%08x)",
+            (unsigned int)hr);
+
+    if (vq_video_inline)
+        vkd3d_queue_destroy(vq_video_inline, device);
+    if (vq_other_inline)
+        vkd3d_queue_destroy(vq_other_inline, device);
+    if (vq_radv_non_inline)
+        vkd3d_queue_destroy(vq_radv_non_inline, device);
+    if (vq_radv_inline)
+        vkd3d_queue_destroy(vq_radv_inline, device);
+
+    vkd3d_free(device->inline_command_queues);
+    vkd3d_private_store_destroy(&device->private_store);
+    pthread_mutex_destroy(&device->mutex);
+    pthread_mutex_destroy(&device->memory_transfers.mutex);
+    pthread_mutex_destroy(&device->global_submission_mutex);
+    pthread_mutex_destroy(&device->inline_mutex);
+    free(device);
+}
+
 int main(void)
 {
     test_trylock();
     test_memory_transfer_fastpaths();
     test_inline_retire_fastpaths();
     test_abi16_submission_timeline_and_zero_alloc_ecl();
+    test_fast_path_1k_inline_barrier_command_buffer();
 
     printf("ddi-inline-retire-fastpath: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

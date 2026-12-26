@@ -434,6 +434,8 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
     VkMemoryBarrier2 memory_barrier;
     struct vkd3d_queue *object;
     VkDependencyInfo dep_info;
+    bool implicit_host_sync;
+    bool supports_barrier;
     VkResult vr;
     HRESULT hr;
     int rc;
@@ -469,8 +471,18 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
 
     TRACE("Created queue %p for queue family index %u.\n", object, family_index);
 
-    /* Having a simultaneous use command buffer seems to cause problems. */
-    if (!vkd3d_driver_implicitly_syncs_host_readback(device->device_info.vulkan_1_2_properties.driverID))
+    /* amdgpu-wddm fork: on WDDM2 inline_queues (HwQueueSupported == 0), a binary
+     * serializing_semaphore forces a WaitForSynchronizationObjectFromGpu syscall and a
+     * VidSch software-scheduler bubble on every ExecuteCommandLists. Prefer the reusable
+     * barrier_command_buffer (on-GPU PWS / RELEASE_MEM+WAIT_REG_MEM / SDMA NOP) on
+     * graphics/compute/transfer queues instead, omitting HOST_BIT when the driver
+     * implicitly syncs host readback on queue completion. */
+    implicit_host_sync = vkd3d_driver_implicitly_syncs_host_readback(
+            device->device_info.vulkan_1_2_properties.driverID);
+    supports_barrier = (properties->queueFlags &
+            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) != 0;
+
+    if (!implicit_host_sync || (device->inline_queues && supports_barrier))
     {
         /* Create a reusable full barrier command buffer. This is used in submissions
          * to guarantee serialized behavior of Vulkan queues. */
@@ -501,15 +513,22 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
         /* It's not very meaningful to rebuild this command buffer over and over. */
         begin_info.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
         begin_info.pInheritanceInfo = NULL;
-        VK_CALL(vkBeginCommandBuffer(object->barrier_command_buffer, &begin_info));
+        if ((vr = VK_CALL(vkBeginCommandBuffer(object->barrier_command_buffer, &begin_info))))
+        {
+            hr = hresult_from_vk_result(vr);
+            goto fail_free_command_pool;
+        }
 
-        /* To avoid unnecessary tracking, just emit a host barrier on every submit. */
+        /* Emit a full device barrier between submissions; include host readback only when
+         * the Vulkan driver does not guarantee host visibility on queue completion. */
         memset(&memory_barrier, 0, sizeof(memory_barrier));
         memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
         memory_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         memory_barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
-        memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
-        memory_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT;
+        memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                (implicit_host_sync ? 0 : VK_PIPELINE_STAGE_2_HOST_BIT);
+        memory_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
+                (implicit_host_sync ? 0 : VK_ACCESS_2_HOST_READ_BIT);
 
         memset(&dep_info, 0, sizeof(dep_info));
         dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -517,7 +536,11 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
         dep_info.pMemoryBarriers = &memory_barrier;
 
         VK_CALL(vkCmdPipelineBarrier2(object->barrier_command_buffer, &dep_info));
-        VK_CALL(vkEndCommandBuffer(object->barrier_command_buffer));
+        if ((vr = VK_CALL(vkEndCommandBuffer(object->barrier_command_buffer))))
+        {
+            hr = hresult_from_vk_result(vr);
+            goto fail_free_command_pool;
+        }
     }
 
     if (FAILED(hr = vkd3d_create_timeline_semaphore(device, 0, false, &object->submission_timeline)))
@@ -527,10 +550,12 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
     return hr;
 
 fail_free_command_pool:
-    VK_CALL(vkDestroyCommandPool(device->vk_device, object->barrier_pool, NULL));
+    if (object->barrier_pool)
+        VK_CALL(vkDestroyCommandPool(device->vk_device, object->barrier_pool, NULL));
 fail_destroy_mutex:
     pthread_mutex_destroy(&object->mutex);
     pthread_mutex_destroy(&object->command_queue_mutex);
+    vkd3d_free(object);
     return hr;
 }
 
