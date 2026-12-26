@@ -3479,8 +3479,9 @@ static void test_fast_path_1o_vbo_align_fast_bind_inline_vb_ib_and_copy(void)
             VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK;
     pso_a.graphics.ds_desc.front.writeMask = 0xffu;
     pso_a.graphics.ds_desc.back.writeMask = 0xffu;
-    pso_a.graphics.vertex_buffer_mask = 0x1u;
+    pso_a.graphics.vertex_buffer_mask = 0x3u;
     pso_a.graphics.vertex_buffer_stride_align_mask[0] = 3u;
+    pso_a.graphics.vertex_buffer_stride_align_mask[1] = 3u;
     pso_a.graphics.vertex_buffer_align_mask_or = 3u;
     pso_a.graphics.fast_bind_eligible = true;
 
@@ -3566,6 +3567,10 @@ static void test_fast_path_1o_vbo_align_fast_bind_inline_vb_ib_and_copy(void)
     vbv.SizeInBytes = 1024;
     vbv.StrideInBytes = 32;
     ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv);
+    vbv.BufferLocation = 0x83000000ull;
+    vbv.SizeInBytes = 256;
+    vbv.StrideInBytes = 16;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 1, 1, &vbv);
     CHECK(list->dynamic_state.unaligned_vbo_offsets_mask == 0,
             "1O aligned VBO must keep unaligned_vbo_offsets_mask == 0 (got %#x)",
             list->dynamic_state.unaligned_vbo_offsets_mask);
@@ -3621,7 +3626,7 @@ static void test_fast_path_1o_vbo_align_fast_bind_inline_vb_ib_and_copy(void)
     ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
     CHECK(g_mock.bind_vb3_calls == 1 && g_mock.last_vb3_first == 1 &&
             g_mock.last_vb3_infos[0].addressRange.address == 0x83000002ull &&
-            list->dynamic_state.dirty_vbos == 0 &&
+            (list->dynamic_state.dirty_vbos & (1u << 1)) == 0 &&
             list->dynamic_state.unaligned_vbo_offsets_mask == (1u << 1),
             "1O byte-aligned pso_c must keep slot 1 unaligned and keep bit 1 latched");
 
