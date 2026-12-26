@@ -63,7 +63,9 @@ static struct
     float last_blend_constants[4];
     unsigned int set_prim_restart_calls;
     unsigned int set_stencil_ref_calls;
+    VkStencilFaceFlags last_stencil_ref_face_mask;
     unsigned int set_stencil_write_mask_calls;
+    VkStencilFaceFlags last_stencil_write_mask_face_mask;
     unsigned int set_rasterization_samples_calls;
     unsigned int begin_cond_render_calls;
     unsigned int end_cond_render_calls;
@@ -109,7 +111,9 @@ static void mock_reset_counters(void)
     memset(g_mock.last_blend_constants, 0, sizeof(g_mock.last_blend_constants));
     g_mock.set_prim_restart_calls = 0;
     g_mock.set_stencil_ref_calls = 0;
+    g_mock.last_stencil_ref_face_mask = 0;
     g_mock.set_stencil_write_mask_calls = 0;
+    g_mock.last_stencil_write_mask_face_mask = 0;
     g_mock.set_rasterization_samples_calls = 0;
     g_mock.begin_cond_render_calls = 0;
     g_mock.end_cond_render_calls = 0;
@@ -232,8 +236,9 @@ static void VKAPI_CALL mock_vkCmdSetBlendConstants(VkCommandBuffer cmd, const fl
 static void VKAPI_CALL mock_vkCmdSetStencilWriteMask(VkCommandBuffer cmd,
         VkStencilFaceFlags faceMask, uint32_t writeMask)
 {
-    (void)cmd; (void)faceMask; (void)writeMask;
+    (void)cmd; (void)writeMask;
     g_mock.set_stencil_write_mask_calls++;
+    g_mock.last_stencil_write_mask_face_mask = faceMask;
 }
 
 static void VKAPI_CALL mock_vkCmdSetRasterizationSamplesEXT(VkCommandBuffer cmd,
@@ -309,8 +314,9 @@ static void VKAPI_CALL mock_vkCmdSetPrimitiveRestartIndexEXT(VkCommandBuffer cmd
 static void VKAPI_CALL mock_vkCmdSetStencilReference(VkCommandBuffer cmd,
         VkStencilFaceFlags faceMask, uint32_t reference)
 {
-    (void)cmd; (void)faceMask; (void)reference;
+    (void)cmd; (void)reference;
     g_mock.set_stencil_ref_calls++;
+    g_mock.last_stencil_ref_face_mask = faceMask;
 }
 
 static void VKAPI_CALL mock_vkCmdDrawMeshTasksEXT(VkCommandBuffer cmd,
@@ -566,7 +572,7 @@ static uint32_t read_u32(const uint8_t *buf, uint32_t offset)
     return v;
 }
 
-/* Test 1: Concert / nagi_bench layout (2 root CBVs + 2 descriptor tables = 24B contiguous). */
+/* Test 1: Contiguous draw-loop root layout (2 root CBVs + 2 descriptor tables = 24B contiguous). */
 static void test_concert_coalesced_fast_draw(void)
 {
     struct d3d12_command_allocator *alloc = NULL;
@@ -1567,7 +1573,11 @@ static void test_fast_path_1g_noop_filters_and_descriptor_heaps(void)
      *     descriptor table handle MUST still dirty HOISTED_DESCRIPTORS and FAST_DRAW_BLOCK_BINDINGS
      *     in case the descriptor heap slot was overwritten in-place between draws. */
     {
+        bool saved_has_hoist = rs->has_hoist_desc;
+        bool saved_pure_heap = rs->pure_heap_push;
         rs->hoist_info.num_desc = 1;
+        rs->has_hoist_desc = true;
+        rs->pure_heap_push = false;
         ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs->ID3D12RootSignature_iface);
         ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 2, tbl_h);
         list->graphics_bindings.dirty_flags = 0;
@@ -1578,6 +1588,8 @@ static void test_fast_path_1g_noop_filters_and_descriptor_heaps(void)
                 "hoisted CBV RS rebind of same handle must dirty HOISTED_DESCRIPTORS and BLOCK_BINDINGS (dirty=%#x blk=%#x)",
                 list->graphics_bindings.dirty_flags, list->fast_draw_blockers);
         rs->hoist_info.num_desc = 0;
+        rs->has_hoist_desc = saved_has_hoist;
+        rs->pure_heap_push = saved_pure_heap;
     }
 
     /* 7c. Sampler-only heap change under CLEAR_TABLE_OFFSETS_ON_REBIND must still set
@@ -1894,12 +1906,13 @@ static void test_fast_path_1h_inline_churn_and_dispatch_mesh(void)
     mock_reset_counters();
     ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_incompat.ID3D12PipelineState_iface);
     ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
-    CHECK(g_mock.bind_pipeline_calls == 1 && g_mock.set_stencil_ref_calls == 2 &&
+    CHECK(g_mock.bind_pipeline_calls == 1 && g_mock.set_stencil_ref_calls == 1 &&
+            g_mock.last_stencil_ref_face_mask == VK_STENCIL_FACE_FRONT_AND_BACK &&
             g_mock.last_bound_pipeline == pso_incompat.graphics.pipeline &&
             list->dynamic_state.active_flags == pso_incompat.graphics.pipeline_dynamic_states &&
             list->fast_draw_blockers == 0,
-            "dynamic-state PSO switch adding STENCIL_REFERENCE must emit new dynamic state (sr=%u flags=%#x)",
-            g_mock.set_stencil_ref_calls, list->dynamic_state.active_flags);
+            "dynamic-state PSO switch adding STENCIL_REFERENCE must emit new dynamic state (sr=%u mask=%#x flags=%#x)",
+            g_mock.set_stencil_ref_calls, g_mock.last_stencil_ref_face_mask, list->dynamic_state.active_flags);
 
     /* 5. DSV write promotion must refuse inline PSO switch inside try_fast_draw_churn
      *    (with blockers==0 and READ_ONLY DSV layout before switch) and split render pass via slow path. */
@@ -2632,7 +2645,10 @@ static void test_fast_path_1l_dynamic_churn_topology_and_dispatch(void)
             g_mock.set_viewport_calls == 1 && g_mock.set_scissor_calls == 1 &&
             g_mock.set_blend_constants_calls == 1 &&
             g_mock.last_blend_constants[0] == 0.25f && g_mock.last_blend_constants[3] == 1.0f &&
-            g_mock.set_stencil_ref_calls == 2 && g_mock.set_stencil_write_mask_calls == 2 &&
+            g_mock.set_stencil_ref_calls == 1 &&
+            g_mock.last_stencil_ref_face_mask == VK_STENCIL_FACE_FRONT_AND_BACK &&
+            g_mock.set_stencil_write_mask_calls == 1 &&
+            g_mock.last_stencil_write_mask_face_mask == VK_STENCIL_FACE_FRONT_AND_BACK &&
             list->dynamic_state.dirty_flags == 0 && list->fast_draw_blockers == 0,
             "1L graphics dynamic-state churn failed (vp=%u sc=%u bc=%u sr=%u swm=%u rp=%u blk=%#x)",
             g_mock.set_viewport_calls, g_mock.set_scissor_calls,
@@ -2768,7 +2784,8 @@ static void test_fast_path_1l_dynamic_churn_topology_and_dispatch(void)
             g_mock.bind_pipeline_calls == 1 && g_mock.last_bound_pipeline == mesh2.graphics.pipeline &&
             g_mock.set_viewport_calls == 1 && g_mock.set_scissor_calls == 1 &&
             g_mock.set_blend_constants_calls == 1 && g_mock.last_blend_constants[0] == 1.0f &&
-            g_mock.set_stencil_ref_calls == 2 &&
+            g_mock.set_stencil_ref_calls == 1 &&
+            g_mock.last_stencil_ref_face_mask == VK_STENCIL_FACE_FRONT_AND_BACK &&
             list->dynamic_state.active_flags == mesh2.graphics.pipeline_dynamic_states &&
             list->fast_draw_blockers == 0 && list->dynamic_state.dirty_flags == 0,
             "1L MESH_GRAPHICS dynamic-state + PSO churn failed (pipe=%u vp=%u sc=%u bc=%u sr=%u)",
@@ -2891,6 +2908,193 @@ out_1l:
     destroy_test_device(device);
 }
 
+static void test_fast_path_1m_stencil_root_va_and_vb_cache(void)
+{
+    struct d3d12_device *device = create_test_device(RS_TEST_DESCRIPTOR_HEAP);
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list = NULL;
+    ID3D12GraphicsCommandList10 *iface = NULL;
+    struct d3d12_root_signature *rs_gfx = NULL;
+    D3D12_ROOT_PARAMETER1 params[3];
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs_desc;
+    struct d3d12_pipeline_state pso_stencil;
+    struct vkd3d_unique_resource vbs[4];
+    D3D12_VERTEX_BUFFER_VIEW vbvs[4];
+    struct vkd3d_format fake_rt_fmt;
+    struct d3d12_resource fake_rt_res;
+    struct d3d12_rtv_desc fake_rt_view;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv_h;
+    D3D12_VIEWPORT vp1 = { 0.0f, 0.0f, 800.0f, 600.0f, 0.0f, 1.0f };
+    D3D12_RECT sc1 = { 0, 0, 800, 600 };
+    uint32_t const_byte_off;
+    HRESULT hr;
+    unsigned int i;
+
+    memset(params, 0, sizeof(params));
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.ShaderRegister = 0;
+    params[0].Constants.Num32BitValues = 4;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[1].Descriptor.ShaderRegister = 1;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[2].Descriptor.ShaderRegister = 2;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    memset(&rs_desc, 0, sizeof(rs_desc));
+    rs_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    rs_desc.Desc_1_1.NumParameters = ARRAY_SIZE(params);
+    rs_desc.Desc_1_1.pParameters = params;
+
+    hr = rs_test_create_root_signature(device, &rs_desc.Desc_1_1, &rs_gfx);
+    CHECK(SUCCEEDED(hr) && rs_gfx != NULL, "1M rs_gfx create failed: %#x", (unsigned int)hr);
+    if (!rs_gfx)
+    {
+        destroy_test_device(device);
+        return;
+    }
+
+    CHECK(rs_gfx->pure_heap_push && !rs_gfx->has_hoist_desc && rs_gfx->param_dword_offset[0] != 0xffu,
+            "1M raw-VA/constant root signature must mark pure_heap_push=1, has_hoist_desc=0 (off0=%u)",
+            rs_gfx->param_dword_offset[0]);
+    const_byte_off = ((uint32_t)rs_gfx->param_dword_offset[0] + 2u) * sizeof(uint32_t);
+
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+
+    init_graphics_pso(&pso_stencil, device, (VkPipeline)(uintptr_t)0xd01u);
+    pso_stencil.graphics.pipeline_dynamic_states =
+            VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR |
+            VKD3D_DYNAMIC_STATE_STENCIL_REFERENCE | VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK;
+
+    for (i = 0; i < 4; ++i)
+    {
+        memset(&vbs[i], 0, sizeof(vbs[i]));
+        vbs[i].vk_buffer = (VkBuffer)(uintptr_t)(0xd300u + i);
+        vbs[i].va = 0x99000000ull + (uint64_t)i * 0x10000ull;
+        vbs[i].size = 4096;
+        vkd3d_va_map_insert(&device->memory_allocator.va_map, &vbs[i]);
+        vbvs[i].BufferLocation = vbs[i].va;
+        vbvs[i].SizeInBytes = 256;
+        vbvs[i].StrideInBytes = 16;
+    }
+
+    memset(&fake_rt_fmt, 0, sizeof(fake_rt_fmt));
+    fake_rt_fmt.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+    fake_rt_fmt.vk_aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+    memset(&fake_rt_res, 0, sizeof(fake_rt_res));
+    fake_rt_res.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    fake_rt_res.desc.Width = 640;
+    fake_rt_res.desc.Height = 360;
+    fake_rt_res.desc.DepthOrArraySize = 1;
+    fake_rt_res.desc.MipLevels = 1;
+    fake_rt_res.desc.SampleDesc.Count = 1;
+    fake_rt_res.format = &fake_rt_fmt;
+    fake_rt_res.res.vk_image = (VkImage)(uintptr_t)0xd701u;
+    memset(&fake_rt_view, 0, sizeof(fake_rt_view));
+    fake_rt_view.resource = &fake_rt_res;
+    fake_rt_view.format = &fake_rt_fmt;
+    fake_rt_view.width = 640;
+    fake_rt_view.height = 360;
+    fake_rt_view.layer_count = 1;
+    fake_rt_view.sample_count = 1;
+    fake_rt_view.view = (struct vkd3d_view *)calloc(1, sizeof(*fake_rt_view.view));
+    CHECK(fake_rt_view.view != NULL, "1M alloc fake_rt_view.view");
+    if (!fake_rt_view.view)
+        goto out_1m;
+    fake_rt_view.view->vk_image_view = (VkImageView)(uintptr_t)0xd801u;
+    fake_rt_view.view->format = &fake_rt_fmt;
+    fake_rt_view.view->info.texture.layer_count = 1;
+    rtv_h.ptr = (SIZE_T)&fake_rt_view;
+
+    ID3D12GraphicsCommandList10_OMSetRenderTargets(iface, 1, &rtv_h, FALSE, NULL);
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_stencil.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs_gfx->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp1);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc1);
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 4, vbvs);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK((list->fast_draw_blockers & ~VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER) == 0 &&
+            list->dynamic_state.dirty_flags == 0,
+            "1M prime draw must reach steady fast-draw state (blk=%#x dyn=%#x)",
+            list->fast_draw_blockers, list->dynamic_state.dirty_flags);
+
+    /* 1. Split front != back stencil reference & write mask MUST emit 2 Vulkan calls each. */
+    mock_reset_counters();
+    list->dynamic_state.dsv_plane_write_enable |= (1u << 1);
+    list->dynamic_state.stencil_front.reference = 0x11u;
+    list->dynamic_state.stencil_back.reference = 0x22u;
+    list->dynamic_state.stencil_front.write_mask = 0x0fu;
+    list->dynamic_state.stencil_back.write_mask = 0xf0u;
+    list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_STENCIL_REFERENCE |
+            VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK;
+    CHECK(d3d12_command_list_debug_try_fast_draw_churn(list, VKD3D_PIPELINE_TYPE_GRAPHICS, false),
+            "1M split stencil churn must succeed inside try_fast_draw_churn");
+    CHECK(g_mock.set_stencil_ref_calls == 2 && g_mock.set_stencil_write_mask_calls == 2 &&
+            g_mock.last_stencil_ref_face_mask == VK_STENCIL_FACE_BACK_BIT &&
+            g_mock.last_stencil_write_mask_face_mask == VK_STENCIL_FACE_BACK_BIT,
+            "1M split front!=back stencil must emit 2 calls each (sr=%u/%#x swm=%u/%#x)",
+            g_mock.set_stencil_ref_calls, g_mock.last_stencil_ref_face_mask,
+            g_mock.set_stencil_write_mask_calls, g_mock.last_stencil_write_mask_face_mask);
+
+    /* 2. 1-dword SetGraphicsRoot32BitConstant fast path: writes exact offset and skips unchanged writes. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstant(iface, 0, 0xdeadbeefu, 2);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.push_data_calls == 1 && g_mock.pushes[0].offset == const_byte_off && g_mock.pushes[0].size == 4 &&
+            read_u32(g_mock.gpu_push_data, const_byte_off) == 0xdeadbeefu,
+            "1M 1-dword graphics root constant push failed (calls=%u off=%u want=%u sz=%u val=%#x)",
+            g_mock.push_data_calls, g_mock.pushes[0].offset, const_byte_off, g_mock.pushes[0].size,
+            read_u32(g_mock.gpu_push_data, const_byte_off));
+
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstant(iface, 0, 0xdeadbeefu, 2);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.push_data_calls == 0 && read_u32(g_mock.gpu_push_data, const_byte_off) == 0xdeadbeefu,
+            "1M unchanged 1-dword graphics root constant must not push (calls=%u)",
+            g_mock.push_data_calls);
+
+    /* 3. Raw-VA root descriptor fast path: latches root_descriptor_raw_va_valid_mask and skips identical VA. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 1, vbs[0].va);
+    CHECK(vkd3d_root_parameter_mask_test(&list->graphics_bindings.root_descriptor_raw_va_valid_mask, 1),
+            "1M raw-VA CBV bind must set root_descriptor_raw_va_valid_mask bit");
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.push_data_calls == 1, "1M initial raw-VA CBV must push once (calls=%u)", g_mock.push_data_calls);
+
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 1, vbs[0].va);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.push_data_calls == 0, "1M repeated identical raw-VA CBV must skip push (calls=%u)", g_mock.push_data_calls);
+
+    /* 4. 4-slot vb_va_cache hit across all 4 slots (churn offsets within all 4 cached VBs). */
+    for (i = 0; i < 4; ++i)
+        vbvs[i].BufferLocation = vbs[i].va + 16u;
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 4, vbvs);
+    CHECK(list->vb_va_cache[0].vk_buffer != VK_NULL_HANDLE &&
+            list->vb_va_cache[1].vk_buffer != VK_NULL_HANDLE &&
+            list->vb_va_cache[2].vk_buffer != VK_NULL_HANDLE &&
+            list->vb_va_cache[3].vk_buffer != VK_NULL_HANDLE,
+            "1M 4-slot vb_va_cache must retain all 4 VBs");
+
+    hr = ID3D12GraphicsCommandList10_Close(iface);
+    CHECK(SUCCEEDED(hr), "1M Close failed: %#x", (unsigned int)hr);
+    hr = ID3D12GraphicsCommandList10_Reset(iface, &alloc->ID3D12CommandAllocator_iface, NULL);
+    CHECK(SUCCEEDED(hr), "1M Reset failed: %#x", (unsigned int)hr);
+    CHECK(vkd3d_root_parameter_mask_is_empty(&list->graphics_bindings.root_descriptor_raw_va_valid_mask),
+            "1M Reset must clear root_descriptor_raw_va_valid_mask");
+
+    free(fake_rt_view.view);
+out_1m:
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    rs_test_release_root_signature(rs_gfx);
+    destroy_test_device(device);
+}
+
 int main(void)
 {
     test_concert_coalesced_fast_draw();
@@ -2902,6 +3106,7 @@ int main(void)
     test_fast_path_1i_mru_va_cache_and_dynamic_stride();
     test_fast_path_1j_copy_utils_and_vbo_addr1();
     test_fast_path_1l_dynamic_churn_topology_and_dispatch();
+    test_fast_path_1m_stencil_root_va_and_vb_cache();
 
     if (failures)
     {

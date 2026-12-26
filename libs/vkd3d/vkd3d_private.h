@@ -315,7 +315,7 @@ struct vkd3d_fence_wait_info
     VkSemaphore vk_semaphore;
     uint64_t vk_semaphore_value;
     vkd3d_waiting_fence_callback release_callback;
-    unsigned char userdata[32];
+    unsigned char userdata[72];
 };
 
 struct vkd3d_waiting_fence
@@ -2284,6 +2284,12 @@ struct d3d12_root_signature
     struct vkd3d_root_parameter_mask root_descriptor_raw_va_mask;
     struct vkd3d_root_parameter_mask root_descriptor_push_mask;
 
+    /* amdgpu-wddm fork: compact O(1) root parameter DWORD offsets (0..127, 0xff sentinel)
+     * and hoist/push flags so hot root setters avoid chasing parameters[] and hoist_info. */
+    uint8_t param_dword_offset[VKD3D_MAX_ROOT_PARAMETERS];
+    bool has_hoist_desc;
+    bool pure_heap_push;
+
     D3D12_ROOT_SIGNATURE_FLAGS d3d12_flags;
 
     unsigned int binding_count;
@@ -2657,6 +2663,10 @@ struct d3d12_graphics_pipeline_state
     bool partial_linking; /* Linked GPL pipeline reusing pre-compiled partial libraries. */
     bool partial_deferred_input_layout; /* Collection-only; final link validates the layout. */
     bool gs_input_patch_synthetic_tess; /* Synthetic TCS+TES inserted for GS(InputPatch<1..32>). */
+    /* amdgpu-wddm fork: precomputed hot PSO flags so SetPipelineState and bind-time VBO checks
+     * avoid touching cold stages[]/code[] and looping vertex_buffer_stride_align_mask[]. */
+    uint32_t fragment_meta_flags;
+    uint32_t vertex_buffer_align_mask_or;
 };
 
 static inline bool d3d12_graphics_pipeline_is_vs_patch_stream_output(
@@ -3471,12 +3481,15 @@ struct vkd3d_pipeline_bindings
 {
     const struct d3d12_root_signature *root_signature;
 
-    /* amdgpu-wddm fork: keep hot VK_EXT_descriptor_heap draw/push-data state packed
-     * at the head of the struct in the same L1 cache lines as root_constants[]. */
+    /* amdgpu-wddm fork: keep hot VK_EXT_descriptor_heap draw/push-data state and active/written
+     * masks packed at the head of the struct in the same L1 cache lines as root_constants[]. */
     uint32_t dirty_flags; /* vkd3d_pipeline_dirty_flags */
     uint32_t push_data_dirty_min;
     uint32_t push_data_dirty_max;
     uint32_t root_argument_high_water;
+    struct vkd3d_root_parameter_mask descriptor_table_written_mask;
+    struct vkd3d_root_parameter_mask root_descriptor_active_mask;
+    struct vkd3d_root_parameter_mask root_descriptor_raw_va_valid_mask;
 
     /* By DWORD offset in the root argument block: raw VA root descriptors at [0, raw_va_count * 2),
      * root 32-bit constants at [raw_va_count * 2, descriptor_table_offset / 4), and descriptor table
@@ -3490,9 +3503,7 @@ struct vkd3d_pipeline_bindings
     };
 
     /* By root parameter index. */
-    struct vkd3d_root_parameter_mask descriptor_table_written_mask;
     struct vkd3d_root_parameter_mask root_descriptor_dirty_mask;
-    struct vkd3d_root_parameter_mask root_descriptor_active_mask;
     struct vkd3d_root_parameter_mask root_constant_dirty_mask;
     uint32_t descriptor_tables[VKD3D_MAX_ROOT_PARAMETERS];
 
@@ -4257,6 +4268,8 @@ struct d3d12_command_list
     uint32_t fast_draw_blockers;
 
     struct vkd3d_index_buffer index_buffer;
+    /* amdgpu-wddm fork: generation-validated MRU VA-range cache adjacent to index_buffer. */
+    struct vkd3d_va_range_cache_entry ib_va_cache;
     struct vkd3d_dgc_batch dgc_batch;
 
     struct d3d12_command_list_sequence cmd;
@@ -4308,6 +4321,8 @@ struct d3d12_command_list
 
     struct vkd3d_rendering_info rendering_info;
     struct vkd3d_dynamic_state dynamic_state;
+    /* amdgpu-wddm fork: 4-entry generation-validated MRU VA-range cache adjacent to dynamic_state. */
+    struct vkd3d_va_range_cache_entry vb_va_cache[4];
     struct vkd3d_pipeline_bindings graphics_bindings;
     struct vkd3d_pipeline_bindings compute_bindings;
     enum vkd3d_pipeline_type active_pipeline_type;
@@ -4410,10 +4425,6 @@ struct d3d12_command_list
     /* Temporary replay state for ExecuteBundleWithTimestamps (ABI 1.15, BD-506). */
     struct d3d12_query_heap *bundle_timestamp_heap;
     uint32_t bundle_timestamp_base_slot;
-
-    /* amdgpu-wddm fork: generation-validated MRU VA-range caches for IB and VB offset churn. */
-    struct vkd3d_va_range_cache_entry ib_va_cache;
-    struct vkd3d_va_range_cache_entry vb_va_cache[2];
 };
 
 HRESULT d3d12_command_list_create(struct d3d12_device *device,
@@ -4698,7 +4709,7 @@ struct d3d12_command_queue_submission_signal
     UINT64 value;
 };
 
-#define VKD3D_SUBMISSION_INLINE_ALLOCATORS 3u
+#define VKD3D_SUBMISSION_INLINE_ALLOCATORS 8u
 
 struct d3d12_command_queue_submission_execute
 {

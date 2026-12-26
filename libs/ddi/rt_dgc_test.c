@@ -482,6 +482,9 @@ static void init_mock_root_signature(struct d3d12_root_signature *rs,
     rs->root_constant_count = 1;
     vkd3d_root_parameter_mask_set(&rs->root_constant_mask, 0);
     vkd3d_root_parameter_mask_set(&rs->root_descriptor_raw_va_mask, 1);
+    memset(rs->param_dword_offset, 0xff, sizeof(rs->param_dword_offset));
+    rs->param_dword_offset[0] = 2;
+    rs->param_dword_offset[1] = 0;
 }
 
 static void test_rt_dgc_capability_gate(void)

@@ -2097,6 +2097,7 @@ HRESULT d3d12_root_signature_create_local_static_samplers_layout(struct d3d12_ro
 static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signature,
         struct d3d12_device *device, const D3D12_ROOT_SIGNATURE_DESC2 *desc)
 {
+    unsigned int i;
     HRESULT hr;
 
     memset(root_signature, 0, sizeof(*root_signature));
@@ -2119,6 +2120,40 @@ static HRESULT d3d12_root_signature_init(struct d3d12_root_signature *root_signa
 
     if (FAILED(hr))
         goto fail;
+
+    /* amdgpu-wddm fork: precompute flat O(1) DWORD offsets and hoist/push flags for global root setters.
+     * Local root signatures are never bound via SetGraphics/ComputeRootSignature and may exceed 128 params. */
+    memset(root_signature->param_dword_offset, 0xff, sizeof(root_signature->param_dword_offset));
+    if (!(desc->Flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE))
+    {
+        root_signature->has_hoist_desc = root_signature->hoist_info.num_desc != 0;
+        root_signature->pure_heap_push = d3d12_device_use_descriptor_heap(device) &&
+                !root_signature->has_hoist_desc &&
+                vkd3d_root_parameter_mask_is_empty(&root_signature->root_descriptor_push_mask) &&
+                !vkd3d_descriptor_debug_active_instruction_qa_checks() &&
+                !((root_signature->graphics.flags | root_signature->compute.flags |
+                        root_signature->mesh.flags | root_signature->raygen.flags) &
+                        VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK);
+        assert(root_signature->parameter_count <= ARRAY_SIZE(root_signature->param_dword_offset));
+        for (i = 0; i < root_signature->parameter_count; i++)
+        {
+            const struct vkd3d_shader_root_parameter *p = &root_signature->parameters[i];
+            uint32_t dword_off = 0xffu;
+
+            if (p->parameter_type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+            {
+                if (p->constant.constant_count)
+                    dword_off = p->constant.constant_index;
+            }
+            else if (vkd3d_root_parameter_mask_test(&root_signature->root_descriptor_raw_va_mask, i))
+                dword_off = p->descriptor.raw_va_root_descriptor_index * 2u;
+            else if (vkd3d_root_parameter_mask_test(&root_signature->descriptor_table_mask, i))
+                dword_off = root_signature->descriptor_table_offset / sizeof(uint32_t) +
+                        p->descriptor_table.table_index;
+            assert(dword_off == 0xffu || dword_off < VKD3D_MAX_ROOT_COST);
+            root_signature->param_dword_offset[i] = (uint8_t)dword_off;
+        }
+    }
 
     if (FAILED(hr = vkd3d_private_store_init(&root_signature->private_store)))
         goto fail;
@@ -5443,6 +5478,12 @@ static HRESULT d3d12_pipeline_state_graphics_handle_meta(struct d3d12_pipeline_s
             graphics->ms_desc.alphaToCoverageEnable = VK_FALSE;
     }
 
+    if (graphics->stage_count &&
+            graphics->stages[graphics->stage_count - 1].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+        graphics->fragment_meta_flags = graphics->code[graphics->stage_count - 1].meta.flags;
+    else
+        graphics->fragment_meta_flags = 0;
+
     /* VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766 forbids Bresenham lines
      * with alphaToCoverageEnable, alphaToOneEnable, or sampleShadingEnable. Fall back to
      * DEFAULT_EXT (which still enables DX10 diamond-exit on RADV). */
@@ -6644,6 +6685,7 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
     graphics->attribute_binding_count = 0;
     memset(graphics->minimum_vertex_buffer_dynamic_stride, 0, sizeof(graphics->minimum_vertex_buffer_dynamic_stride));
     memset(graphics->vertex_buffer_stride_align_mask, 0, sizeof(graphics->vertex_buffer_stride_align_mask));
+    graphics->vertex_buffer_align_mask_or = 0;
 
     for (i = 0, j = 0, mask = 0; i < graphics->attribute_count; ++i)
     {
@@ -6763,6 +6805,7 @@ static HRESULT d3d12_pipeline_state_init_graphics_create_info(struct d3d12_pipel
             graphics->vertex_buffer_stride_align_mask[i] = min(graphics->vertex_buffer_stride_align_mask[i], 4u);
             /* POT - 1 for an alignment mask. */
             graphics->vertex_buffer_stride_align_mask[i] -= 1;
+            graphics->vertex_buffer_align_mask_or |= graphics->vertex_buffer_stride_align_mask[i];
         }
     }
 
