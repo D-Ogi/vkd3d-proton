@@ -933,22 +933,95 @@ static void test_abi16_submission_timeline_and_zero_alloc_ecl(void)
     g_test.val_q0 = 51;
     d3d12_device_inline_retire(device);
 
+    /* 10. Batched hot-submit retirement (Fast-Path 1F):
+     *     With pending fences below VKD3D_INLINE_RETIRE_HIGH_WATER, ExecuteCommandLists
+     *     skips vkGetSemaphoreCounterValue for VKD3D_INLINE_RETIRE_SUBMIT_BATCH - 1 submits
+     *     and polls on the batch boundary; once pending >= HIGH_WATER it polls on every submit. */
+    {
+        unsigned int s;
+        uint64_t base_val = vq->submission_timeline_count;
+
+        g_test.polls_q0 = 0;
+        g_test.val_q0 = base_val;
+        vkd3d_atomic_uint32_store_explicit(&device->inline_retire_submit_counter, 0,
+                vkd3d_memory_order_relaxed);
+
+        /* First submit sees pending == 0 (0 polls, enqueues 1 fence); next BATCH - 1 submits
+         * see pending in [1, BATCH - 1] and counter in [1, BATCH - 1] -> still 0 polls. */
+        for (s = 0; s < VKD3D_INLINE_RETIRE_SUBMIT_BATCH; ++s)
+            ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+
+        CHECK(g_test.polls_q0 == 0,
+                "first %u hot submits below high-water skip semaphore poll (polls=%u)",
+                VKD3D_INLINE_RETIRE_SUBMIT_BATCH, g_test.polls_q0);
+        CHECK(vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                vkd3d_memory_order_acquire) == VKD3D_INLINE_RETIRE_SUBMIT_BATCH,
+                "batched submits accumulated %u pending fences",
+                VKD3D_INLINE_RETIRE_SUBMIT_BATCH);
+
+        /* Advance GPU timeline so entries can retire, then issue the batch-boundary submit. */
+        g_test.val_q0 = base_val + VKD3D_INLINE_RETIRE_SUBMIT_BATCH;
+        ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+        CHECK(g_test.polls_q0 == 1,
+                "batch-boundary submit polls semaphore once (polls=%u)", g_test.polls_q0);
+        CHECK(vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                vkd3d_memory_order_acquire) ==
+                VKD3D_INLINE_RETIRE_SUBMIT_BATCH + 1 - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                "batch-boundary try_only retired bounded %u entries (pending=%u)",
+                VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire));
+
+        /* Push pending up to VKD3D_INLINE_RETIRE_HIGH_WATER while GPU timeline stays behind,
+         * then verify the next hot submit polls immediately regardless of batch counter. */
+        while (vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                vkd3d_memory_order_acquire) < VKD3D_INLINE_RETIRE_HIGH_WATER)
+        {
+            ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+        }
+        vkd3d_atomic_uint32_store_explicit(&device->inline_retire_submit_counter, 1,
+                vkd3d_memory_order_relaxed);
+        {
+            unsigned int polls_before = g_test.polls_q0;
+            g_test.val_q0 = vq->submission_timeline_count;
+            ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+            CHECK(g_test.polls_q0 == polls_before + 1,
+                    "high-water pending forces immediate poll on hot submit (before=%u after=%u)",
+                    polls_before, g_test.polls_q0);
+        }
+
+        /* Drain all remaining submissions via full blocking retire. */
+        g_test.val_q0 = vq->submission_timeline_count;
+        d3d12_device_inline_retire(device);
+        CHECK(vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                vkd3d_memory_order_acquire) == 0 && allocs[0]->internal_refcount == 1,
+                "full retire drained all batched submissions (pending=%u ref=%ld)",
+                vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                        vkd3d_memory_order_acquire),
+                (long)allocs[0]->internal_refcount);
+    }
+
     /* 9. Early error return while cmd_on_stack == true (recording list marks device removed
      *    without freeing stack buffer or advancing timeline), and propagates through no-op ECL. */
-    lists[0]->is_recording = true;
-    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
-    lists[0]->is_recording = false;
-    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
-    CHECK(hr == DXGI_ERROR_INVALID_CALL && val == 51 && vq->submission_timeline_count == 51,
-            "recording list on stack fast path returned DXGI_ERROR_INVALID_CALL without advancing timeline (hr=0x%08x val=%llu)",
-            (unsigned int)hr, (unsigned long long)val);
+    {
+        uint64_t pre_err_val = vq->submission_timeline_count;
 
-    g_submit_test.submit_result = VK_SUCCESS;
-    ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 0, NULL);
-    hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
-    CHECK(hr == DXGI_ERROR_INVALID_CALL && val == 51,
-            "device removed reason propagates through QueryQueueSubmissionState after no-op ECL (hr=0x%08x val=%llu)",
-            (unsigned int)hr, (unsigned long long)val);
+        lists[0]->is_recording = true;
+        ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+        lists[0]->is_recording = false;
+        hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+        CHECK(hr == DXGI_ERROR_INVALID_CALL && val == pre_err_val &&
+                vq->submission_timeline_count == pre_err_val,
+                "recording list on stack fast path returned DXGI_ERROR_INVALID_CALL without advancing timeline (hr=0x%08x val=%llu)",
+                (unsigned int)hr, (unsigned long long)val);
+
+        g_submit_test.submit_result = VK_SUCCESS;
+        ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 0, NULL);
+        hr = vkd3d_command_queue_query_submission_state(&q->ID3D12CommandQueue_iface, &val);
+        CHECK(hr == DXGI_ERROR_INVALID_CALL && val == pre_err_val,
+                "device removed reason propagates through QueryQueueSubmissionState after no-op ECL (hr=0x%08x val=%llu)",
+                (unsigned int)hr, (unsigned long long)val);
+    }
 
     /* Cleanly release Q2 (verifies unbind + unmap). */
     ID3D12CommandQueue_Release(&q->ID3D12CommandQueue_iface);

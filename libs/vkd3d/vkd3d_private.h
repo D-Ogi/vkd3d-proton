@@ -1882,6 +1882,24 @@ static inline struct d3d12_desc_split_embedded d3d12_desc_decode_embedded_resour
     return split;
 }
 
+/* amdgpu-wddm fork: track non-temporal WC stores per thread so Close() and ExecuteCommandLists()
+ * emit _mm_sfence() only when this thread actually performed a non-temporal descriptor write. */
+extern VKD3D_THREAD_LOCAL bool vkd3d_tls_has_non_temporal_writes;
+
+static inline void vkd3d_note_non_temporal_write(void)
+{
+    vkd3d_tls_has_non_temporal_writes = true;
+}
+
+static inline void vkd3d_flush_non_temporal_writes(void)
+{
+    if (VKD3D_EXPECT_FALSE(vkd3d_tls_has_non_temporal_writes))
+    {
+        vkd3d_memcpy_non_temporal_barrier();
+        vkd3d_tls_has_non_temporal_writes = false;
+    }
+}
+
 static inline void d3d12_desc_copy_embedded_resource(vkd3d_cpu_descriptor_va_t dst_va,
         vkd3d_cpu_descriptor_va_t src_va, size_t size)
 {
@@ -1897,6 +1915,7 @@ static inline void d3d12_desc_copy_embedded_resource(vkd3d_cpu_descriptor_va_t d
         /* If we don't have metadata it means we're writing to a descriptor buffer,
          * prefer NT writes. */
         vkd3d_memcpy_aligned_non_temporal(dst.payload, src.payload, size);
+        vkd3d_note_non_temporal_write();
     }
     else
     {
@@ -1920,6 +1939,7 @@ static inline void d3d12_desc_copy_embedded_resource_single_32(vkd3d_cpu_descrip
         /* If we don't have metadata it means we're writing to a descriptor buffer,
          * prefer NT writes. */
         vkd3d_memcpy_aligned_32_non_temporal(dst.payload, src.payload);
+        vkd3d_note_non_temporal_write();
     }
     else
     {
@@ -3456,6 +3476,9 @@ struct vkd3d_pipeline_bindings
 
     /* By root parameter index. */
     uint32_t descriptor_tables[VKD3D_MAX_ROOT_PARAMETERS];
+    /* amdgpu-wddm fork: parameters written in descriptor_tables[] since Reset, so Reset clears
+     * only written slots instead of memsetting all 512 bytes. */
+    struct vkd3d_root_parameter_mask descriptor_table_written_mask;
     /* By descriptor set index. */
     uint64_t legacy_descriptor_set_dirty_mask;
 
@@ -3476,6 +3499,29 @@ struct vkd3d_pipeline_bindings
     };
     /* By root parameter index. */
     struct vkd3d_root_parameter_mask root_constant_dirty_mask;
+
+    /* amdgpu-wddm fork: tracked dirty byte span [push_data_dirty_min, push_data_dirty_max) inside
+     * root_constants[] for O(1) coalesced vkCmdPushDataEXT, plus high-water DWORD count for lean Reset. */
+    uint32_t push_data_dirty_min;
+    uint32_t push_data_dirty_max;
+    uint32_t root_argument_high_water;
+};
+
+enum vkd3d_fast_draw_blocker_flags
+{
+    VKD3D_FAST_DRAW_BLOCK_ENV           = 1u << 0,
+    VKD3D_FAST_DRAW_BLOCK_NO_RP         = 1u << 1,
+    VKD3D_FAST_DRAW_BLOCK_PIPELINE      = 1u << 2,
+    VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER  = 1u << 3,
+    VKD3D_FAST_DRAW_BLOCK_DGC           = 1u << 4,
+    VKD3D_FAST_DRAW_BLOCK_PREDICATION   = 1u << 5,
+    VKD3D_FAST_DRAW_BLOCK_PATCH_TOPO    = 1u << 6,
+    VKD3D_FAST_DRAW_BLOCK_TRANSFER      = 1u << 7,
+    VKD3D_FAST_DRAW_BLOCK_RTAS          = 1u << 8,
+    VKD3D_FAST_DRAW_BLOCK_QUERIES       = 1u << 9,
+    VKD3D_FAST_DRAW_BLOCK_GLOBAL_HEAP   = 1u << 10,
+    VKD3D_FAST_DRAW_BLOCK_DSV_LAYOUT    = 1u << 11,
+    VKD3D_FAST_DRAW_BLOCK_BINDINGS      = 1u << 12,
 };
 
 struct vkd3d_dynamic_state
@@ -3483,6 +3529,7 @@ struct vkd3d_dynamic_state
     uint32_t active_flags; /* vkd3d_dynamic_state_flags */
     uint32_t dirty_flags; /* vkd3d_dynamic_state_flags */
     uint32_t dirty_vbos;
+    uint32_t bound_vbos_mask;
 
     uint32_t viewport_count;
     uint32_t scissor_count;
@@ -4194,6 +4241,11 @@ struct d3d12_command_list
     bool is_out_of_memory;
     bool debug_capture;
     bool has_replaced_shaders;
+    /* amdgpu-wddm fork: lazy reset tracking and single-mask fast-draw blocker latch. */
+    bool compute_bindings_touched;
+    bool so_buffers_touched;
+    uint8_t rtv_dirty_count;
+    uint32_t fast_draw_blockers;
 
     struct vkd3d_index_buffer index_buffer;
     struct vkd3d_dgc_batch dgc_batch;
@@ -4353,6 +4405,7 @@ struct d3d12_command_list
 
 HRESULT d3d12_command_list_create(struct d3d12_device *device,
         UINT node_mask, D3D12_COMMAND_LIST_TYPE type, struct d3d12_command_list **list);
+uint32_t d3d12_command_list_debug_compute_fast_draw_blockers(const struct d3d12_command_list *list);
 void d3d12_command_list_execute_bundle_timestamp(d3d12_command_list_iface *iface,
         uint32_t relative_slot, bool top_of_pipe);
 bool d3d12_command_list_reset_query(struct d3d12_command_list *list,
@@ -4824,6 +4877,8 @@ HRESULT d3d12_command_queue_create(struct d3d12_device *device,
 HRESULT d3d12_command_queue_create_inline(struct d3d12_device *device,
         const D3D12_COMMAND_QUEUE_DESC *desc, void *cookie, struct d3d12_command_queue **queue);
 #define VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES 4
+#define VKD3D_INLINE_RETIRE_SUBMIT_BATCH 8u
+#define VKD3D_INLINE_RETIRE_HIGH_WATER 16u
 void d3d12_device_inline_retire_ex(struct d3d12_device *device, bool try_only);
 void d3d12_device_inline_retire(struct d3d12_device *device);
 HRESULT d3d12_device_inline_wait_semaphores(struct d3d12_device *device, uint32_t count,
@@ -7331,6 +7386,7 @@ struct d3d12_device
      * Incremented on enqueue under worker->mutex and decremented only after completion callbacks
      * finish under inline_mutex, so 0 guarantees no pending entries and no in-flight signal. */
     uint32_t inline_pending_fences;
+    uint32_t inline_retire_submit_counter;
 
     /* amdgpu-wddm fork: VKD3D_SAMPLER_ANISOTROPY at device creation, 0 when unset. The driver's per-application
      * Anisotropy setting (1, 2, 4, 8 or 16) for every sampler with a linear minification filter, as DXVK's

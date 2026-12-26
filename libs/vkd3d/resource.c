@@ -6810,7 +6810,10 @@ static void d3d12_descriptor_heap_write_null_descriptor_template_embedded_partia
     src += payload_offset;
 
     if (VKD3D_EXPECT_TRUE(desc.metadata == NULL))
+    {
         vkd3d_memcpy_aligned_non_temporal(desc.payload, src, size);
+        vkd3d_note_non_temporal_write();
+    }
     else
         vkd3d_memcpy_aligned_cached(desc.payload, src, size);
 }
@@ -6831,6 +6834,7 @@ static void d3d12_descriptor_heap_write_null_descriptor_template_embedded(struct
         /* If metadata is packed into the descriptor, it gets cleared to zero here in this copy. */
         vkd3d_memcpy_aligned_non_temporal(desc.payload, src,
                 device->bindless_state.cbv_srv_uav_size);
+        vkd3d_note_non_temporal_write();
     }
     else
     {

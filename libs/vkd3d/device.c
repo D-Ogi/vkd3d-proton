@@ -6746,6 +6746,8 @@ static FORCEINLINE void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_des
     }
 }
 
+VKD3D_THREAD_LOCAL bool vkd3d_tls_has_non_temporal_writes = false;
+
 static FORCEINLINE void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_packed(d3d12_device_iface *iface,
         UINT descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
         const D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
@@ -6781,6 +6783,7 @@ static FORCEINLINE void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_emb
                 vkd3d_memcpy_aligned_64_non_temporal(
                         (void *)dst_descriptor_range_offset.ptr,
                         (const void *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK));
+                vkd3d_note_non_temporal_write();
             }
             else
             {
@@ -6800,6 +6803,7 @@ static FORCEINLINE void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_emb
                         (void *)dst_descriptor_range_offset.ptr,
                         (const void *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK),
                         64 * descriptor_count);
+                vkd3d_note_non_temporal_write();
             }
             else
             {

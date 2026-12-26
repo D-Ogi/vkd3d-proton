@@ -2784,7 +2784,29 @@ static HRESULT d3d12_command_allocator_allocate_command_buffer(struct d3d12_comm
         return E_INVALIDARG;
     }
 
-    memset(&list->cmd, 0, sizeof(list->cmd));
+    /* amdgpu-wddm fork: reset only active sequence scalars and iteration slots instead of
+     * memsetting the full ~1.2 KB d3d12_command_list_sequence (suspend_resume compat arrays
+     * are ~640 B and only touched when tiler suspend/resume fixup buffers are created). */
+    memset(list->cmd.iterations, 0, sizeof(list->cmd.iterations));
+    list->cmd.iteration_count = 0;
+    list->cmd.active_non_inline_running_queries = 0;
+    list->cmd.observes_indirect_argument_barrier = false;
+    list->cmd.has_post_indirect_barrier_work = false;
+    list->cmd.clear_uav.num_pending_image_clears = 0;
+    list->cmd.clear_uav.has_clear_command = false;
+    list->cmd.clear_uav.has_shader_command = false;
+    list->cmd.clear_uav.has_global_barrier = false;
+    list->cmd.clear_uav.has_visible_clear_stage = false;
+    list->cmd.estimated_cost = 0;
+    list->cmd.vk_command_buffer = VK_NULL_HANDLE;
+    list->cmd.vk_query_reset_commands = VK_NULL_HANDLE;
+    list->cmd.vk_post_indirect_barrier_commands = VK_NULL_HANDLE;
+    list->cmd.vk_cleanup_commands = VK_NULL_HANDLE;
+    if (VKD3D_EXPECT_FALSE(list->cmd.suspend_resume.resume.vk_fixup_cmd_buffer != VK_NULL_HANDLE))
+        memset(&list->cmd.suspend_resume.resume, 0, sizeof(list->cmd.suspend_resume.resume));
+    if (VKD3D_EXPECT_FALSE(list->cmd.suspend_resume.suspend.vk_fixup_cmd_buffer != VK_NULL_HANDLE))
+        memset(&list->cmd.suspend_resume.suspend, 0, sizeof(list->cmd.suspend_resume.suspend));
+    list->cmd.suspend_resume.block_resume = false;
     list->cmd.indirect_meta = &list->cmd.iterations[0].indirect_meta;
 
     if (!(list->cmd.iterations[0].vk_command_buffer =
@@ -2897,6 +2919,7 @@ static void d3d12_command_list_begin_new_sequence(struct d3d12_command_list *lis
     d3d12_command_list_invalidate_all_state(list);
     /* Extra special consideration since we're starting a fresh command buffer. */
     list->descriptor_heap.buffers.global_heap_dirty = true;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_GLOBAL_HEAP;
     d3d12_command_list_debug_mark_label(list, "Split", 0.0f, 0.0f, 0.0f, 1.0f);
 }
 
@@ -4079,6 +4102,7 @@ static inline struct d3d12_command_list *impl_from_ID3D12GraphicsCommandList(d3d
 void d3d12_command_list_invalidate_current_pipeline(struct d3d12_command_list *list, bool meta_shader)
 {
     list->current_pipeline = VK_NULL_HANDLE;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_PIPELINE;
 
     /* If we're binding a meta shader, invalidate everything.
      * Next time we bind a user pipeline, we need to reapply all dynamic state. */
@@ -5967,7 +5991,10 @@ static void d3d12_command_list_emit_render_pass_transition(struct d3d12_command_
 
     /* Need to deduce DSV layouts again before we start a new render pass. */
     if (mode == VKD3D_RENDER_PASS_TRANSITION_MODE_END)
+    {
         list->dsv_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_DSV_LAYOUT;
+    }
 
     /* Ignore VRS targets. They have to be in the appropriate resource state here. */
 
@@ -6124,6 +6151,7 @@ static bool d3d12_command_list_enable_query(struct d3d12_command_list *list,
     }
 
     query = &list->active_queries[list->active_queries_count++];
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_QUERIES;
     query->heap = heap;
     query->index = index;
     query->type = type;
@@ -7444,6 +7472,7 @@ void d3d12_command_list_end_current_render_pass(struct d3d12_command_list *list,
         list->rendering_info.state_flags &= ~VKD3D_RENDERING_SUSPENDED;
 
     list->rendering_info.state_flags &= ~VKD3D_RENDERING_ACTIVE;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_NO_RP;
 
     if (list->deferred_read_barrier_count)
         d3d12_command_list_flush_deferred_read_barriers(list);
@@ -7474,8 +7503,19 @@ void d3d12_command_list_end_current_render_pass(struct d3d12_command_list *list,
     d3d12_command_list_end_wbi_batch(list);
 }
 
+static inline void vkd3d_pipeline_bindings_mark_push_data_dirty(struct vkd3d_pipeline_bindings *bindings,
+        uint32_t start, uint32_t end)
+{
+    if (start < bindings->push_data_dirty_min)
+        bindings->push_data_dirty_min = start;
+    if (end > bindings->push_data_dirty_max)
+        bindings->push_data_dirty_max = end;
+}
+
 static void d3d12_command_list_invalidate_push_constants(struct vkd3d_pipeline_bindings *bindings)
 {
+    uint32_t total_size;
+
     if (bindings->root_signature->descriptor_table_count)
         bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
 
@@ -7490,6 +7530,19 @@ static void d3d12_command_list_invalidate_push_constants(struct vkd3d_pipeline_b
     }
 
     bindings->root_constant_dirty_mask = bindings->root_signature->root_constant_mask;
+
+    total_size = bindings->root_signature->descriptor_table_offset +
+            bindings->root_signature->descriptor_table_count * sizeof(uint32_t);
+    if (total_size)
+    {
+        bindings->push_data_dirty_min = 0;
+        bindings->push_data_dirty_max = total_size;
+    }
+    else
+    {
+        bindings->push_data_dirty_min = UINT32_MAX;
+        bindings->push_data_dirty_max = 0;
+    }
 }
 
 void d3d12_command_list_invalidate_root_parameters(struct d3d12_command_list *list,
@@ -7523,6 +7576,12 @@ void d3d12_command_list_invalidate_root_parameters(struct d3d12_command_list *li
 
     d3d12_command_list_invalidate_push_constants(bindings);
 
+    if (bindings == &list->graphics_bindings &&
+            ((bindings->dirty_flags & ~VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS) ||
+             (bindings->root_signature->graphics.flags & VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK) ||
+             !vkd3d_root_parameter_mask_is_empty(&bindings->root_signature->root_descriptor_push_mask)))
+        list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_BINDINGS;
+
     /* This is relevant if the pipeline layout changes, but it's irrelevant for EXT_descriptor_heap. */
     if (invalidate_legacy_descriptor_sets)
     {
@@ -7534,6 +7593,7 @@ void d3d12_command_list_invalidate_root_parameters(struct d3d12_command_list *li
 void d3d12_command_list_invalidate_descriptor_heap(struct d3d12_command_list *list)
 {
     list->descriptor_heap.buffers.global_heap_dirty = true;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_GLOBAL_HEAP;
     WARN("Invalidating descriptor heap due to meta command which is incompatible with heaps.\n");
 }
 
@@ -8143,9 +8203,9 @@ static HRESULT STDMETHODCALLTYPE d3d12_command_list_Close(d3d12_command_list_ifa
     if (!vkd3d_debug_control_is_test_suite())
         d3d12_command_list_debug_mark_end_region(list); /* CommandList region */
 
-    /* Ensure that any non-temporal writes from CopyDescriptors are ordered properly. */
+    /* Ensure that any non-temporal writes from CopyDescriptors on this thread are ordered properly. */
     if (d3d12_device_use_embedded_mutable_descriptors(list->device))
-        vkd3d_memcpy_non_temporal_barrier();
+        vkd3d_flush_non_temporal_writes();
 
     list->rendering_info.state_flags |= VKD3D_RENDERING_END_OF_COMMAND_LIST;
     d3d12_command_list_decay_tracked_state(list);
@@ -8397,11 +8457,44 @@ static void d3d12_command_list_reset_rtv_resolves(struct d3d12_command_list *lis
 static const VkViewport degenerate_viewport = { -1, -1, 1, 1, 0, 1 };
 /* Null scissor seems to be valid however. */
 
+static void d3d12_command_list_reset_bindings(struct vkd3d_pipeline_bindings *bindings)
+{
+    bindings->root_signature = NULL;
+    bindings->static_sampler_set = VK_NULL_HANDLE;
+    bindings->dirty_flags = 0;
+    bindings->legacy_descriptor_set_dirty_mask = 0;
+
+    while (!vkd3d_root_parameter_mask_is_empty(&bindings->descriptor_table_written_mask))
+    {
+        unsigned int idx = vkd3d_root_parameter_mask_iter(&bindings->descriptor_table_written_mask);
+        bindings->descriptor_tables[idx] = 0;
+    }
+
+    while (!vkd3d_root_parameter_mask_is_empty(&bindings->root_descriptor_active_mask))
+    {
+        unsigned int idx = vkd3d_root_parameter_mask_iter(&bindings->root_descriptor_active_mask);
+        memset(&bindings->root_descriptors[idx], 0, sizeof(bindings->root_descriptors[idx]));
+    }
+    vkd3d_root_parameter_mask_clear(&bindings->root_descriptor_dirty_mask);
+
+    if (bindings->root_argument_high_water)
+    {
+        memset(bindings->root_constants, 0, bindings->root_argument_high_water * sizeof(uint32_t));
+        bindings->root_argument_high_water = 0;
+    }
+    vkd3d_root_parameter_mask_clear(&bindings->root_constant_dirty_mask);
+
+    bindings->push_data_dirty_min = UINT32_MAX;
+    bindings->push_data_dirty_max = 0;
+}
+
 static void d3d12_command_list_reset_api_state(struct d3d12_command_list *list,
         ID3D12PipelineState *initial_pipeline_state)
 {
     const VkPhysicalDeviceLimits *limits = &list->device->device_info.properties2.properties.limits;
     d3d12_command_list_iface *iface = &list->ID3D12GraphicsCommandList_iface;
+    struct vkd3d_dynamic_state *dyn_state = &list->dynamic_state;
+    uint32_t bound_vbos;
     unsigned int i;
 
     list->index_buffer.dxgi_format = DXGI_FORMAT_UNKNOWN;
@@ -8409,7 +8502,11 @@ static void d3d12_command_list_reset_api_state(struct d3d12_command_list *list,
 
     list->is_inside_render_pass = false;
     list->render_pass_flags = 0;
-    memset(list->rtvs, 0, sizeof(list->rtvs));
+    if (list->rtv_dirty_count)
+    {
+        memset(list->rtvs, 0, list->rtv_dirty_count * sizeof(list->rtvs[0]));
+        list->rtv_dirty_count = 0;
+    }
     memset(&list->dsv, 0, sizeof(list->dsv));
     d3d12_command_list_reset_rtv_resolves(list);
     list->dsv_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -8433,34 +8530,90 @@ static void d3d12_command_list_reset_api_state(struct d3d12_command_list *list,
     list->current_pipeline = VK_NULL_HANDLE;
     list->command_buffer_pipeline = VK_NULL_HANDLE;
 
-    memset(&list->dynamic_state, 0, sizeof(list->dynamic_state));
-    for (i = 0; i < ARRAY_SIZE(list->dynamic_state.viewports); i++)
-        list->dynamic_state.viewports[i] = degenerate_viewport;
+    /* amdgpu-wddm fork: reset only dirty viewport/scissor/VBO slots instead of memsetting
+     * the full ~2.7 KB dynamic_state. Unwritten slots already hold their default values
+     * (degenerate_viewport for viewports, 0 for scissors and VBO arrays). */
+    for (i = 0; i < dyn_state->viewport_count; i++)
+        dyn_state->viewports[i] = degenerate_viewport;
+    if (dyn_state->scissor_count)
+        memset(dyn_state->scissors, 0, dyn_state->scissor_count * sizeof(dyn_state->scissors[0]));
 
-    list->dynamic_state.blend_constants[0] = D3D12_DEFAULT_BLEND_FACTOR_RED;
-    list->dynamic_state.blend_constants[1] = D3D12_DEFAULT_BLEND_FACTOR_GREEN;
-    list->dynamic_state.blend_constants[2] = D3D12_DEFAULT_BLEND_FACTOR_BLUE;
-    list->dynamic_state.blend_constants[3] = D3D12_DEFAULT_BLEND_FACTOR_ALPHA;
+    bound_vbos = dyn_state->bound_vbos_mask;
+    while (bound_vbos)
+    {
+        unsigned int slot = vkd3d_bitmask_iter32(&bound_vbos);
+        dyn_state->vertex_buffers[slot] = VK_NULL_HANDLE;
+        dyn_state->vertex_offsets[slot] = 0;
+        dyn_state->vertex_sizes[slot] = 0;
+        dyn_state->vertex_strides[slot] = 0;
+        dyn_state->vertex_buffer_vas[slot] = 0;
+    }
 
-    list->dynamic_state.min_depth_bounds = 0.0f;
-    list->dynamic_state.max_depth_bounds = 1.0f;
+    dyn_state->active_flags = 0;
+    dyn_state->dirty_flags = 0;
+    dyn_state->dirty_vbos = 0;
+    dyn_state->bound_vbos_mask = 0;
+    dyn_state->viewport_count = 0;
+    dyn_state->scissor_count = 0;
+    dyn_state->rasterization_samples = 0;
+    dyn_state->view_mask = 0;
+    dyn_state->view_id = 0;
+    dyn_state->view_layer_count = 0;
+    dyn_state->multiple_viewports = false;
+    dyn_state->stencil_front.reference = 0;
+    dyn_state->stencil_front.write_mask = 0;
+    dyn_state->stencil_back.reference = 0;
+    dyn_state->stencil_back.write_mask = 0;
+    dyn_state->dsv_plane_write_enable = 0;
+    dyn_state->depth_bias.constant_factor = 0.0f;
+    dyn_state->depth_bias.clamp = 0.0f;
+    dyn_state->depth_bias.slope_factor = 0.0f;
+    dyn_state->index_buffer_strip_cut_value = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+    dyn_state->vertex_view_mask = 0;
+    dyn_state->vertex_view_generation = 0;
+    dyn_state->sample_positions.num_samples = 0;
+    dyn_state->sample_positions.num_pixels = 0;
+    dyn_state->pipeline_stack_size = 0;
 
-    list->dynamic_state.primitive_topology = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
-    list->dynamic_state.vk_primitive_topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    dyn_state->blend_constants[0] = D3D12_DEFAULT_BLEND_FACTOR_RED;
+    dyn_state->blend_constants[1] = D3D12_DEFAULT_BLEND_FACTOR_GREEN;
+    dyn_state->blend_constants[2] = D3D12_DEFAULT_BLEND_FACTOR_BLUE;
+    dyn_state->blend_constants[3] = D3D12_DEFAULT_BLEND_FACTOR_ALPHA;
 
-    list->dynamic_state.fragment_shading_rate.fragment_size = (VkExtent2D) { 1u, 1u };
-    list->dynamic_state.fragment_shading_rate.combiner_ops[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
-    list->dynamic_state.fragment_shading_rate.combiner_ops[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+    dyn_state->min_depth_bounds = 0.0f;
+    dyn_state->max_depth_bounds = 1.0f;
 
-    memset(&list->graphics_bindings, 0, sizeof(list->graphics_bindings));
-    memset(&list->compute_bindings, 0, sizeof(list->compute_bindings));
-    memset(&list->descriptor_heap, 0, sizeof(list->descriptor_heap));
+    dyn_state->primitive_topology = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
+    dyn_state->vk_primitive_topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+
+    dyn_state->fragment_shading_rate.fragment_size = (VkExtent2D) { 1u, 1u };
+    dyn_state->fragment_shading_rate.combiner_ops[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+    dyn_state->fragment_shading_rate.combiner_ops[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+
+    d3d12_command_list_reset_bindings(&list->graphics_bindings);
+    if (list->compute_bindings_touched)
+    {
+        d3d12_command_list_reset_bindings(&list->compute_bindings);
+        list->compute_bindings_touched = false;
+    }
+
+    if (d3d12_device_use_descriptor_heap(list->device))
+    {
+        memset(&list->descriptor_heap.buffers.resource, 0, sizeof(list->descriptor_heap.buffers.resource));
+        memset(&list->descriptor_heap.buffers.sampler, 0, sizeof(list->descriptor_heap.buffers.sampler));
+        list->descriptor_heap.buffers.global_heap_dirty = false;
+    }
+    else
+    {
+        memset(&list->descriptor_heap, 0, sizeof(list->descriptor_heap));
+    }
 
     if (vkd3d_descriptor_debug_active_instruction_qa_checks())
     {
         /* Even if root signature does not have root descriptors, force us to go through that path. */
         vkd3d_root_parameter_mask_fill(&list->graphics_bindings.root_descriptor_dirty_mask);
         vkd3d_root_parameter_mask_fill(&list->compute_bindings.root_descriptor_dirty_mask);
+        list->compute_bindings_touched = true;
     }
 
     d3d12_command_list_init_default_descriptor_buffers(list);
@@ -8470,14 +8623,20 @@ static void d3d12_command_list_reset_api_state(struct d3d12_command_list *list,
     memset(&list->wg_state, 0, sizeof(list->wg_state));
     list->active_pipeline_type = VKD3D_PIPELINE_TYPE_NONE;
 
-    memset(list->so_buffers, 0, sizeof(list->so_buffers));
-    memset(list->so_buffer_offsets, 0, sizeof(list->so_buffer_offsets));
-    memset(list->so_buffer_sizes, 0, sizeof(list->so_buffer_sizes));
-    memset(list->so_counter_buffers, 0, sizeof(list->so_counter_buffers));
-    memset(list->so_counter_buffer_offsets, 0, sizeof(list->so_counter_buffer_offsets));
+    if (VKD3D_EXPECT_FALSE(list->so_buffers_touched))
+    {
+        memset(list->so_buffers, 0, sizeof(list->so_buffers));
+        memset(list->so_buffer_offsets, 0, sizeof(list->so_buffer_offsets));
+        memset(list->so_buffer_sizes, 0, sizeof(list->so_buffer_sizes));
+        memset(list->so_counter_buffers, 0, sizeof(list->so_counter_buffers));
+        memset(list->so_counter_buffer_offsets, 0, sizeof(list->so_counter_buffer_offsets));
+        list->so_buffers_touched = false;
+    }
 
     list->cbv_srv_uav_descriptors_view = NULL;
     list->vrs_image = NULL;
+    list->fast_draw_blockers = VKD3D_FAST_DRAW_BLOCK_NO_RP | VKD3D_FAST_DRAW_BLOCK_PIPELINE |
+            VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER;
 
     ID3D12GraphicsCommandList10_SetPipelineState(iface, initial_pipeline_state);
 }
@@ -8516,7 +8675,8 @@ static void d3d12_command_list_reset_internal_state(struct d3d12_command_list *l
     list->submit_allocator = NULL;
     list->dgc_batch.draws_count = 0;
     list->bc250_named.top = 0;
-    memset(list->bc250_hint, 0, sizeof(list->bc250_hint));
+    if (vkd3d_barrier_stats_on())
+        memset(list->bc250_hint, 0, sizeof(list->bc250_hint));
 
 #ifdef VKD3D_ENABLE_PROFILING
     vkd3d_timestamp_profiler_reset_command_list(list->device->timestamp_profiler, list);
@@ -8539,6 +8699,7 @@ void d3d12_command_list_invalidate_all_state(struct d3d12_command_list *list)
     d3d12_command_list_invalidate_root_parameters(list, &list->graphics_bindings, true, NULL);
     d3d12_command_list_invalidate_root_parameters(list, &list->compute_bindings, true, NULL);
     list->index_buffer.is_dirty = true;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER;
 }
 
 static HRESULT STDMETHODCALLTYPE d3d12_command_list_Reset(d3d12_command_list_iface *iface,
@@ -8831,6 +8992,7 @@ static bool d3d12_command_list_update_raygen_pipeline(struct d3d12_command_list 
                     WARN("No compute root signature bound for DispatchRays, "
                             "falling back to RTPSO variant %u.\n", i);
                     list->rt_state_variant = &list->rt_state->pipelines[i];
+                    list->compute_bindings_touched = true;
                     d3d12_command_list_set_root_signature(list,
                             &list->compute_bindings, list->rt_state_variant->global_root_signature);
                     break;
@@ -9132,96 +9294,45 @@ static void d3d12_command_list_update_descriptor_table_offsets(struct d3d12_comm
 
 /* amdgpu-wddm fork: on VK_EXT_descriptor_heap, raw VA root descriptors, root 32-bit constants and
  * descriptor table offsets live contiguously in bindings->root_constants at their exact push-data
- * offsets [0, descriptor_table_offset + descriptor_table_count * 4). Any clean slot inside
- * [min_offset, max_offset) holds the last pushed root argument for that slot because every
- * push-data invalidation marks all three regions dirty, so one vkCmdPushDataEXT updates all dirty
- * root arguments at once without gathering or copying. */
+ * offsets [0, descriptor_table_offset + descriptor_table_count * 4). The root setters track the
+ * dirty byte span [push_data_dirty_min, push_data_dirty_max) directly so draws issue one O(1)
+ * vkCmdPushDataEXT without scanning bitmasks, gathering, or zeroing the info struct via memset. */
 static inline void d3d12_command_list_update_heap_push_data(struct d3d12_command_list *list,
         struct vkd3d_pipeline_bindings *bindings)
 {
-    const struct d3d12_root_signature *root_signature = bindings->root_signature;
-    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
-    uint32_t min_offset = UINT32_MAX;
-    uint32_t max_offset = 0;
+    uint32_t min_offset = bindings->push_data_dirty_min;
+    uint32_t max_offset = bindings->push_data_dirty_max;
 
-    if (!vkd3d_root_parameter_mask_is_empty(&bindings->root_descriptor_dirty_mask))
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+    if (bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS)
+        d3d12_command_list_validate_descriptor_table_offsets(list, bindings);
+#endif
+
+    if (VKD3D_EXPECT_TRUE(min_offset < max_offset))
     {
-        struct vkd3d_root_parameter_mask dirty_vas = bindings->root_descriptor_dirty_mask;
-        vkd3d_root_parameter_mask_and(&dirty_vas, &root_signature->root_descriptor_raw_va_mask);
-
-        while (!vkd3d_root_parameter_mask_is_empty(&dirty_vas))
+        const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+        VkPushDataInfoEXT info =
         {
-            unsigned int idx = vkd3d_root_parameter_mask_iter(&dirty_vas);
-            uint32_t va_idx = root_signature_get_root_descriptor(root_signature,
-                    idx)->descriptor.raw_va_root_descriptor_index;
-            uint32_t start = va_idx * sizeof(VkDeviceAddress);
-            uint32_t end = start + sizeof(VkDeviceAddress);
-
-            if (start < min_offset)
-                min_offset = start;
-            if (end > max_offset)
-                max_offset = end;
-        }
-
-        vkd3d_root_parameter_mask_clear(&bindings->root_descriptor_dirty_mask);
-    }
-
-    if (!vkd3d_root_parameter_mask_is_empty(&bindings->root_constant_dirty_mask))
-    {
-        struct vkd3d_root_parameter_mask dirty_consts = bindings->root_constant_dirty_mask;
-        vkd3d_root_parameter_mask_and(&dirty_consts, &root_signature->root_constant_mask);
-
-        while (!vkd3d_root_parameter_mask_is_empty(&dirty_consts))
-        {
-            unsigned int idx = vkd3d_root_parameter_mask_iter(&dirty_consts);
-            const struct vkd3d_shader_root_constant *c =
-                    root_signature_get_32bit_constants(root_signature, idx);
-
-            if (c->constant_count)
+            .sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT,
+            .pNext = NULL,
+            .offset = min_offset,
+            .data =
             {
-                uint32_t start = c->constant_index * sizeof(uint32_t);
-                uint32_t end = (c->constant_index + c->constant_count) * sizeof(uint32_t);
+                .address = (const uint8_t *)bindings->root_constants + min_offset,
+                .size = max_offset - min_offset,
+            },
+        };
 
-                if (start < min_offset)
-                    min_offset = start;
-                if (end > max_offset)
-                    max_offset = end;
-            }
-        }
+        assert(max_offset <= sizeof(bindings->root_constants));
+        VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &info));
 
+        bindings->push_data_dirty_min = UINT32_MAX;
+        bindings->push_data_dirty_max = 0;
+        vkd3d_root_parameter_mask_clear(&bindings->root_descriptor_dirty_mask);
         vkd3d_root_parameter_mask_clear(&bindings->root_constant_dirty_mask);
     }
 
-    if (bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS)
-    {
-#ifdef VKD3D_ENABLE_BREADCRUMBS
-        d3d12_command_list_validate_descriptor_table_offsets(list, bindings);
-#endif
-        if (root_signature->descriptor_table_count)
-        {
-            uint32_t start = root_signature->descriptor_table_offset;
-            uint32_t end = start + root_signature->descriptor_table_count * sizeof(uint32_t);
-
-            if (start < min_offset)
-                min_offset = start;
-            if (end > max_offset)
-                max_offset = end;
-        }
-
-        bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
-    }
-
-    if (min_offset < max_offset)
-    {
-        VkPushDataInfoEXT info;
-        assert(max_offset <= sizeof(bindings->root_constants));
-        memset(&info, 0, sizeof(info));
-        info.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
-        info.offset = min_offset;
-        info.data.address = (const uint8_t *)bindings->root_constants + min_offset;
-        info.data.size = max_offset - min_offset;
-        VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &info));
-    }
+    bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
 }
 
 static void vk_write_descriptor_set_from_root_descriptor(struct d3d12_command_list *list,
@@ -10807,6 +10918,7 @@ static bool d3d12_command_list_fixup_null_xfb_buffers(struct d3d12_command_list 
         list->so_buffers[i] = scratch.buffer;
         list->so_buffer_offsets[i] = scratch.offset;
         list->so_buffer_sizes[i] = 0;
+        list->so_buffers_touched = true;
     }
 
     return true;
@@ -11517,59 +11629,87 @@ static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced_one_view(d3d12_co
     VKD3D_BREADCRUMB_COMMAND(DRAW);
 }
 
-/* amdgpu-wddm fork: direct authoritative-field check for steady-state graphics draws on
- * VK_EXT_descriptor_heap. Checking the exact state fields directly avoids a maintained
- * blocker bitmask across state setters, making stale-flag regressions impossible. */
-static inline bool d3d12_command_list_can_fast_draw(const struct d3d12_command_list *list, bool indexed)
+/* amdgpu-wddm fork: authoritative computation of every non-dynamic-state fast-draw blocker.
+ * The slow draw path refreshes list->fast_draw_blockers from this function after draw prep,
+ * while state setters only ever latch blocker bits on (never clear), so the hot draw check
+ * reduces to ((list->fast_draw_blockers & mask) | list->dynamic_state.dirty_flags) == 0. */
+static uint32_t d3d12_command_list_compute_fast_draw_blockers(const struct d3d12_command_list *list)
 {
     const struct vkd3d_pipeline_bindings *bindings = &list->graphics_bindings;
     const struct d3d12_root_signature *rs = bindings->root_signature;
-    uint64_t blockers;
+    uint32_t blockers = 0;
 
-    if (vkd3d_barrier_stats_on() || TRACE_ON() || vkd3d_descriptor_debug_active_instruction_qa_checks())
-        return false;
+    if (!d3d12_device_use_descriptor_heap(list->device) ||
+            vkd3d_barrier_stats_on() || TRACE_ON() ||
+            vkd3d_descriptor_debug_active_instruction_qa_checks())
+        blockers |= VKD3D_FAST_DRAW_BLOCK_ENV;
 #ifdef VKD3D_ENABLE_BREADCRUMBS
     if (VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS))
-        return false;
+        blockers |= VKD3D_FAST_DRAW_BLOCK_ENV;
 #endif
 #ifdef VKD3D_ENABLE_PROFILING
     if (list->device->timestamp_profiler)
-        return false;
+        blockers |= VKD3D_FAST_DRAW_BLOCK_ENV;
 #endif
 
-    if (!d3d12_device_use_descriptor_heap(list->device))
-        return false;
+    if (!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE))
+        blockers |= VKD3D_FAST_DRAW_BLOCK_NO_RP;
 
-    if (!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE) ||
-            !list->current_pipeline || !list->state ||
+    if (!list->current_pipeline || !list->state ||
             list->active_pipeline_type != VKD3D_PIPELINE_TYPE_GRAPHICS ||
-            list->state->pipeline_type != VKD3D_PIPELINE_TYPE_GRAPHICS)
+            list->state->pipeline_type != VKD3D_PIPELINE_TYPE_GRAPHICS ||
+            list->state->graphics.multiview.count ||
+            list->state->graphics.multiview.dynamic_data)
+        blockers |= VKD3D_FAST_DRAW_BLOCK_PIPELINE;
+
+    if (list->index_buffer.is_dirty)
+        blockers |= VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER;
+    if (list->dgc_batch.draws_count)
+        blockers |= VKD3D_FAST_DRAW_BLOCK_DGC;
+    if (list->predication.fallback_enabled)
+        blockers |= VKD3D_FAST_DRAW_BLOCK_PREDICATION;
+    if (list->dynamic_state.vk_primitive_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
+        blockers |= VKD3D_FAST_DRAW_BLOCK_PATCH_TOPO;
+    if (list->transfer_batch.batch_type != VKD3D_BATCH_TYPE_NONE ||
+            list->transfer_batch.read_after_write_hazard_stages ||
+            list->transfer_batch.shader_resource_execution_stages_are_idle)
+        blockers |= VKD3D_FAST_DRAW_BLOCK_TRANSFER;
+    if (list->rtas_batch.build_info_count || list->rtas_batch.postbuild_infos_count)
+        blockers |= VKD3D_FAST_DRAW_BLOCK_RTAS;
+    if (list->active_queries_count)
+        blockers |= VKD3D_FAST_DRAW_BLOCK_QUERIES;
+    if (list->descriptor_heap.buffers.global_heap_dirty)
+        blockers |= VKD3D_FAST_DRAW_BLOCK_GLOBAL_HEAP;
+    if (list->dsv_layout == VK_IMAGE_LAYOUT_UNDEFINED && list->dsv.resource != NULL)
+        blockers |= VKD3D_FAST_DRAW_BLOCK_DSV_LAYOUT;
+
+    if (rs && ((bindings->dirty_flags & ~VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS) ||
+            (rs->graphics.flags & VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK) ||
+            !vkd3d_root_parameter_mask_is_empty(&rs->root_descriptor_push_mask)))
+        blockers |= VKD3D_FAST_DRAW_BLOCK_BINDINGS;
+
+    return blockers;
+}
+
+uint32_t d3d12_command_list_debug_compute_fast_draw_blockers(const struct d3d12_command_list *list)
+{
+    return d3d12_command_list_compute_fast_draw_blockers(list);
+}
+
+static inline bool d3d12_command_list_can_fast_draw(const struct d3d12_command_list *list, bool indexed)
+{
+    uint32_t mask = indexed ? ~0u : ~VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER;
+
+    if (vkd3d_barrier_stats_on() || TRACE_ON())
         return false;
 
-    blockers = list->dynamic_state.dirty_flags
-            | (indexed ? (uint64_t)list->index_buffer.is_dirty : 0u)
-            | list->dgc_batch.draws_count
-            | (uint64_t)list->predication.fallback_enabled
-            | (uint64_t)(list->dynamic_state.vk_primitive_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
-            | (uint64_t)(list->transfer_batch.batch_type != VKD3D_BATCH_TYPE_NONE)
-            | list->transfer_batch.read_after_write_hazard_stages
-            | list->transfer_batch.shader_resource_execution_stages_are_idle
-            | list->rtas_batch.build_info_count
-            | list->rtas_batch.postbuild_infos_count
-            | list->active_queries_count
-            | (uint64_t)list->descriptor_heap.buffers.global_heap_dirty
-            | (uint64_t)(list->dsv_layout == VK_IMAGE_LAYOUT_UNDEFINED && list->dsv.resource != NULL)
-            | list->state->graphics.multiview.count
-            | (uint64_t)list->state->graphics.multiview.dynamic_data;
-
-    if (rs)
+    if (VKD3D_EXPECT_TRUE(((list->fast_draw_blockers & mask) | list->dynamic_state.dirty_flags) == 0))
     {
-        blockers |= (bindings->dirty_flags & ~VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS)
-                | (rs->graphics.flags & VKD3D_ROOT_SIGNATURE_USE_PUSH_CONSTANT_UNIFORM_BLOCK)
-                | (uint64_t)!vkd3d_root_parameter_mask_is_empty(&rs->root_descriptor_push_mask);
+        assert((d3d12_command_list_compute_fast_draw_blockers(list) & mask) == 0);
+        return true;
     }
 
-    return blockers == 0;
+    return false;
 }
 
 static VKD3D_NOINLINE void d3d12_command_list_draw_instanced_slow(d3d12_command_list_iface *iface,
@@ -11588,6 +11728,7 @@ static VKD3D_NOINLINE void d3d12_command_list_draw_instanced_slow(d3d12_command_
         d3d12_command_list_DrawInstanced_one_view(iface, vertex_count_per_instance, instance_count, start_vertex_location, start_instance_location);
     }
     d3d12_command_list_end_view_draw(list, &scope);
+    list->fast_draw_blockers = d3d12_command_list_compute_fast_draw_blockers(list);
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_DrawInstanced(d3d12_command_list_iface *iface,
@@ -11743,6 +11884,7 @@ static VKD3D_NOINLINE void d3d12_command_list_draw_indexed_instanced_slow(d3d12_
         d3d12_command_list_DrawIndexedInstanced_one_view(iface, index_count_per_instance, instance_count, start_vertex_location, base_vertex_location, start_instance_location);
     }
     d3d12_command_list_end_view_draw(list, &scope);
+    list->fast_draw_blockers = d3d12_command_list_compute_fast_draw_blockers(list);
 }
 
 static void STDMETHODCALLTYPE d3d12_command_list_DrawIndexedInstanced(d3d12_command_list_iface *iface,
@@ -14128,6 +14270,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_CopyTextureRegion(d3d12_command
         d3d12_command_list_end_transfer_batch(list, false);
         /* end_transfer_batch resets the batch_type to NONE, so we need to restore it here. */
         list->transfer_batch.batch_type = copy_info.batch_type;
+        if (copy_info.batch_type != VKD3D_BATCH_TYPE_NONE)
+            list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_TRANSFER;
         fused_aspect_info = NULL;
     }
 
@@ -14448,6 +14592,8 @@ static void d3d12_command_list_begin_transfer(struct d3d12_command_list *list)
         /* Any possible RESOURCE -> COPY_DEST barrier has been resolved now.
          * Until we observe actual resource work, we can ignore any further RESOURCE -> COPY_DEST barrier. */
         list->transfer_batch.shader_resource_execution_stages_are_idle |= vk_memory_barrier.srcStageMask;
+        if (vk_memory_barrier.srcStageMask)
+            list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_TRANSFER;
 
         if (vkd3d_barrier_stats_on())
             d3d12_command_list_name_copies(list, &dep_info, &names, &copies);
@@ -14662,6 +14808,8 @@ static void d3d12_command_list_ensure_transfer_batch(struct d3d12_command_list *
     {
         d3d12_command_list_end_transfer_batch(list, false);
         list->transfer_batch.batch_type = type;
+        if (type != VKD3D_BATCH_TYPE_NONE)
+            list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_TRANSFER;
     }
 }
 
@@ -16158,6 +16306,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetPrimitiveTopology(d3d12_co
 
     dyn_state->primitive_topology = topology;
     dyn_state->vk_primitive_topology = vk_topology_from_d3d12_topology(topology);
+    if (dyn_state->vk_primitive_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)
+        list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_PATCH_TOPO;
     d3d12_command_list_invalidate_current_pipeline(list, false);
     dyn_state->dirty_flags |=
             VKD3D_DYNAMIC_STATE_TOPOLOGY |
@@ -16493,6 +16643,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPipelineState(d3d12_command_
             }
 
             list->active_pipeline_type = state->pipeline_type;
+            if (state->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE)
+                list->compute_bindings_touched = true;
         }
         else
             list->active_pipeline_type = VKD3D_PIPELINE_TYPE_NONE;
@@ -17105,6 +17257,8 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
                     list->transfer_batch.write_after_read_hazard_stages, 0,
                     VK_PIPELINE_STAGE_2_COPY_BIT, 0);
             list->transfer_batch.shader_resource_execution_stages_are_idle |= list->transfer_batch.write_after_read_hazard_stages;
+            if (list->transfer_batch.write_after_read_hazard_stages)
+                list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_TRANSFER;
             list->transfer_batch.write_after_read_hazard_stages = 0;
         }
     }
@@ -17421,6 +17575,8 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
         d3d12_command_list_debug_mark_label(list, "Defer RESOURCE -> COPY_DEST", 1.0f, 1.0f, 0.0f, 1.0f);
 
     list->transfer_batch.read_after_write_hazard_stages |= read_after_write_stages;
+    if (read_after_write_stages)
+        list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_TRANSFER;
     list->transfer_batch.write_after_read_hazard_stages |= write_after_read_stages;
     return true;
 }
@@ -18096,15 +18252,25 @@ static void d3d12_command_list_set_descriptor_heaps(struct d3d12_command_list *l
         {
             const struct d3d12_root_signature *rs = list->graphics_bindings.root_signature;
             if (rs->descriptor_table_count)
+            {
                 memset(&list->graphics_bindings.root_constants[rs->descriptor_table_offset / sizeof(uint32_t)],
                         0, rs->descriptor_table_count * sizeof(uint32_t));
+                vkd3d_pipeline_bindings_mark_push_data_dirty(&list->graphics_bindings,
+                        rs->descriptor_table_offset,
+                        rs->descriptor_table_offset + rs->descriptor_table_count * sizeof(uint32_t));
+            }
         }
         if (list->compute_bindings.root_signature)
         {
             const struct d3d12_root_signature *rs = list->compute_bindings.root_signature;
             if (rs->descriptor_table_count)
+            {
                 memset(&list->compute_bindings.root_constants[rs->descriptor_table_offset / sizeof(uint32_t)],
                         0, rs->descriptor_table_count * sizeof(uint32_t));
+                vkd3d_pipeline_bindings_mark_push_data_dirty(&list->compute_bindings,
+                        rs->descriptor_table_offset,
+                        rs->descriptor_table_offset + rs->descriptor_table_count * sizeof(uint32_t));
+            }
         }
     }
 }
@@ -18160,6 +18326,7 @@ static void d3d12_command_list_set_descriptor_heaps_buffers(struct d3d12_command
         return;
 
     list->descriptor_heap.buffers.global_heap_dirty = true;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_GLOBAL_HEAP;
     /* Invalidation is a bit more aggressive for descriptor buffers.
      * We also need to invalidate any push descriptors. */
     d3d12_command_list_invalidate_root_parameters(list, &list->graphics_bindings, true, NULL);
@@ -18221,6 +18388,8 @@ static void d3d12_command_list_set_descriptor_heaps_sets(struct d3d12_command_li
 
     vkd3d_pipeline_bindings_set_dirty_sets(&list->graphics_bindings, dirty_mask);
     vkd3d_pipeline_bindings_set_dirty_sets(&list->compute_bindings, dirty_mask);
+    list->compute_bindings_touched = true;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_BINDINGS;
 
     if (dirty_mask && VKD3D_CONFIG_FLAG_IS_SET(CLEAR_TABLE_OFFSETS_ON_REBIND))
     {
@@ -18282,10 +18451,13 @@ static inline void d3d12_command_list_store_descriptor_table_offset(struct vkd3d
 {
     if (vkd3d_root_parameter_mask_test(&root_signature->descriptor_table_mask, index))
     {
-        uint32_t first_table_dword = root_signature->descriptor_table_offset / sizeof(uint32_t);
-        bindings->root_constants[first_table_dword +
-                root_signature_get_descriptor_table(root_signature, index)->table_index] =
-                bindings->descriptor_tables[index];
+        uint32_t dword_idx = root_signature->descriptor_table_offset / sizeof(uint32_t) +
+                root_signature_get_descriptor_table(root_signature, index)->table_index;
+        bindings->root_constants[dword_idx] = bindings->descriptor_tables[index];
+        if (dword_idx + 1 > bindings->root_argument_high_water)
+            bindings->root_argument_high_water = dword_idx + 1;
+        vkd3d_pipeline_bindings_mark_push_data_dirty(bindings,
+                dword_idx * sizeof(uint32_t), (dword_idx + 1) * sizeof(uint32_t));
     }
 }
 
@@ -18295,8 +18467,12 @@ static void d3d12_command_list_gather_root_argument_slices(struct vkd3d_pipeline
     struct vkd3d_root_parameter_mask root_descriptor_mask = root_signature->root_descriptor_raw_va_mask;
     struct vkd3d_root_parameter_mask descriptor_table_mask = root_signature->descriptor_table_mask;
     uint32_t first_table_dword = root_signature->descriptor_table_offset / sizeof(uint32_t);
+    uint32_t end_dword = first_table_dword + root_signature->descriptor_table_count;
     unsigned int root_parameter_index;
     unsigned int va_idx = 0;
+
+    if (end_dword > bindings->root_argument_high_water)
+        bindings->root_argument_high_water = end_dword;
 
     while (!vkd3d_root_parameter_mask_is_empty(&root_descriptor_mask))
     {
@@ -18338,6 +18514,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRootSignature(d3d12_c
 
     TRACE("iface %p, root_signature %p.\n", iface, root_signature);
 
+    list->compute_bindings_touched = true;
     d3d12_command_list_set_root_signature(list, &list->compute_bindings,
             impl_from_ID3D12RootSignature(root_signature));
 
@@ -18407,6 +18584,7 @@ static inline void d3d12_command_list_set_descriptor_table_embedded(struct d3d12
 
     bindings->descriptor_tables[index] = d3d12_desc_heap_offset_from_embedded_gpu_handle(
             base_descriptor, cbv_srv_uav_size_log2, sampler_size_log2);
+    vkd3d_root_parameter_mask_set(&bindings->descriptor_table_written_mask, index);
 
     if (root_signature)
     {
@@ -18420,7 +18598,11 @@ static inline void d3d12_command_list_set_descriptor_table_embedded(struct d3d12
         if (root_signature->descriptor_table_count)
             bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
         if (root_signature->hoist_info.num_desc)
+        {
             bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS;
+            if (bindings == &list->graphics_bindings)
+                list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_BINDINGS;
+        }
     }
 
     VKD3D_BREADCRUMB_AUX32(index);
@@ -18446,6 +18628,7 @@ static inline void d3d12_command_list_set_descriptor_table(struct d3d12_command_
 
     assert(index < ARRAY_SIZE(bindings->descriptor_tables));
     bindings->descriptor_tables[index] = d3d12_desc_heap_offset_from_gpu_handle(base_descriptor);
+    vkd3d_root_parameter_mask_set(&bindings->descriptor_table_written_mask, index);
 
     if (root_signature)
     {
@@ -18459,7 +18642,11 @@ static inline void d3d12_command_list_set_descriptor_table(struct d3d12_command_
         if (root_signature->descriptor_table_count)
             bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
         if (root_signature->hoist_info.num_desc)
+        {
             bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS;
+            if (bindings == &list->graphics_bindings)
+                list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_BINDINGS;
+        }
     }
 
     VKD3D_BREADCRUMB_AUX32(index);
@@ -18478,6 +18665,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRootDescriptorTable_#
     TRACE("iface %p, root_parameter_index %u, base_descriptor %#"PRIx64".\n", \
             iface, root_parameter_index, base_descriptor.ptr); \
  \
+    list->compute_bindings_touched = true; \
     d3d12_command_list_set_descriptor_table_embedded(list, &list->compute_bindings, \
             root_parameter_index, base_descriptor, resource_log2, sampler_log2); \
 } \
@@ -18511,6 +18699,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRootDescriptorTable_d
     TRACE("iface %p, root_parameter_index %u, base_descriptor %#"PRIx64".\n",
             iface, root_parameter_index, base_descriptor.ptr);
 
+    list->compute_bindings_touched = true;
     d3d12_command_list_set_descriptor_table(list, &list->compute_bindings,
             root_parameter_index, base_descriptor);
 }
@@ -18537,9 +18726,18 @@ static void d3d12_command_list_set_root_constants(struct d3d12_command_list *lis
     VKD3D_UNUSED unsigned int i;
 
     c = root_signature_get_32bit_constants(root_signature, index);
-    memcpy(&bindings->root_constants[c->constant_index + offset], data, count * sizeof(uint32_t));
+    if (count)
+    {
+        uint32_t start_dword = c->constant_index + offset;
+        uint32_t end_dword = start_dword + count;
 
-    vkd3d_root_parameter_mask_set(&bindings->root_constant_dirty_mask, index);
+        memcpy(&bindings->root_constants[start_dword], data, count * sizeof(uint32_t));
+        if (end_dword > bindings->root_argument_high_water)
+            bindings->root_argument_high_water = end_dword;
+        vkd3d_pipeline_bindings_mark_push_data_dirty(bindings,
+                start_dword * sizeof(uint32_t), end_dword * sizeof(uint32_t));
+        vkd3d_root_parameter_mask_set(&bindings->root_constant_dirty_mask, index);
+    }
 
 #ifdef VKD3D_ENABLE_BREADCRUMBS
     for (i = 0; i < count; i++)
@@ -18560,6 +18758,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRoot32BitConstant(d3d
     TRACE("iface %p, root_parameter_index %u, data 0x%08x, dst_offset %u.\n",
             iface, root_parameter_index, data, dst_offset);
 
+    list->compute_bindings_touched = true;
     d3d12_command_list_set_root_constants(list, &list->compute_bindings,
             root_parameter_index, dst_offset, 1, &data);
 }
@@ -18584,6 +18783,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRoot32BitConstants(d3
     TRACE("iface %p, root_parameter_index %u, constant_count %u, data %p, dst_offset %u.\n",
             iface, root_parameter_index, constant_count, data, dst_offset);
 
+    list->compute_bindings_touched = true;
     d3d12_command_list_set_root_constants(list, &list->compute_bindings,
             root_parameter_index, dst_offset, constant_count, data);
 }
@@ -18693,8 +18893,15 @@ static void d3d12_command_list_set_root_descriptor(struct d3d12_command_list *li
     {
         const struct vkd3d_shader_root_parameter *param =
                 root_signature_get_root_descriptor(bindings->root_signature, index);
+        uint32_t va_idx = param->descriptor.raw_va_root_descriptor_index;
+        uint32_t start = va_idx * sizeof(VkDeviceAddress);
+        uint32_t end_dword = (va_idx + 1) * 2;
+
         d3d12_command_list_set_root_descriptor_va(list, descriptor, gpu_address);
-        bindings->root_descriptor_vas[param->descriptor.raw_va_root_descriptor_index] = gpu_address;
+        bindings->root_descriptor_vas[va_idx] = gpu_address;
+        if (end_dword > bindings->root_argument_high_water)
+            bindings->root_argument_high_water = end_dword;
+        vkd3d_pipeline_bindings_mark_push_data_dirty(bindings, start, start + sizeof(VkDeviceAddress));
     }
     else
         d3d12_command_list_set_push_descriptor_info(list, bindings, index, gpu_address);
@@ -18715,6 +18922,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRootConstantBufferVie
     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
             iface, root_parameter_index, address);
 
+    list->compute_bindings_touched = true;
     d3d12_command_list_set_root_descriptor(list, &list->compute_bindings,
             root_parameter_index, address);
 }
@@ -18739,6 +18947,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRootShaderResourceVie
     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
             iface, root_parameter_index, address);
 
+    list->compute_bindings_touched = true;
     d3d12_command_list_set_root_descriptor(list, &list->compute_bindings,
             root_parameter_index, address);
 }
@@ -18763,6 +18972,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetComputeRootUnorderedAccessVi
     TRACE("iface %p, root_parameter_index %u, address %#"PRIx64".\n",
             iface, root_parameter_index, address);
 
+    list->compute_bindings_touched = true;
     d3d12_command_list_set_root_descriptor(list, &list->compute_bindings,
             root_parameter_index, address);
 }
@@ -18840,6 +19050,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
         if (old_buffer != VK_NULL_HANDLE)
         {
             list->index_buffer.is_dirty = true;
+            list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER;
             if (d3d12_command_list_needs_primitive_restart_update(list))
                 list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
         }
@@ -18893,6 +19104,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
             list->index_buffer.vk_type != old_type)))
     {
         list->index_buffer.is_dirty = true;
+        list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER;
         if (d3d12_command_list_needs_primitive_restart_update(list))
             list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
     }
@@ -18997,6 +19209,7 @@ static VKD3D_NOINLINE void d3d12_command_list_set_vertex_buffers(struct d3d12_co
 
     dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
     dyn_state->dirty_vbos |= vbo_invalidate_mask;
+    dyn_state->bound_vbos_mask |= vbo_invalidate_mask;
 
     if (invalidate)
         d3d12_command_list_invalidate_current_pipeline(list, false);
@@ -19067,6 +19280,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_SOSetTargets(d3d12_command_list
         WARN("Invalid start slot %u / view count %u.\n", start_slot, view_count);
         return;
     }
+
+    if (view_count)
+        list->so_buffers_touched = true;
 
     for (i = 0; i < view_count; ++i)
     {
@@ -19297,11 +19513,14 @@ static void STDMETHODCALLTYPE d3d12_command_list_OMSetRenderTargets(d3d12_comman
 
     prev_dsv_format = list->dsv.format ? list->dsv.format->vk_format : VK_FORMAT_UNDEFINED;
 
-    memset(list->rtvs, 0, sizeof(list->rtvs));
+    if (list->rtv_dirty_count)
+        memset(list->rtvs, 0, list->rtv_dirty_count * sizeof(list->rtvs[0]));
+    list->rtv_dirty_count = (uint8_t)render_target_descriptor_count;
     memset(&list->dsv, 0, sizeof(list->dsv));
     /* Need to deduce DSV layouts again. */
     list->dsv_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     list->dsv_plane_optimal_mask = 0;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_DSV_LAYOUT;
     list->rendering_info.info.colorAttachmentCount = render_target_descriptor_count;
 
     for (i = 0; i < render_target_descriptor_count; ++i)
@@ -22286,6 +22505,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
             vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             vk_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
             list->predication.fallback_enabled = true;
+            list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_PREDICATION;
         }
 
         list->predication.va = scratch.va;
@@ -22503,6 +22723,8 @@ static void d3d12_command_list_clear_signature_state(
     bindings = signature->pipeline_type == VKD3D_PIPELINE_TYPE_COMPUTE ||
             signature->pipeline_type == VKD3D_PIPELINE_TYPE_RAY_TRACING ?
             &list->compute_bindings : &list->graphics_bindings;
+    if (bindings == &list->compute_bindings)
+        list->compute_bindings_touched = true;
 
     /* Need to clear state to zero if it was part of a command signature. */
     for (i = 0; i < signature->desc.NumArgumentDescs; i++)
@@ -22516,6 +22738,7 @@ static void d3d12_command_list_clear_signature_state(
                 list->index_buffer.dxgi_format = DXGI_FORMAT_UNKNOWN;
                 list->index_buffer.vk_type = VK_INDEX_TYPE_UINT16;
                 list->index_buffer.is_dirty = true;
+                list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER;
                 list->index_buffer.view_valid = false;
                 if (d3d12_command_list_needs_primitive_restart_update(list))
                     list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
@@ -22708,6 +22931,7 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
         vkd3d_array_reserve((void **)&list->dgc_batch.draws, &list->dgc_batch.draws_size,
             list->dgc_batch.draws_count + 1, sizeof(*list->dgc_batch.draws));
         draw = &list->dgc_batch.draws[list->dgc_batch.draws_count++];
+        list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_DGC;
 
         /* Just defer the command. Capture any relevant state we might need to replay.
          * Only deal with graphics pipelines. If there are scenarios in the wild where compute
@@ -25628,7 +25852,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
     /* It's fine to clear these early.
      * We don't need this information to be able to safely end a suspended render pass
      * in case we are not compatible. */
-    memset(list->rtvs, 0, sizeof(list->rtvs));
+    if (list->rtv_dirty_count)
+        memset(list->rtvs, 0, list->rtv_dirty_count * sizeof(list->rtvs[0]));
+    list->rtv_dirty_count = 0;
     memset(&list->dsv, 0, sizeof(list->dsv));
 
     for (i = 0, rt_index = 0; i < rt_count; i++)
@@ -25868,6 +26094,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
     }
 
     list->rendering_info.info.colorAttachmentCount = rt_index;
+    list->rtv_dirty_count = (uint8_t)rt_index;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_DSV_LAYOUT;
     d3d12_command_list_invalidate_ds_state(list, prev_dsv_format);
 
     if (!resuming)
@@ -26074,6 +26302,7 @@ static bool d3d12_command_list_allocate_rtas_build_info(struct d3d12_command_lis
 
     rtas_batch->build_info_count += 1;
     rtas_batch->geometry_info_count += geometry_count;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_RTAS;
 
     return true;
 }
@@ -26131,6 +26360,7 @@ static bool d3d12_command_list_allocate_omm_build_info(struct d3d12_command_list
     rtas_batch->geometry_info_count += 1;
     rtas_batch->omm_build_info_count += 1;
     rtas_batch->omm_usage_info_count += usage_count;
+    list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_RTAS;
 
     return true;
 }
@@ -26402,6 +26632,7 @@ static void d3d12_command_list_build_raytracing_opacity_micromap_array(struct d3
         {
             struct vk_acceleration_structure_postbuild_info *info =
                     &list->rtas_batch.postbuild_infos[list->rtas_batch.postbuild_infos_count++];
+            list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_RTAS;
             info->desc = postbuild_info_descs[i];
             info->rtas_vk = micromap;
             info->rtas_va = 0;
@@ -26601,6 +26832,7 @@ static void d3d12_command_list_build_raytracing_blas_and_tlas(struct d3d12_comma
         {
             struct vk_acceleration_structure_postbuild_info *info =
                     &list->rtas_batch.postbuild_infos[list->rtas_batch.postbuild_infos_count++];
+            list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_RTAS;
             info->desc = postbuild_info_descs[i];
             info->rtas_vk = build_info->dstAccelerationStructure;
             info->rtas_va = desc->DestAccelerationStructureData;
@@ -26717,6 +26949,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_EmitRaytracingAccelerationStruc
     {
         struct vk_acceleration_structure_postbuild_info *info =
                 &list->rtas_batch.postbuild_infos[list->rtas_batch.postbuild_infos_count++];
+        list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_RTAS;
         info->desc = *desc;
         info->desc.DestBuffer += i * stride;
         info->rtas_va = src_data[i];
@@ -26819,6 +27052,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPipelineState1(d3d12_command
     if (list->active_pipeline_type != VKD3D_PIPELINE_TYPE_RAY_TRACING)
     {
         list->active_pipeline_type = VKD3D_PIPELINE_TYPE_RAY_TRACING;
+        list->compute_bindings_touched = true;
         d3d12_command_list_invalidate_root_parameters(list, &list->compute_bindings, true, NULL);
     }
 
@@ -28199,9 +28433,17 @@ static void d3d12_command_list_init_rendering_info(struct d3d12_device *device, 
 static HRESULT d3d12_command_list_init(struct d3d12_command_list *list, struct d3d12_device *device,
         D3D12_COMMAND_LIST_TYPE type)
 {
+    unsigned int i;
     HRESULT hr;
 
     memset(list, 0, sizeof(*list));
+
+    for (i = 0; i < ARRAY_SIZE(list->dynamic_state.viewports); i++)
+        list->dynamic_state.viewports[i] = degenerate_viewport;
+    list->graphics_bindings.push_data_dirty_min = UINT32_MAX;
+    list->compute_bindings.push_data_dirty_min = UINT32_MAX;
+    list->fast_draw_blockers = VKD3D_FAST_DRAW_BLOCK_NO_RP | VKD3D_FAST_DRAW_BLOCK_PIPELINE |
+            VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER;
 
 #ifdef VKD3D_ENABLE_PROFILING
     if (vkd3d_uses_profiling())
@@ -31617,20 +31859,44 @@ static HRESULT d3d12_command_queue_add_submission(struct d3d12_command_queue *qu
 {
     HRESULT hr;
 
-    /* Ensure that any non-temporal writes from CopyDescriptors are ordered properly
+    /* Ensure that any non-temporal writes from CopyDescriptors on this thread are ordered properly
      * with the submission thread that calls vkQueueSubmit. */
     if (d3d12_device_use_embedded_mutable_descriptors(queue->device))
-        vkd3d_memcpy_non_temporal_barrier();
+        vkd3d_flush_non_temporal_writes();
 
     /* Inline queue mode: every queue operation is a retirement point (V8).
      * For ExecuteCommandLists and Signal (which engine-ddi calls right after every Execute),
-     * use a non-blocking trylock with bounded per-call retirement so render/submit threads do not
-     * stall behind another thread's resource destructors or unbounded teardown bursts; fence polls
-     * (GetCompletedValue/SetEventOnCompletion), Wait/BindSparse, Reset, and teardown still run
+     * batch non-blocking trylock retirement across VKD3D_INLINE_RETIRE_SUBMIT_BATCH hot submits
+     * unless inline_pending_fences reaches VKD3D_INLINE_RETIRE_HIGH_WATER, so high-submit-rate
+     * frames avoid polling vkGetSemaphoreCounterValue on every single submit while keeping
+     * pending retirement bounded; Wait/BindSparse, fence polls, Reset, and teardown always run
      * full blocking retirement. */
     if (queue->device->inline_queues)
-        d3d12_device_inline_retire_ex(queue->device,
-                sub->type == VKD3D_SUBMISSION_EXECUTE || sub->type == VKD3D_SUBMISSION_SIGNAL);
+    {
+        bool is_hot_submit = sub->type == VKD3D_SUBMISSION_EXECUTE || sub->type == VKD3D_SUBMISSION_SIGNAL;
+        if (!is_hot_submit)
+        {
+            d3d12_device_inline_retire_ex(queue->device, false);
+        }
+        else
+        {
+            uint32_t pending = vkd3d_atomic_uint32_load_explicit(
+                    &queue->device->inline_pending_fences, vkd3d_memory_order_acquire);
+            if (pending >= VKD3D_INLINE_RETIRE_HIGH_WATER ||
+                    (pending > 0 && ((vkd3d_atomic_uint32_increment(
+                            &queue->device->inline_retire_submit_counter,
+                            vkd3d_memory_order_relaxed) & (VKD3D_INLINE_RETIRE_SUBMIT_BATCH - 1)) == 0)))
+            {
+                d3d12_device_inline_retire_ex(queue->device, true);
+            }
+            else if (vkd3d_atomic_uint32_load_explicit(
+                    &queue->device->memory_transfers.has_tracked_resources,
+                    vkd3d_memory_order_acquire))
+            {
+                vkd3d_memory_transfer_queue_retire(&queue->device->memory_transfers, false);
+            }
+        }
+    }
 
     pthread_mutex_lock(&queue->queue_lock);
     d3d12_command_queue_add_submission_locked(queue, sub);
