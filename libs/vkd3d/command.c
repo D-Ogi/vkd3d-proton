@@ -30510,6 +30510,7 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
     unsigned int cmd_submit_count;
     unsigned int unique_allocators = 0;
     bool inline_queues = command_queue->device->inline_queues;
+    bool can_fast_ecl;
     bool any_query_resets = false;
     bool any_post_indirect = false;
     bool any_cleanup = false;
@@ -30545,14 +30546,15 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
     /* amdgpu-wddm fork: direct 1-list inline fast path. Skips the 3 multi-list passes,
      * allocator dedup scan, and memset(&sub) / memset(stack_buffers) when submitting a
      * single clean closed command list on an inline queue. */
-    if (VKD3D_EXPECT_TRUE(inline_queues && command_list_count == 1 && !markers && !markers_owned_buf
+    can_fast_ecl = inline_queues && command_list_count == 1 && !markers && !markers_owned_buf;
 #ifdef VKD3D_ENABLE_BREADCRUMBS
-            && !VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS) && !VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS_TRACE)
+    can_fast_ecl = can_fast_ecl && !VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS) &&
+            !VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS_TRACE);
 #endif
 #ifdef VKD3D_ENABLE_PROFILING
-            && !command_queue->device->timestamp_profiler
+    can_fast_ecl = can_fast_ecl && !command_queue->device->timestamp_profiler;
 #endif
-            ))
+    if (VKD3D_EXPECT_TRUE(can_fast_ecl))
     {
         cmd_list = d3d12_command_list_from_iface(command_lists[0]);
         if (VKD3D_EXPECT_TRUE(cmd_list && !cmd_list->is_recording && cmd_list->submit_allocator &&
