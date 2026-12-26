@@ -65,6 +65,15 @@ static struct
     uint32_t pending_seen_in_callback;
 } g_test;
 
+static VkResult VKAPI_CALL fake_reset_command_pool_1g(VkDevice vk_device,
+        VkCommandPool pool, VkCommandPoolResetFlags flags)
+{
+    (void)vk_device;
+    (void)pool;
+    (void)flags;
+    return VK_SUCCESS;
+}
+
 static VkResult VKAPI_CALL fake_get_semaphore_counter_value(VkDevice vk_device,
         VkSemaphore semaphore, uint64_t *value)
 {
@@ -999,6 +1008,83 @@ static void test_abi16_submission_timeline_and_zero_alloc_ecl(void)
                 vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
                         vkd3d_memory_order_acquire),
                 (long)allocs[0]->internal_refcount);
+    }
+
+    /* 11. Fast-Path 1G shortlists/inline skips:
+     *     (a) NV_low_latency2 == false: ExecuteCommandLists never touches low_latency_swapchain_spinlock.
+     *     (b) CommandAllocator::Reset skips inline_retire when internal_refcount == 1 and
+     *         pending < VKD3D_INLINE_RETIRE_HIGH_WATER, but DOES retire when internal_refcount > 1
+     *         or pending >= VKD3D_INLINE_RETIRE_HIGH_WATER. */
+    {
+        struct d3d12_command_allocator *reset_alloc = NULL;
+        struct mutex_holder holder = { &device->inline_mutex, 0, 0 };
+        pthread_t th = NULL;
+        int rc;
+
+        /* (a) Hold low_latency_swapchain_spinlock on this same thread; ECL must not touch it. */
+        device->vk_info.NV_low_latency2 = false;
+        spinlock_acquire(&device->low_latency_swapchain_spinlock);
+        ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+        spinlock_release(&device->low_latency_swapchain_spinlock);
+        CHECK(vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                vkd3d_memory_order_acquire) == 1,
+                "ECL with !NV_low_latency2 completed without touching low_latency_swapchain_spinlock");
+
+        /* (b) Real CommandAllocator::Reset skip vs forced retire. */
+        device->vk_procs.vkResetCommandPool = fake_reset_command_pool_1g;
+
+        hr = d3d12_command_allocator_create(device, D3D12_COMMAND_LIST_TYPE_DIRECT, 0, &reset_alloc);
+        CHECK(SUCCEEDED(hr) && reset_alloc != NULL,
+                "d3d12_command_allocator_create for 1G test failed (hr=0x%08x)", (unsigned int)hr);
+        if (SUCCEEDED(hr) && reset_alloc)
+        {
+            /* Case b1: internal_refcount == 1 and pending == 1 < HIGH_WATER -> must NOT acquire inline_mutex or poll. */
+            g_test.polls_q0 = 0;
+            rc = pthread_create(&th, NULL, hold_mutex_thread, &holder);
+            CHECK(rc == 0, "spawn inline_mutex holder for Allocator::Reset skip (rc=%d)", rc);
+            if (rc == 0)
+            {
+                while (!vkd3d_atomic_uint32_load_explicit(&holder.locked, vkd3d_memory_order_acquire))
+                    Sleep(1);
+                hr = ID3D12CommandAllocator_Reset(&reset_alloc->ID3D12CommandAllocator_iface);
+                CHECK(hr == S_OK && g_test.polls_q0 == 0,
+                        "Allocator::Reset with ref==1 and pending<HIGH_WATER skipped inline_retire (hr=0x%08x polls=%u)",
+                        (unsigned int)hr, g_test.polls_q0);
+                vkd3d_atomic_uint32_store_explicit(&holder.release, 1, vkd3d_memory_order_release);
+                pthread_join(th, NULL);
+            }
+
+            /* Case b2: internal_refcount > 1 (this allocator is still referenced by a completed submission) -> MUST retire. */
+            g_test.polls_q0 = 0;
+            g_test.val_q0 = vq->submission_timeline_count;
+            vkd3d_atomic_uint32_store_explicit((uint32_t *)&reset_alloc->internal_refcount, 2,
+                    vkd3d_memory_order_release);
+            hr = ID3D12CommandAllocator_Reset(&reset_alloc->ID3D12CommandAllocator_iface);
+            CHECK(hr == S_OK && g_test.polls_q0 == 1,
+                    "Allocator::Reset with ref>1 forced inline_retire poll (hr=0x%08x polls=%u)",
+                    (unsigned int)hr, g_test.polls_q0);
+            vkd3d_atomic_uint32_store_explicit((uint32_t *)&reset_alloc->internal_refcount, 1,
+                    vkd3d_memory_order_release);
+
+            /* Case b3: internal_refcount == 1 but pending >= HIGH_WATER -> MUST retire. */
+            while (vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                    vkd3d_memory_order_acquire) < VKD3D_INLINE_RETIRE_HIGH_WATER)
+            {
+                ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+            }
+            g_test.polls_q0 = 0;
+            g_test.val_q0 = vq->submission_timeline_count;
+            hr = ID3D12CommandAllocator_Reset(&reset_alloc->ID3D12CommandAllocator_iface);
+            CHECK(hr == S_OK && g_test.polls_q0 == 1 &&
+                    vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                            vkd3d_memory_order_acquire) == 0,
+                    "Allocator::Reset at HIGH_WATER drained all pending fences (hr=0x%08x polls=%u pending=%u)",
+                    (unsigned int)hr, g_test.polls_q0,
+                    vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                            vkd3d_memory_order_acquire));
+
+            ID3D12CommandAllocator_Release(&reset_alloc->ID3D12CommandAllocator_iface);
+        }
     }
 
     /* 9. Early error return while cmd_on_stack == true (recording list marks device removed

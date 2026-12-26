@@ -49,6 +49,9 @@ static struct
     unsigned int dispatch_calls;
     unsigned int bind_ib2_calls;
     unsigned int set_viewport_calls;
+    unsigned int set_scissor_calls;
+    unsigned int bind_resource_heap_calls;
+    unsigned int bind_sampler_heap_calls;
     unsigned int begin_rendering_calls;
     unsigned int end_rendering_calls;
     unsigned int bind_pipeline_calls;
@@ -70,6 +73,9 @@ static void mock_reset_counters(void)
     g_mock.dispatch_calls = 0;
     g_mock.bind_ib2_calls = 0;
     g_mock.set_viewport_calls = 0;
+    g_mock.set_scissor_calls = 0;
+    g_mock.bind_resource_heap_calls = 0;
+    g_mock.bind_sampler_heap_calls = 0;
     g_mock.begin_rendering_calls = 0;
     g_mock.end_rendering_calls = 0;
     g_mock.bind_pipeline_calls = 0;
@@ -145,6 +151,21 @@ static void VKAPI_CALL mock_vkCmdSetScissorWithCount(VkCommandBuffer cmd,
         uint32_t count, const VkRect2D *scissors)
 {
     (void)cmd; (void)count; (void)scissors;
+    g_mock.set_scissor_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdBindResourceHeapEXT(VkCommandBuffer cmd,
+        const VkBindHeapInfoEXT *info)
+{
+    (void)cmd; (void)info;
+    g_mock.bind_resource_heap_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdBindSamplerHeapEXT(VkCommandBuffer cmd,
+        const VkBindHeapInfoEXT *info)
+{
+    (void)cmd; (void)info;
+    g_mock.bind_sampler_heap_calls++;
 }
 
 static void VKAPI_CALL mock_vkCmdSetPrimitiveTopology(VkCommandBuffer cmd, VkPrimitiveTopology topo)
@@ -286,6 +307,8 @@ static struct d3d12_device *create_test_device(enum rs_test_binding_model model)
     device->vk_procs.vkCmdBindPipeline = mock_vkCmdBindPipeline;
     device->vk_procs.vkCmdSetViewportWithCount = mock_vkCmdSetViewportWithCount;
     device->vk_procs.vkCmdSetScissorWithCount = mock_vkCmdSetScissorWithCount;
+    device->vk_procs.vkCmdBindResourceHeapEXT = mock_vkCmdBindResourceHeapEXT;
+    device->vk_procs.vkCmdBindSamplerHeapEXT = mock_vkCmdBindSamplerHeapEXT;
     device->vk_procs.vkCmdSetPrimitiveTopology = mock_vkCmdSetPrimitiveTopology;
     device->vk_procs.vkCmdBindIndexBuffer2KHR = mock_vkCmdBindIndexBuffer2KHR;
     device->vk_procs.vkCmdBeginRendering = mock_vkCmdBeginRendering;
@@ -1140,12 +1163,322 @@ static void test_lean_reset_nt_barrier_and_blockers(void)
     destroy_test_device(device);
 }
 
+static void test_fast_path_1g_noop_filters_and_descriptor_heaps(void)
+{
+    extern CONST_VTBL struct ID3D12DescriptorHeapVtbl d3d12_descriptor_heap_vtbl;
+    struct d3d12_device *device;
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list;
+    d3d12_command_list_iface *iface;
+    struct d3d12_root_signature *rs = NULL;
+    struct d3d12_root_signature *rs_redzone = NULL;
+    struct d3d12_pipeline_state pso;
+    struct vkd3d_unique_resource ib_res;
+    struct d3d12_descriptor_heap heap_a, heap_b, sampler_a, sampler_b;
+    ID3D12DescriptorHeap *heaps_ab[2];
+    D3D12_ROOT_PARAMETER1 params[3];
+    D3D12_DESCRIPTOR_RANGE1 range;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc;
+    D3D12_VIEWPORT vp1 = { 0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f };
+    D3D12_VIEWPORT vp2 = { 0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f };
+    D3D12_RECT sc1 = { 0, 0, 1280, 720 };
+    D3D12_RECT sc2 = { 10, 20, 640, 360 };
+    D3D12_INDEX_BUFFER_VIEW ibv;
+    uint32_t consts[2] = { 0x11112222u, 0x33334444u };
+    D3D12_GPU_DESCRIPTOR_HANDLE tbl_h;
+    HRESULT hr;
+
+    mock_reset_all();
+    device = create_test_device(RS_TEST_DESCRIPTOR_HEAP);
+    CHECK(device != NULL, "create_test_device failed for 1G test");
+    if (!device)
+        return;
+
+    memset(&desc, 0, sizeof(desc));
+    memset(params, 0, sizeof(params));
+    memset(&range, 0, sizeof(range));
+    desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[0].Descriptor.ShaderRegister = 0;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants.ShaderRegister = 1;
+    params[1].Constants.Num32BitValues = 2;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range.NumDescriptors = 4;
+    range.BaseShaderRegister = 0;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[2].DescriptorTable.NumDescriptorRanges = 1;
+    params[2].DescriptorTable.pDescriptorRanges = &range;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    desc.Desc_1_1.NumParameters = 3;
+    desc.Desc_1_1.pParameters = params;
+    hr = rs_test_create_root_signature(device, &desc.Desc_1_1, &rs);
+    CHECK(SUCCEEDED(hr) && rs != NULL, "rs create failed: %#x", (unsigned int)hr);
+    hr = rs_test_create_root_signature(device, &desc.Desc_1_1, &rs_redzone);
+    CHECK(SUCCEEDED(hr) && rs_redzone != NULL, "rs_redzone create failed: %#x", (unsigned int)hr);
+    if (!rs || !rs_redzone)
+    {
+        if (rs)
+            rs_test_release_root_signature(rs);
+        if (rs_redzone)
+            rs_test_release_root_signature(rs_redzone);
+        destroy_test_device(device);
+        return;
+    }
+    rs_redzone->heap.redzone_style = VKD3D_ROOT_SIGNATURE_HEAP_REDZONE_STYLE_INLINE;
+
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+    init_graphics_pso(&pso, device, (VkPipeline)(uintptr_t)0x601u);
+
+    memset(&ib_res, 0, sizeof(ib_res));
+    ib_res.vk_buffer = (VkBuffer)(uintptr_t)0x7201u;
+    ib_res.va = 0x60000000ull;
+    ib_res.size = 4096;
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &ib_res);
+
+    memset(&heap_a, 0, sizeof(heap_a));
+    heap_a.ID3D12DescriptorHeap_iface.lpVtbl = &d3d12_descriptor_heap_vtbl;
+    heap_a.refcount = 10;
+    heap_a.internal_refcount = 10;
+    heap_a.device = device;
+    heap_a.desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_a.desc.NumDescriptors = 1024;
+    heap_a.descriptor_buffer.va = 0x70000000ull;
+    heap_a.descriptor_buffer.size = 65536;
+    heap_a.descriptor_buffer.reserved_offset = 65024;
+
+    memset(&heap_b, 0, sizeof(heap_b));
+    heap_b.ID3D12DescriptorHeap_iface.lpVtbl = &d3d12_descriptor_heap_vtbl;
+    heap_b.refcount = 10;
+    heap_b.internal_refcount = 10;
+    heap_b.device = device;
+    heap_b.desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_b.desc.NumDescriptors = 1024;
+    heap_b.descriptor_buffer.va = 0x71000000ull;
+    heap_b.descriptor_buffer.size = 65536;
+    heap_b.descriptor_buffer.reserved_offset = 65024;
+
+    memset(&sampler_a, 0, sizeof(sampler_a));
+    sampler_a.ID3D12DescriptorHeap_iface.lpVtbl = &d3d12_descriptor_heap_vtbl;
+    sampler_a.refcount = 10;
+    sampler_a.internal_refcount = 10;
+    sampler_a.device = device;
+    sampler_a.desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    sampler_a.desc.NumDescriptors = 64;
+    sampler_a.descriptor_buffer.va = 0x72000000ull;
+    sampler_a.descriptor_buffer.size = 4096;
+    sampler_a.descriptor_buffer.reserved_offset = 3584;
+
+    heaps_ab[0] = &heap_a.ID3D12DescriptorHeap_iface;
+    heaps_ab[1] = &sampler_a.ID3D12DescriptorHeap_iface;
+    ID3D12GraphicsCommandList10_SetDescriptorHeaps(iface, 2, heaps_ab);
+    CHECK(g_mock.bind_resource_heap_calls == 1 && g_mock.bind_sampler_heap_calls == 1,
+            "initial SetDescriptorHeaps must bind both heaps (res=%u samp=%u)",
+            g_mock.bind_resource_heap_calls, g_mock.bind_sampler_heap_calls);
+
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ibv.BufferLocation = 0x60000000ull;
+    ibv.SizeInBytes = 256;
+    ibv.Format = DXGI_FORMAT_R16_UINT;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp1);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc1);
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x60000000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstants(iface, 1, 2, consts, 0);
+    tbl_h = make_embedded_table_handle(device, 17);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 2, tbl_h);
+
+    /* Initial draw primes render pass, dynamic state, IB, and push data. */
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(list->fast_draw_blockers == 0 && list->dynamic_state.dirty_flags == 0 &&
+            list->graphics_bindings.push_data_dirty_min == UINT32_MAX &&
+            list->graphics_bindings.push_data_dirty_max == 0,
+            "initial draw must reach clean steady state (blockers=%#x dyn=%#x)",
+            list->fast_draw_blockers, list->dynamic_state.dirty_flags);
+
+    /* 1. Redundant RSSetViewports & RSSetScissorRects stay completely clean (fast draw path!). */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp1);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc1);
+    CHECK(list->dynamic_state.dirty_flags == 0,
+            "redundant RSSetViewports/Scissor must not dirty dynamic_state (%#x)",
+            list->dynamic_state.dirty_flags);
+
+    /* 2. Redundant SetDescriptorHeaps (exact same heaps) must NOT invalidate root params or rebind. */
+    ID3D12GraphicsCommandList10_SetDescriptorHeaps(iface, 2, heaps_ab);
+    CHECK(list->fast_draw_blockers == 0 &&
+            list->graphics_bindings.push_data_dirty_min == UINT32_MAX &&
+            list->graphics_bindings.push_data_dirty_max == 0 &&
+            g_mock.bind_resource_heap_calls == 0 && g_mock.bind_sampler_heap_calls == 0,
+            "redundant SetDescriptorHeaps must not invalidate root params or rebind (blockers=%#x min=%u res=%u)",
+            list->fast_draw_blockers, list->graphics_bindings.push_data_dirty_min, g_mock.bind_resource_heap_calls);
+
+    /* 3. Redundant root argument setters (CBV, 32-bit constants, table) must NOT dirty push data. */
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x60000000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstants(iface, 1, 2, consts, 0);
+    ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstant(iface, 1, consts[0], 0);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 2, tbl_h);
+    CHECK(list->graphics_bindings.push_data_dirty_min == UINT32_MAX &&
+            list->graphics_bindings.push_data_dirty_max == 0 &&
+            list->graphics_bindings.dirty_flags == 0,
+            "redundant root setters must keep push data clean (min=%u max=%u dirty=%#x)",
+            list->graphics_bindings.push_data_dirty_min,
+            list->graphics_bindings.push_data_dirty_max,
+            list->graphics_bindings.dirty_flags);
+
+    /* Draw 2: zero push data, zero viewport/scissor updates, pure vkCmdDrawIndexed. */
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.draw_indexed_calls == 1 && g_mock.push_data_calls == 0 &&
+            g_mock.set_viewport_calls == 0 && g_mock.set_scissor_calls == 0,
+            "steady-state draw after redundant setters must skip push/vp/sc (draw=%u push=%u vp=%u sc=%u)",
+            g_mock.draw_indexed_calls, g_mock.push_data_calls,
+            g_mock.set_viewport_calls, g_mock.set_scissor_calls);
+
+    /* 4. Re-setting unchanged CBV + table alongside 1 changed 32-bit constant pushes ONLY 4 bytes. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x60000000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstant(iface, 1, 0x55556666u, 1);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 2, tbl_h);
+    CHECK(list->graphics_bindings.push_data_dirty_max - list->graphics_bindings.push_data_dirty_min == 4,
+            "only 1 changed constant should mark 4 bytes dirty, got [%u, %u)",
+            list->graphics_bindings.push_data_dirty_min, list->graphics_bindings.push_data_dirty_max);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.push_data_calls == 1 && g_mock.pushes[0].size == 4,
+            "expected single 4-byte push, got calls=%u size=%u",
+            g_mock.push_data_calls, g_mock.pushes[0].size);
+
+    /* 5. Real viewport and scissor changes DO dirty and emit vkCmdSetViewport/Scissor. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc2);
+    CHECK(list->dynamic_state.dirty_flags == VKD3D_DYNAMIC_STATE_SCISSOR,
+            "scissor change must dirty only SCISSOR (%#x)", list->dynamic_state.dirty_flags);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.set_viewport_calls == 0 && g_mock.set_scissor_calls == 1,
+            "scissor-only change must emit scissor without viewport (vp=%u sc=%u)",
+            g_mock.set_viewport_calls, g_mock.set_scissor_calls);
+
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp2);
+    CHECK((list->dynamic_state.dirty_flags & (VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR)) ==
+            (VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR),
+            "viewport change must dirty VIEWPORT|SCISSOR (%#x)", list->dynamic_state.dirty_flags);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.set_viewport_calls == 1 && g_mock.set_scissor_calls == 1,
+            "viewport change must emit both viewport and scissor (vp=%u sc=%u)",
+            g_mock.set_viewport_calls, g_mock.set_scissor_calls);
+
+    /* 6. Switching to a different CBV/SRV/UAV heap DOES invalidate root parameters and rebind. */
+    mock_reset_counters();
+    heaps_ab[0] = &heap_b.ID3D12DescriptorHeap_iface;
+    ID3D12GraphicsCommandList10_SetDescriptorHeaps(iface, 2, heaps_ab);
+    CHECK(g_mock.bind_resource_heap_calls == 1 &&
+            list->graphics_bindings.push_data_dirty_min == 0 &&
+            list->graphics_bindings.push_data_dirty_max > 0,
+            "different resource heap must rebind and invalidate push data (res=%u min=%u max=%u)",
+            g_mock.bind_resource_heap_calls,
+            list->graphics_bindings.push_data_dirty_min,
+            list->graphics_bindings.push_data_dirty_max);
+
+    /* 7. Subtle redzone edge case: unbind resource heap -> bind INLINE-redzone RS -> rebind SAME heap_b
+     *    must still run invalidate_root_parameters because prev_resource_heap was NULL. */
+    heaps_ab[0] = &sampler_a.ID3D12DescriptorHeap_iface;
+    ID3D12GraphicsCommandList10_SetDescriptorHeaps(iface, 1, heaps_ab);
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs_redzone->ID3D12RootSignature_iface);
+    CHECK((list->graphics_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE) == 0,
+            "INLINE_REDZONE must not be set while resource.heap is NULL");
+    heaps_ab[0] = &heap_b.ID3D12DescriptorHeap_iface;
+    heaps_ab[1] = &sampler_a.ID3D12DescriptorHeap_iface;
+    ID3D12GraphicsCommandList10_SetDescriptorHeaps(iface, 2, heaps_ab);
+    CHECK((list->graphics_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_INLINE_REDZONE) != 0,
+            "rebinding heap_b after resource.heap==NULL must set INLINE_REDZONE (%#x)",
+            list->graphics_bindings.dirty_flags);
+
+    /* 7b. Hoisted CBV root signature (hoist_info.num_desc != 0): rebinding the exact same
+     *     descriptor table handle MUST still dirty HOISTED_DESCRIPTORS and FAST_DRAW_BLOCK_BINDINGS
+     *     in case the descriptor heap slot was overwritten in-place between draws. */
+    {
+        rs->hoist_info.num_desc = 1;
+        ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs->ID3D12RootSignature_iface);
+        ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 2, tbl_h);
+        list->graphics_bindings.dirty_flags = 0;
+        list->fast_draw_blockers = 0;
+        ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 2, tbl_h);
+        CHECK((list->graphics_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_HOISTED_DESCRIPTORS) != 0 &&
+                (list->fast_draw_blockers & VKD3D_FAST_DRAW_BLOCK_BINDINGS) != 0,
+                "hoisted CBV RS rebind of same handle must dirty HOISTED_DESCRIPTORS and BLOCK_BINDINGS (dirty=%#x blk=%#x)",
+                list->graphics_bindings.dirty_flags, list->fast_draw_blockers);
+        rs->hoist_info.num_desc = 0;
+    }
+
+    /* 7c. Sampler-only heap change under CLEAR_TABLE_OFFSETS_ON_REBIND must still set
+     *     VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS even though resource heap is unchanged. */
+    {
+        union vkd3d_config_flags saved_flags = vkd3d_config_flags;
+
+        memset(&sampler_b, 0, sizeof(sampler_b));
+        sampler_b.ID3D12DescriptorHeap_iface.lpVtbl = &d3d12_descriptor_heap_vtbl;
+        sampler_b.refcount = 10;
+        sampler_b.internal_refcount = 10;
+        sampler_b.device = device;
+        sampler_b.desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        sampler_b.desc.NumDescriptors = 64;
+        sampler_b.descriptor_buffer.va = 0x73000000ull;
+        sampler_b.descriptor_buffer.size = 4096;
+        sampler_b.descriptor_buffer.reserved_offset = 3584;
+
+        list->graphics_bindings.dirty_flags = 0;
+        list->graphics_bindings.push_data_dirty_min = UINT32_MAX;
+        list->graphics_bindings.push_data_dirty_max = 0;
+        vkd3d_config_flags.bits.CLEAR_TABLE_OFFSETS_ON_REBIND = 1;
+        heaps_ab[0] = &heap_b.ID3D12DescriptorHeap_iface;
+        heaps_ab[1] = &sampler_b.ID3D12DescriptorHeap_iface;
+        ID3D12GraphicsCommandList10_SetDescriptorHeaps(iface, 2, heaps_ab);
+        vkd3d_config_flags = saved_flags;
+        CHECK((list->graphics_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS) != 0 &&
+                list->graphics_bindings.push_data_dirty_max > list->graphics_bindings.push_data_dirty_min,
+                "sampler-only rebind under CLEAR_TABLE_OFFSETS_ON_REBIND must set DIRTY_DESCRIPTOR_TABLE_OFFSETS (dirty=%#x)",
+                list->graphics_bindings.dirty_flags);
+    }
+
+    /* 8. Post-Reset zero 32-bit constant still bumps root_argument_high_water and marks dirty. */
+    hr = ID3D12GraphicsCommandList10_Close(iface);
+    CHECK(SUCCEEDED(hr), "Close before zero-const reset failed: %#x", (unsigned int)hr);
+    hr = ID3D12GraphicsCommandList10_Reset(iface, &alloc->ID3D12CommandAllocator_iface, NULL);
+    CHECK(SUCCEEDED(hr) && list->state == NULL, "Reset(alloc, NULL) must succeed with NULL state");
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs->ID3D12RootSignature_iface);
+    list->graphics_bindings.push_data_dirty_min = UINT32_MAX;
+    list->graphics_bindings.push_data_dirty_max = 0;
+    list->graphics_bindings.root_argument_high_water = 0;
+    ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstant(iface, 1, 0u, 0);
+    CHECK(list->graphics_bindings.root_argument_high_water > 0 &&
+            list->graphics_bindings.push_data_dirty_max > list->graphics_bindings.push_data_dirty_min,
+            "post-Reset zero constant must still bump high_water (%u) and mark dirty ([%u,%u))",
+            list->graphics_bindings.root_argument_high_water,
+            list->graphics_bindings.push_data_dirty_min,
+            list->graphics_bindings.push_data_dirty_max);
+
+    hr = ID3D12GraphicsCommandList10_Close(iface);
+    CHECK(SUCCEEDED(hr), "final Close failed: %#x", (unsigned int)hr);
+
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    rs_test_release_root_signature(rs);
+    rs_test_release_root_signature(rs_redzone);
+    destroy_test_device(device);
+}
+
 int main(void)
 {
     test_concert_coalesced_fast_draw();
     test_mixed_constants_compute_and_rs_switch();
     test_slow_path_fallbacks_and_legacy();
     test_lean_reset_nt_barrier_and_blockers();
+    test_fast_path_1g_noop_filters_and_descriptor_heaps();
 
     if (failures)
     {
