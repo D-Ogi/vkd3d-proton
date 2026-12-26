@@ -3456,10 +3456,6 @@ struct vkd3d_pipeline_bindings
 
     /* By root parameter index. */
     uint32_t descriptor_tables[VKD3D_MAX_ROOT_PARAMETERS];
-    /* amdgpu-wddm fork: the bound root signature's descriptor_tables in table order, which is the block
-     * d3d12_command_list_update_descriptor_table_offsets pushes. Kept by the table sets and gathered again when the
-     * root signature changes (draw-path2). */
-    uint32_t descriptor_table_offsets[VKD3D_MAX_ROOT_PARAMETERS];
     /* By descriptor set index. */
     uint64_t legacy_descriptor_set_dirty_mask;
 
@@ -3468,8 +3464,16 @@ struct vkd3d_pipeline_bindings
     struct vkd3d_root_parameter_mask root_descriptor_dirty_mask;
     struct vkd3d_root_parameter_mask root_descriptor_active_mask;
 
-    /* By DWORD offset in the root argument block. */
-    uint32_t root_constants[VKD3D_MAX_ROOT_COST];
+    /* By DWORD offset in the root argument block: raw VA root descriptors at [0, raw_va_count * 2),
+     * root 32-bit constants at [raw_va_count * 2, descriptor_table_offset / 4), and descriptor table
+     * offsets at [descriptor_table_offset / 4, descriptor_table_offset / 4 + descriptor_table_count).
+     * Kept up to date by the root setters and re-gathered on SetRootSignature so VK_EXT_descriptor_heap
+     * can coalesce dirty root updates into a single vkCmdPushDataEXT without gathering. */
+    union
+    {
+        uint32_t root_constants[VKD3D_MAX_ROOT_COST];
+        VkDeviceAddress root_descriptor_vas[VKD3D_MAX_ROOT_COST / 2];
+    };
     /* By root parameter index. */
     struct vkd3d_root_parameter_mask root_constant_dirty_mask;
 };

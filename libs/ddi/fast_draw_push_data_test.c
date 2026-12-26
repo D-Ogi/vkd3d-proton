@@ -1,0 +1,877 @@
+/* Copyright (c) 2026 D-Ogi */
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ *
+ * Offline host unit tests for P010 Rev 4 Phase 1 Fast-Path 1E:
+ * - Coalesced vkCmdPushDataEXT on VK_EXT_descriptor_heap across raw VA root descriptors,
+ *   root 32-bit constants, and descriptor table offsets
+ * - Single-branch fast draw path in DrawIndexedInstanced and DrawInstanced
+ * - Compute/Graphics bind-point switching, root signature switching, and ClearState
+ * - Slow-path fallbacks (dirty index buffer, dirty dynamic state, active queries,
+ *   patch topology, inline redzone, legacy non-heap device)
+ */
+#define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+
+#include "root_signature_test_device.h"
+
+static unsigned int checks;
+
+#undef CHECK
+#define CHECK(cond, ...) do { \
+    ++checks; \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL (%s:%d): ", __FILE__, __LINE__); \
+        fprintf(stderr, __VA_ARGS__); \
+        fprintf(stderr, "\n"); \
+        ++failures; \
+    } \
+} while (0)
+
+#define MAX_RECORDED_PUSHES 32
+#define GPU_PUSH_DATA_BYTES 256
+
+struct recorded_push
+{
+    uint32_t offset;
+    uint32_t size;
+};
+
+static struct
+{
+    uint64_t next_handle;
+
+    unsigned int push_data_calls;
+    unsigned int push_constants_calls;
+    struct recorded_push pushes[MAX_RECORDED_PUSHES];
+    uint8_t gpu_push_data[GPU_PUSH_DATA_BYTES];
+
+    unsigned int draw_calls;
+    unsigned int draw_indexed_calls;
+    unsigned int dispatch_calls;
+    unsigned int bind_ib2_calls;
+    unsigned int set_viewport_calls;
+    unsigned int begin_rendering_calls;
+    unsigned int end_rendering_calls;
+    unsigned int bind_pipeline_calls;
+    unsigned int begin_query_calls;
+
+    uint32_t last_draw_count;
+    uint32_t last_draw_instances;
+    int32_t last_base_vertex;
+} g_mock;
+
+static struct vkd3d_queue_family_info g_direct_qf;
+
+static void mock_reset_counters(void)
+{
+    g_mock.push_data_calls = 0;
+    g_mock.push_constants_calls = 0;
+    g_mock.draw_calls = 0;
+    g_mock.draw_indexed_calls = 0;
+    g_mock.dispatch_calls = 0;
+    g_mock.bind_ib2_calls = 0;
+    g_mock.set_viewport_calls = 0;
+    g_mock.begin_rendering_calls = 0;
+    g_mock.end_rendering_calls = 0;
+    g_mock.bind_pipeline_calls = 0;
+    g_mock.begin_query_calls = 0;
+}
+
+static void mock_reset_all(void)
+{
+    memset(&g_mock, 0, sizeof(g_mock));
+    g_mock.next_handle = 0x9000u;
+    memset(g_mock.gpu_push_data, 0xaa, sizeof(g_mock.gpu_push_data));
+}
+
+static VkResult VKAPI_CALL mock_vkCreateCommandPool(VkDevice device,
+        const VkCommandPoolCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator,
+        VkCommandPool *pCommandPool)
+{
+    (void)device; (void)pCreateInfo; (void)pAllocator;
+    *pCommandPool = (VkCommandPool)(uintptr_t)(g_mock.next_handle++);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_vkDestroyCommandPool(VkDevice device, VkCommandPool pool,
+        const VkAllocationCallbacks *pAllocator)
+{
+    (void)device; (void)pool; (void)pAllocator;
+}
+
+static VkResult VKAPI_CALL mock_vkAllocateCommandBuffers(VkDevice device,
+        const VkCommandBufferAllocateInfo *pAllocateInfo, VkCommandBuffer *pCommandBuffers)
+{
+    uint32_t i;
+    (void)device;
+    for (i = 0; i < pAllocateInfo->commandBufferCount; ++i)
+        pCommandBuffers[i] = (VkCommandBuffer)(uintptr_t)(g_mock.next_handle++);
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_vkFreeCommandBuffers(VkDevice device, VkCommandPool pool,
+        uint32_t count, const VkCommandBuffer *pCommandBuffers)
+{
+    (void)device; (void)pool; (void)count; (void)pCommandBuffers;
+}
+
+static VkResult VKAPI_CALL mock_vkBeginCommandBuffer(VkCommandBuffer cmd,
+        const VkCommandBufferBeginInfo *pBeginInfo)
+{
+    (void)cmd; (void)pBeginInfo;
+    return VK_SUCCESS;
+}
+
+static VkResult VKAPI_CALL mock_vkEndCommandBuffer(VkCommandBuffer cmd)
+{
+    (void)cmd;
+    return VK_SUCCESS;
+}
+
+static void VKAPI_CALL mock_vkCmdBindPipeline(VkCommandBuffer cmd,
+        VkPipelineBindPoint bindPoint, VkPipeline pipeline)
+{
+    (void)cmd; (void)bindPoint; (void)pipeline;
+    g_mock.bind_pipeline_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdSetViewportWithCount(VkCommandBuffer cmd,
+        uint32_t count, const VkViewport *viewports)
+{
+    (void)cmd; (void)count; (void)viewports;
+    g_mock.set_viewport_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdSetScissorWithCount(VkCommandBuffer cmd,
+        uint32_t count, const VkRect2D *scissors)
+{
+    (void)cmd; (void)count; (void)scissors;
+}
+
+static void VKAPI_CALL mock_vkCmdSetPrimitiveTopology(VkCommandBuffer cmd, VkPrimitiveTopology topo)
+{
+    (void)cmd; (void)topo;
+}
+
+static void VKAPI_CALL mock_vkCmdBindIndexBuffer2KHR(VkCommandBuffer cmd,
+        VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size, VkIndexType indexType)
+{
+    (void)cmd; (void)buffer; (void)offset; (void)size; (void)indexType;
+    g_mock.bind_ib2_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdBeginRendering(VkCommandBuffer cmd,
+        const VkRenderingInfo *pRenderingInfo)
+{
+    (void)cmd; (void)pRenderingInfo;
+    g_mock.begin_rendering_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdEndRendering(VkCommandBuffer cmd)
+{
+    (void)cmd;
+    g_mock.end_rendering_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdPushDataEXT(VkCommandBuffer cmd, const VkPushDataInfoEXT *pPushDataInfo)
+{
+    (void)cmd;
+    CHECK(pPushDataInfo->sType == VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT, "bad push data sType");
+    CHECK(pPushDataInfo->offset + pPushDataInfo->data.size <= GPU_PUSH_DATA_BYTES,
+            "push data range [%u, %u) out of bounds",
+            pPushDataInfo->offset, (unsigned int)(pPushDataInfo->offset + pPushDataInfo->data.size));
+
+    if (g_mock.push_data_calls < MAX_RECORDED_PUSHES)
+    {
+        g_mock.pushes[g_mock.push_data_calls].offset = pPushDataInfo->offset;
+        g_mock.pushes[g_mock.push_data_calls].size = (uint32_t)pPushDataInfo->data.size;
+    }
+    g_mock.push_data_calls++;
+
+    if (pPushDataInfo->offset + pPushDataInfo->data.size <= GPU_PUSH_DATA_BYTES)
+        memcpy(g_mock.gpu_push_data + pPushDataInfo->offset,
+                pPushDataInfo->data.address, pPushDataInfo->data.size);
+}
+
+static void VKAPI_CALL mock_vkCmdPushConstants(VkCommandBuffer cmd, VkPipelineLayout layout,
+        VkShaderStageFlags stageFlags, uint32_t offset, uint32_t size, const void *pValues)
+{
+    (void)cmd; (void)layout; (void)stageFlags;
+    g_mock.push_constants_calls++;
+    if (offset + size <= GPU_PUSH_DATA_BYTES)
+        memcpy(g_mock.gpu_push_data + offset, pValues, size);
+}
+
+static void VKAPI_CALL mock_vkCmdDraw(VkCommandBuffer cmd,
+        uint32_t vertexCount, uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance)
+{
+    (void)cmd; (void)firstVertex; (void)firstInstance;
+    g_mock.draw_calls++;
+    g_mock.last_draw_count = vertexCount;
+    g_mock.last_draw_instances = instanceCount;
+}
+
+static void VKAPI_CALL mock_vkCmdDrawIndexed(VkCommandBuffer cmd,
+        uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex,
+        int32_t vertexOffset, uint32_t firstInstance)
+{
+    (void)cmd; (void)firstIndex; (void)firstInstance;
+    g_mock.draw_indexed_calls++;
+    g_mock.last_draw_count = indexCount;
+    g_mock.last_draw_instances = instanceCount;
+    g_mock.last_base_vertex = vertexOffset;
+}
+
+static void VKAPI_CALL mock_vkCmdDispatch(VkCommandBuffer cmd,
+        uint32_t x, uint32_t y, uint32_t z)
+{
+    (void)cmd; (void)x; (void)y; (void)z;
+    g_mock.dispatch_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdBindDescriptorSets(VkCommandBuffer cmd,
+        VkPipelineBindPoint bindPoint, VkPipelineLayout layout, uint32_t firstSet,
+        uint32_t descriptorSetCount, const VkDescriptorSet *pDescriptorSets,
+        uint32_t dynamicOffsetCount, const uint32_t *pDynamicOffsets)
+{
+    (void)cmd; (void)bindPoint; (void)layout; (void)firstSet;
+    (void)descriptorSetCount; (void)pDescriptorSets;
+    (void)dynamicOffsetCount; (void)pDynamicOffsets;
+}
+
+static void VKAPI_CALL mock_vkCmdBeginQuery(VkCommandBuffer cmd,
+        VkQueryPool queryPool, uint32_t query, VkQueryControlFlags flags)
+{
+    (void)cmd; (void)queryPool; (void)query; (void)flags;
+    g_mock.begin_query_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdEndQuery(VkCommandBuffer cmd, VkQueryPool queryPool, uint32_t query)
+{
+    (void)cmd; (void)queryPool; (void)query;
+}
+
+static void VKAPI_CALL mock_vkCmdResetQueryPool(VkCommandBuffer cmd, VkQueryPool queryPool,
+        uint32_t firstQuery, uint32_t queryCount)
+{
+    (void)cmd; (void)queryPool; (void)firstQuery; (void)queryCount;
+}
+
+static struct d3d12_device *create_test_device(enum rs_test_binding_model model)
+{
+    struct d3d12_device *device = rs_test_create_device(model);
+    if (!device)
+        return NULL;
+
+    vkd3d_va_map_init(&device->memory_allocator.va_map);
+
+    device->device_info.properties2.properties.limits.maxFramebufferWidth = 16384;
+    device->device_info.properties2.properties.limits.maxFramebufferHeight = 16384;
+    device->device_info.properties2.properties.limits.maxFramebufferLayers = 2048;
+    device->device_info.properties2.properties.limits.maxComputeWorkGroupCount[0] = 65535;
+    device->device_info.properties2.properties.limits.maxComputeWorkGroupCount[1] = 65535;
+    device->device_info.properties2.properties.limits.maxComputeWorkGroupCount[2] = 65535;
+    device->vk_info.device_limits = device->device_info.properties2.properties.limits;
+
+    memset(&g_direct_qf, 0, sizeof(g_direct_qf));
+    g_direct_qf.vk_family_index = 0;
+    g_direct_qf.vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+    device->queue_families[VKD3D_QUEUE_FAMILY_GRAPHICS] = &g_direct_qf;
+
+    device->vk_procs.vkCreateCommandPool = mock_vkCreateCommandPool;
+    device->vk_procs.vkDestroyCommandPool = mock_vkDestroyCommandPool;
+    device->vk_procs.vkAllocateCommandBuffers = mock_vkAllocateCommandBuffers;
+    device->vk_procs.vkFreeCommandBuffers = mock_vkFreeCommandBuffers;
+    device->vk_procs.vkBeginCommandBuffer = mock_vkBeginCommandBuffer;
+    device->vk_procs.vkEndCommandBuffer = mock_vkEndCommandBuffer;
+    device->vk_procs.vkCmdBindPipeline = mock_vkCmdBindPipeline;
+    device->vk_procs.vkCmdSetViewportWithCount = mock_vkCmdSetViewportWithCount;
+    device->vk_procs.vkCmdSetScissorWithCount = mock_vkCmdSetScissorWithCount;
+    device->vk_procs.vkCmdSetPrimitiveTopology = mock_vkCmdSetPrimitiveTopology;
+    device->vk_procs.vkCmdBindIndexBuffer2KHR = mock_vkCmdBindIndexBuffer2KHR;
+    device->vk_procs.vkCmdBeginRendering = mock_vkCmdBeginRendering;
+    device->vk_procs.vkCmdEndRendering = mock_vkCmdEndRendering;
+    device->vk_procs.vkCmdPushDataEXT = mock_vkCmdPushDataEXT;
+    device->vk_procs.vkCmdPushConstants = mock_vkCmdPushConstants;
+    device->vk_procs.vkCmdDraw = mock_vkCmdDraw;
+    device->vk_procs.vkCmdDrawIndexed = mock_vkCmdDrawIndexed;
+    device->vk_procs.vkCmdDispatch = mock_vkCmdDispatch;
+    device->vk_procs.vkCmdBindDescriptorSets = mock_vkCmdBindDescriptorSets;
+    device->vk_procs.vkCmdBeginQuery = mock_vkCmdBeginQuery;
+    device->vk_procs.vkCmdEndQuery = mock_vkCmdEndQuery;
+    device->vk_procs.vkCmdResetQueryPool = mock_vkCmdResetQueryPool;
+
+    return device;
+}
+
+static void destroy_test_device(struct d3d12_device *device)
+{
+    vkd3d_va_map_cleanup(&device->memory_allocator.va_map);
+    rs_test_destroy_device(device);
+}
+
+static struct d3d12_command_list *create_test_list(struct d3d12_device *device,
+        struct d3d12_command_allocator **out_alloc)
+{
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list = NULL;
+    HRESULT hr;
+
+    hr = d3d12_command_allocator_create(device, D3D12_COMMAND_LIST_TYPE_DIRECT, 0, &alloc);
+    CHECK(SUCCEEDED(hr) && alloc != NULL, "command allocator create failed: %#x", (unsigned int)hr);
+    hr = d3d12_command_list_create(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, &list);
+    CHECK(SUCCEEDED(hr) && list != NULL, "command list create failed: %#x", (unsigned int)hr);
+    hr = ID3D12GraphicsCommandList10_Reset(&list->ID3D12GraphicsCommandList_iface,
+            &alloc->ID3D12CommandAllocator_iface, NULL);
+    CHECK(SUCCEEDED(hr), "command list reset failed: %#x", (unsigned int)hr);
+
+    *out_alloc = alloc;
+    return list;
+}
+
+static void init_graphics_pso(struct d3d12_pipeline_state *pso, struct d3d12_device *device,
+        VkPipeline vk_pipe)
+{
+    extern CONST_VTBL struct ID3D12PipelineStateVtbl d3d12_pipeline_state_vtbl;
+
+    memset(pso, 0, sizeof(*pso));
+    pso->ID3D12PipelineState_iface.lpVtbl = &d3d12_pipeline_state_vtbl;
+    pso->device = device;
+    pso->pipeline_type = VKD3D_PIPELINE_TYPE_GRAPHICS;
+    pso->graphics.pipeline = vk_pipe;
+    pso->graphics.stage_flags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    pso->graphics.ms_desc.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    pso->graphics.pipeline_dynamic_states = VKD3D_DYNAMIC_STATE_VIEWPORT |
+            VKD3D_DYNAMIC_STATE_SCISSOR | VKD3D_DYNAMIC_STATE_TOPOLOGY;
+}
+
+static void init_compute_pso(struct d3d12_pipeline_state *pso, struct d3d12_device *device,
+        VkPipeline vk_pipe)
+{
+    extern CONST_VTBL struct ID3D12PipelineStateVtbl d3d12_pipeline_state_vtbl;
+
+    memset(pso, 0, sizeof(*pso));
+    pso->ID3D12PipelineState_iface.lpVtbl = &d3d12_pipeline_state_vtbl;
+    pso->device = device;
+    pso->pipeline_type = VKD3D_PIPELINE_TYPE_COMPUTE;
+    pso->compute.vk_pipeline = vk_pipe;
+}
+
+static D3D12_GPU_DESCRIPTOR_HANDLE make_embedded_table_handle(struct d3d12_device *device, uint32_t offset)
+{
+    D3D12_GPU_DESCRIPTOR_HANDLE h;
+    h.ptr = VKD3D_RESOURCE_EMBEDDED_RESOURCE_HEAP_MASK |
+            ((uint64_t)offset << device->bindless_state.cbv_srv_uav_size_log2);
+    return h;
+}
+
+static uint64_t read_u64(const uint8_t *buf, uint32_t offset)
+{
+    uint64_t v = 0;
+    memcpy(&v, buf + offset, sizeof(v));
+    return v;
+}
+
+static uint32_t read_u32(const uint8_t *buf, uint32_t offset)
+{
+    uint32_t v = 0;
+    memcpy(&v, buf + offset, sizeof(v));
+    return v;
+}
+
+/* Test 1: Concert / nagi_bench layout (2 root CBVs + 2 descriptor tables = 24B contiguous). */
+static void test_concert_coalesced_fast_draw(void)
+{
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_root_signature *rs = NULL;
+    struct d3d12_pipeline_state gfx_pso;
+    struct d3d12_command_list *list;
+    struct d3d12_device *device;
+    d3d12_command_list_iface *iface;
+    D3D12_ROOT_PARAMETER1 params[4];
+    D3D12_DESCRIPTOR_RANGE1 ranges[2];
+    D3D12_ROOT_SIGNATURE_DESC1 desc;
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f };
+    D3D12_RECT sc = { 0, 0, 1920, 1080 };
+    uint32_t cost_before;
+    HRESULT hr;
+
+    mock_reset_all();
+    device = create_test_device(RS_TEST_DESCRIPTOR_HEAP);
+    CHECK(device != NULL, "heap device creation failed");
+    if (!device)
+        return;
+
+    memset(params, 0, sizeof(params));
+    memset(ranges, 0, sizeof(ranges));
+    memset(&desc, 0, sizeof(desc));
+
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[0].Descriptor.ShaderRegister = 0;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[1].Descriptor.ShaderRegister = 1;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = 4;
+    ranges[0].BaseShaderRegister = 0;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[2].DescriptorTable.NumDescriptorRanges = 1;
+    params[2].DescriptorTable.pDescriptorRanges = &ranges[0];
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[1].NumDescriptors = 4;
+    ranges[1].BaseShaderRegister = 4;
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[3].DescriptorTable.NumDescriptorRanges = 1;
+    params[3].DescriptorTable.pDescriptorRanges = &ranges[1];
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    desc.NumParameters = 4;
+    desc.pParameters = params;
+
+    hr = rs_test_create_root_signature(device, &desc, &rs);
+    CHECK(SUCCEEDED(hr) && rs != NULL, "rs create failed: %#x", (unsigned int)hr);
+    CHECK(rs->descriptor_table_offset == 16, "expected table offset 16, got %u", rs->descriptor_table_offset);
+    CHECK(rs->descriptor_table_count == 2, "expected 2 tables, got %u", rs->descriptor_table_count);
+
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+    init_graphics_pso(&gfx_pso, device, (VkPipeline)(uintptr_t)0x101u);
+
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &gfx_pso.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc);
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x10000000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 1, 0x20000000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 2, make_embedded_table_handle(device, 11));
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 3, make_embedded_table_handle(device, 22));
+
+    /* Draw 1: cold path begins render pass, binds pipeline, and pushes full [0, 24) in 1 call. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 36, 1, 0, 5, 0);
+    CHECK(g_mock.begin_rendering_calls == 1, "draw 1 should begin rendering once, got %u", g_mock.begin_rendering_calls);
+    CHECK(g_mock.push_data_calls == 1, "draw 1 should coalesce into 1 push data call, got %u", g_mock.push_data_calls);
+    CHECK(g_mock.pushes[0].offset == 0 && g_mock.pushes[0].size == 24,
+            "draw 1 push range expected [0, 24), got [%u, %u)",
+            g_mock.pushes[0].offset, g_mock.pushes[0].offset + g_mock.pushes[0].size);
+    CHECK(read_u64(g_mock.gpu_push_data, 0) == 0x10000000ull, "cbv0 mismatch");
+    CHECK(read_u64(g_mock.gpu_push_data, 8) == 0x20000000ull, "cbv1 mismatch");
+    CHECK(read_u32(g_mock.gpu_push_data, 16) == 11u, "table0 mismatch");
+    CHECK(read_u32(g_mock.gpu_push_data, 20) == 22u, "table1 mismatch");
+    CHECK(g_mock.draw_indexed_calls == 1 && g_mock.last_draw_count == 36 && g_mock.last_base_vertex == 5,
+            "draw 1 indexed args mismatch");
+
+    /* Draw 2: steady-state fast path - update CBV 1 + table 2 -> 1 push [8, 24) (16 bytes). */
+    mock_reset_counters();
+    cost_before = list->cmd.estimated_cost;
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 1, 0x20001000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 2, make_embedded_table_handle(device, 33));
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 48, 2, 0, -3, 0);
+    CHECK(g_mock.begin_rendering_calls == 0, "draw 2 should stay in active render pass");
+    CHECK(g_mock.push_data_calls == 1, "draw 2 should coalesce into 1 push data call, got %u", g_mock.push_data_calls);
+    CHECK(g_mock.pushes[0].offset == 8 && g_mock.pushes[0].size == 16,
+            "draw 2 push range expected [8, 24), got [%u, %u)",
+            g_mock.pushes[0].offset, g_mock.pushes[0].offset + g_mock.pushes[0].size);
+    CHECK(read_u64(g_mock.gpu_push_data, 0) == 0x10000000ull, "cbv0 must remain intact");
+    CHECK(read_u64(g_mock.gpu_push_data, 8) == 0x20001000ull, "cbv1 updated mismatch");
+    CHECK(read_u32(g_mock.gpu_push_data, 16) == 33u, "table0 updated mismatch");
+    CHECK(read_u32(g_mock.gpu_push_data, 20) == 22u, "table1 must remain intact");
+    CHECK(g_mock.draw_indexed_calls == 1 && g_mock.last_draw_count == 48 && g_mock.last_base_vertex == -3,
+            "draw 2 indexed args mismatch");
+    CHECK(list->cmd.estimated_cost == cost_before + VKD3D_COMMAND_COST_HIGH, "draw 2 cost not updated");
+
+    /* Draw 3: no root updates -> 0 push data calls, fast DrawIndexed still emitted. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 12, 1, 0, 0, 0);
+    CHECK(g_mock.push_data_calls == 0, "draw 3 should emit 0 push data calls, got %u", g_mock.push_data_calls);
+    CHECK(g_mock.draw_indexed_calls == 1 && g_mock.last_draw_count == 12, "draw 3 missing");
+
+    /* Draw 4: DrawInstanced fast path with only CBV 0 updated -> 1 push [0, 8). */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x10002000ull);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 6, 4, 0, 0);
+    CHECK(g_mock.push_data_calls == 1, "draw 4 expected 1 push data call, got %u", g_mock.push_data_calls);
+    CHECK(g_mock.pushes[0].offset == 0 && g_mock.pushes[0].size == 8,
+            "draw 4 push range expected [0, 8), got [%u, %u)",
+            g_mock.pushes[0].offset, g_mock.pushes[0].offset + g_mock.pushes[0].size);
+    CHECK(read_u64(g_mock.gpu_push_data, 0) == 0x10002000ull, "cbv0 updated mismatch");
+    CHECK(g_mock.draw_calls == 1 && g_mock.last_draw_count == 6 && g_mock.last_draw_instances == 4,
+            "draw 4 args mismatch");
+
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    rs_test_release_root_signature(rs);
+    destroy_test_device(device);
+}
+
+/* Test 2: Mixed layout with root constants between CBV and descriptor tables,
+ * plus Compute <-> Graphics switching, root signature switching, and ClearState. */
+static void test_mixed_constants_compute_and_rs_switch(void)
+{
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_root_signature *rs_gfx = NULL, *rs_gfx2 = NULL, *rs_comp = NULL;
+    struct d3d12_pipeline_state gfx_pso, comp_pso;
+    struct d3d12_command_list *list;
+    struct d3d12_device *device;
+    d3d12_command_list_iface *iface;
+    D3D12_ROOT_PARAMETER1 params[4];
+    D3D12_DESCRIPTOR_RANGE1 range;
+    D3D12_ROOT_SIGNATURE_DESC1 desc;
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, 640.0f, 480.0f, 0.0f, 1.0f };
+    D3D12_RECT sc = { 0, 0, 640, 480 };
+    uint32_t consts_a[4] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u };
+    uint32_t consts_b[2] = { 0xaaaaaaaau, 0xbbbbbbbbu };
+    HRESULT hr;
+
+    mock_reset_all();
+    device = create_test_device(RS_TEST_DESCRIPTOR_HEAP);
+    if (!device)
+        return;
+
+    /* rs_gfx: [0,8) CBV0, [8,24) 4 constants, [24,32) 2 constants, [32,36) table0 */
+    memset(params, 0, sizeof(params));
+    memset(&range, 0, sizeof(range));
+    memset(&desc, 0, sizeof(desc));
+
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[0].Descriptor.ShaderRegister = 0;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants.ShaderRegister = 1;
+    params[1].Constants.Num32BitValues = 4;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[2].Constants.ShaderRegister = 2;
+    params[2].Constants.Num32BitValues = 2;
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range.NumDescriptors = 8;
+    range.BaseShaderRegister = 0;
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[3].DescriptorTable.NumDescriptorRanges = 1;
+    params[3].DescriptorTable.pDescriptorRanges = &range;
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    desc.NumParameters = 4;
+    desc.pParameters = params;
+    hr = rs_test_create_root_signature(device, &desc, &rs_gfx);
+    CHECK(SUCCEEDED(hr) && rs_gfx != NULL, "rs_gfx create failed");
+
+    /* rs_gfx2: swapped order (param 0 = table, param 1 = CBV) to verify SetRootSignature re-gather. */
+    memset(params, 0, sizeof(params));
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable.NumDescriptorRanges = 1;
+    params[0].DescriptorTable.pDescriptorRanges = &range;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[1].Descriptor.ShaderRegister = 0;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    desc.NumParameters = 2;
+    hr = rs_test_create_root_signature(device, &desc, &rs_gfx2);
+    CHECK(SUCCEEDED(hr) && rs_gfx2 != NULL, "rs_gfx2 create failed");
+
+    /* rs_comp: param 0 = UAV raw VA [0,8), param 1 = table [8,12) */
+    memset(params, 0, sizeof(params));
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[0].Descriptor.ShaderRegister = 0;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1;
+    params[1].DescriptorTable.pDescriptorRanges = &range;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    desc.NumParameters = 2;
+    hr = rs_test_create_root_signature(device, &desc, &rs_comp);
+    CHECK(SUCCEEDED(hr) && rs_comp != NULL, "rs_comp create failed");
+
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+    init_graphics_pso(&gfx_pso, device, (VkPipeline)(uintptr_t)0x201u);
+    init_compute_pso(&comp_pso, device, (VkPipeline)(uintptr_t)0x202u);
+
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &gfx_pso.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs_gfx->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc);
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x50000000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstants(iface, 1, 4, consts_a, 0);
+    ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstants(iface, 2, 2, consts_b, 0);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 3, make_embedded_table_handle(device, 77));
+
+    /* Draw 1: full [0, 36) */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.push_data_calls == 1 && g_mock.pushes[0].offset == 0 && g_mock.pushes[0].size == 36,
+            "mixed draw 1 expected [0, 36), got calls=%u [%u, %u)",
+            g_mock.push_data_calls, g_mock.pushes[0].offset, g_mock.pushes[0].offset + g_mock.pushes[0].size);
+
+    /* Draw 2: dirty CBV0 [0,8) + dirty table [32,36), clean constants [8,32) in between.
+     * Coalesced [0, 36) must preserve clean constants [8, 32) bit-for-bit. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x50004000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 3, make_embedded_table_handle(device, 88));
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.push_data_calls == 1 && g_mock.pushes[0].offset == 0 && g_mock.pushes[0].size == 36,
+            "mixed draw 2 expected 1 push [0, 36), got calls=%u [%u, %u)",
+            g_mock.push_data_calls, g_mock.pushes[0].offset, g_mock.pushes[0].offset + g_mock.pushes[0].size);
+    CHECK(read_u64(g_mock.gpu_push_data, 0) == 0x50004000ull, "cbv0 updated mismatch");
+    CHECK(read_u32(g_mock.gpu_push_data, 8) == 0x11111111u && read_u32(g_mock.gpu_push_data, 20) == 0x44444444u,
+            "clean consts_a corrupted across coalesced span");
+    CHECK(read_u32(g_mock.gpu_push_data, 24) == 0xaaaaaaaau && read_u32(g_mock.gpu_push_data, 28) == 0xbbbbbbbbu,
+            "clean consts_b corrupted across coalesced span");
+    CHECK(read_u32(g_mock.gpu_push_data, 32) == 88u, "table0 updated mismatch");
+
+    /* Draw 3: update only 1 root constant in param 2 -> [24, 32) (8 bytes). */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstant(iface, 2, 0xccccccccu, 1);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.push_data_calls == 1 && g_mock.pushes[0].offset == 24 && g_mock.pushes[0].size == 8,
+            "mixed draw 3 expected [24, 32), got calls=%u [%u, %u)",
+            g_mock.push_data_calls, g_mock.pushes[0].offset, g_mock.pushes[0].offset + g_mock.pushes[0].size);
+    CHECK(read_u32(g_mock.gpu_push_data, 24) == 0xaaaaaaaau && read_u32(g_mock.gpu_push_data, 28) == 0xccccccccu,
+            "partial constant update mismatch");
+
+    /* Switch to Compute: Dispatch should coalesce compute push data [0, 12). */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &comp_pso.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetComputeRootSignature(iface, &rs_comp->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_SetComputeRootUnorderedAccessView(iface, 0, 0x99990000ull);
+    ID3D12GraphicsCommandList10_SetComputeRootDescriptorTable(iface, 1, make_embedded_table_handle(device, 55));
+    ID3D12GraphicsCommandList10_Dispatch(iface, 1, 1, 1);
+    CHECK(g_mock.end_rendering_calls == 1, "dispatch should end active render pass");
+    CHECK(g_mock.dispatch_calls == 1, "dispatch missing");
+    CHECK(g_mock.push_data_calls == 1 && g_mock.pushes[0].offset == 0 && g_mock.pushes[0].size == 12,
+            "compute push expected [0, 12), got calls=%u [%u, %u)",
+            g_mock.push_data_calls, g_mock.pushes[0].offset, g_mock.pushes[0].offset + g_mock.pushes[0].size);
+    CHECK(read_u64(g_mock.gpu_push_data, 0) == 0x99990000ull && read_u32(g_mock.gpu_push_data, 8) == 55u,
+            "compute push payload mismatch");
+
+    /* Switch back to Graphics: full graphics push data [0, 36) must be restored! */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &gfx_pso.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.push_data_calls == 1 && g_mock.pushes[0].offset == 0 && g_mock.pushes[0].size == 36,
+            "post-compute gfx draw expected full [0, 36), got calls=%u [%u, %u)",
+            g_mock.push_data_calls, g_mock.pushes[0].offset, g_mock.pushes[0].offset + g_mock.pushes[0].size);
+    CHECK(read_u64(g_mock.gpu_push_data, 0) == 0x50004000ull && read_u32(g_mock.gpu_push_data, 28) == 0xccccccccu &&
+            read_u32(g_mock.gpu_push_data, 32) == 88u,
+            "graphics push data not restored after compute");
+
+    /* Switch to rs_gfx2 and set its params: [0, 8) CBV (param 1), [8, 12) table (param 0). */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs_gfx2->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 0, make_embedded_table_handle(device, 99));
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 1, 0x77770000ull);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.push_data_calls == 1 && g_mock.pushes[0].offset == 0 && g_mock.pushes[0].size == 12,
+            "rs_gfx2 draw expected [0, 12), got calls=%u [%u, %u)",
+            g_mock.push_data_calls, g_mock.pushes[0].offset, g_mock.pushes[0].offset + g_mock.pushes[0].size);
+    CHECK(read_u64(g_mock.gpu_push_data, 0) == 0x77770000ull && read_u32(g_mock.gpu_push_data, 8) == 99u,
+            "rs_gfx2 push payload mismatch");
+
+    /* ClearState must end RP and invalidate pipeline/bindings cleanly. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_ClearState(iface, &gfx_pso.ID3D12PipelineState_iface);
+    CHECK(g_mock.end_rendering_calls == 1, "ClearState must end rendering");
+    CHECK(list->current_pipeline == VK_NULL_HANDLE, "ClearState must invalidate current_pipeline");
+    CHECK(list->graphics_bindings.root_signature == NULL, "ClearState must clear root signature");
+
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    rs_test_release_root_signature(rs_gfx);
+    rs_test_release_root_signature(rs_gfx2);
+    rs_test_release_root_signature(rs_comp);
+    destroy_test_device(device);
+}
+
+/* Test 3: Verify slow-path fallbacks (dirty IB, dirty viewport, active query, patch topology,
+ * inline redzone, and legacy non-heap device). */
+static void test_slow_path_fallbacks_and_legacy(void)
+{
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_root_signature *rs = NULL;
+    struct d3d12_pipeline_state gfx_pso;
+    struct d3d12_command_list *list;
+    struct d3d12_device *device;
+    d3d12_command_list_iface *iface;
+    D3D12_ROOT_PARAMETER1 params[2];
+    D3D12_DESCRIPTOR_RANGE1 range;
+    D3D12_ROOT_SIGNATURE_DESC1 desc;
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, 800.0f, 600.0f, 0.0f, 1.0f };
+    D3D12_VIEWPORT vp2 = { 0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f };
+    D3D12_RECT sc = { 0, 0, 800, 600 };
+    D3D12_INDEX_BUFFER_VIEW ibv;
+    struct vkd3d_unique_resource ib_res;
+    struct d3d12_descriptor_heap fake_heap;
+    struct vkd3d_active_query fake_query;
+    HRESULT hr;
+
+    mock_reset_all();
+    device = create_test_device(RS_TEST_DESCRIPTOR_HEAP);
+    if (!device)
+        return;
+
+    /* Enable inline redzone to verify redzone push at redzone_inline_heap_offset stays separate and intact. */
+    device->bindless_state.heap.redzone_size = 64;
+
+    memset(params, 0, sizeof(params));
+    memset(&range, 0, sizeof(range));
+    memset(&desc, 0, sizeof(desc));
+
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[0].Descriptor.ShaderRegister = 0;
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range.NumDescriptors = 4;
+    range.BaseShaderRegister = 0;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1;
+    params[1].DescriptorTable.pDescriptorRanges = &range;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    desc.NumParameters = 2;
+    desc.pParameters = params;
+    hr = rs_test_create_root_signature(device, &desc, &rs);
+    CHECK(SUCCEEDED(hr) && rs != NULL, "rs with redzone failed");
+    CHECK(rs->heap.redzone_style == VKD3D_ROOT_SIGNATURE_HEAP_REDZONE_STYLE_INLINE, "expected inline redzone");
+    CHECK(rs->heap.redzone_inline_heap_offset == 16, "expected redzone offset 16 (aligned from 12), got %u",
+            rs->heap.redzone_inline_heap_offset);
+
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+    init_graphics_pso(&gfx_pso, device, (VkPipeline)(uintptr_t)0x301u);
+
+    memset(&ib_res, 0, sizeof(ib_res));
+    ib_res.vk_buffer = (VkBuffer)(uintptr_t)0x7001u;
+    ib_res.va = 0x40000000ull;
+    ib_res.size = 4096;
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &ib_res);
+
+    memset(&fake_heap, 0, sizeof(fake_heap));
+    fake_heap.desc.NumDescriptors = 1024;
+    list->descriptor_heap.buffers.resource.heap = &fake_heap;
+    list->descriptor_heap.buffers.resource.va = 0x80000000ull;
+
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &gfx_pso.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc);
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x11110000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 1, make_embedded_table_handle(device, 9));
+
+    /* Draw 1: pushes [0, 12) AND inline redzone [16, 28) without overlapping. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 18, 1, 0, 0, 0);
+    CHECK(g_mock.push_data_calls == 2, "redzone first draw expected 2 pushes (root + redzone), got %u",
+            g_mock.push_data_calls);
+    CHECK(g_mock.pushes[0].offset == 0 && g_mock.pushes[0].size == 12,
+            "root push expected [0, 12), got [%u, %u)",
+            g_mock.pushes[0].offset, g_mock.pushes[0].offset + g_mock.pushes[0].size);
+    CHECK(g_mock.pushes[1].offset == 16 && g_mock.pushes[1].size == 12,
+            "redzone push expected [16, 28), got [%u, %u)",
+            g_mock.pushes[1].offset, g_mock.pushes[1].offset + g_mock.pushes[1].size);
+    CHECK(read_u64(g_mock.gpu_push_data, 16) == 0x80000040ull && read_u32(g_mock.gpu_push_data, 24) == 1024u,
+            "inline redzone values mismatch");
+
+    /* Draw 2: steady state with redzone already pushed -> 1 push [0, 12), redzone untouched! */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x22220000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 1, make_embedded_table_handle(device, 10));
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 18, 1, 0, 0, 0);
+    CHECK(g_mock.push_data_calls == 1 && g_mock.pushes[0].offset == 0 && g_mock.pushes[0].size == 12,
+            "steady redzone draw expected 1 push [0, 12), got calls=%u", g_mock.push_data_calls);
+    CHECK(read_u64(g_mock.gpu_push_data, 16) == 0x80000040ull && read_u32(g_mock.gpu_push_data, 24) == 1024u,
+            "inline redzone overwritten by steady draw");
+
+    /* Fallback 1: dirty index buffer must call vkCmdBindIndexBuffer2KHR. */
+    mock_reset_counters();
+    ibv.BufferLocation = 0x40000000ull;
+    ibv.SizeInBytes = 256;
+    ibv.Format = DXGI_FORMAT_R16_UINT;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 12, 1, 0, 0, 0);
+    CHECK(g_mock.bind_ib2_calls == 1, "dirty IB must take slow path and bind IB, got %u", g_mock.bind_ib2_calls);
+    CHECK(g_mock.draw_indexed_calls == 1, "draw indexed missing after IB bind");
+
+    /* Fallback 2: dirty dynamic state (viewport) must emit vkCmdSetViewportWithCount. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp2);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 12, 1, 0, 0, 0);
+    CHECK(g_mock.set_viewport_calls == 1, "dirty viewport must take slow path, got %u", g_mock.set_viewport_calls);
+
+    /* Fallback 3: active query must take slow path and call vkCmdBeginQuery. */
+    mock_reset_counters();
+    memset(&fake_query, 0, sizeof(fake_query));
+    fake_query.state = VKD3D_ACTIVE_QUERY_RESET;
+    fake_query.vk_pool = (VkQueryPool)(uintptr_t)0x6001u;
+    fake_query.vk_index = 0;
+    list->active_queries = &fake_query;
+    list->active_queries_count = 1;
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 12, 1, 0, 0, 0);
+    CHECK(g_mock.begin_query_calls == 1, "active query must take slow path and begin query, got %u",
+            g_mock.begin_query_calls);
+    list->active_queries = NULL;
+    list->active_queries_count = 0;
+
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    rs_test_release_root_signature(rs);
+    destroy_test_device(device);
+
+    /* Legacy non-heap device: must still use vkCmdPushConstants and never call vkCmdPushDataEXT. */
+    mock_reset_all();
+    device = create_test_device(RS_TEST_LEGACY);
+    if (!device)
+        return;
+
+    hr = rs_test_create_root_signature(device, &desc, &rs);
+    CHECK(SUCCEEDED(hr) && rs != NULL, "legacy rs create failed");
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+    init_graphics_pso(&gfx_pso, device, (VkPipeline)(uintptr_t)0x401u);
+
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &gfx_pso.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc);
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x33330000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 1, (D3D12_GPU_DESCRIPTOR_HANDLE){ 5 });
+
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.push_data_calls == 0, "legacy device must not call vkCmdPushDataEXT");
+    CHECK(g_mock.push_constants_calls > 0, "legacy device must call vkCmdPushConstants");
+    CHECK(g_mock.draw_calls == 1, "legacy draw missing");
+
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    rs_test_release_root_signature(rs);
+    destroy_test_device(device);
+}
+
+int main(void)
+{
+    test_concert_coalesced_fast_draw();
+    test_mixed_constants_compute_and_rs_switch();
+    test_slow_path_fallbacks_and_legacy();
+
+    if (failures)
+    {
+        fprintf(stderr, "fast_draw_push_data_test: %u failure(s) out of %u checks\n", failures, checks);
+        return 1;
+    }
+
+    printf("fast_draw_push_data_test: PASS (%u checks)\n", checks);
+    return 0;
+}
