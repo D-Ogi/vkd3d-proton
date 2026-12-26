@@ -25997,7 +25997,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
     {
         const D3D12_RENDER_PASS_RENDER_TARGET_DESC *rt = &render_targets[i];
 
-        if (rt->EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
+        if (rt->EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE &&
+                rt_index < ARRAY_SIZE(list->rtvs))
         {
             rtv_desc = d3d12_rtv_desc_from_cpu_handle(rt->cpuDescriptor);
             if (d3d12_command_list_add_render_pass_resolve(list,
@@ -26017,6 +26018,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
 
         if (d3d12_render_pass_beginning_access_binds_to_rasterizer(rt->BeginningAccess.Type, flags, VK_IMAGE_ASPECT_COLOR_BIT))
         {
+            if (rt_index >= ARRAY_SIZE(list->rtvs))
+                continue;
+
             /* If we cannot do on-tile resolve, we have to preserve MSAA. */
             if (rt->EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE &&
                 list->rendering_info.rtv[rt_index].resolveMode == VK_RESOLVE_MODE_NONE)
@@ -26093,8 +26097,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_BeginRenderPass(d3d12_command_l
         }
     }
 
-    list->rendering_info.info.colorAttachmentCount = rt_index;
-    list->rtv_dirty_count = (uint8_t)rt_index;
+    list->rendering_info.info.colorAttachmentCount = min(rt_index, (unsigned int)ARRAY_SIZE(list->rtvs));
+    list->rtv_dirty_count = (uint8_t)min(rt_index, (unsigned int)ARRAY_SIZE(list->rtvs));
     list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_DSV_LAYOUT;
     d3d12_command_list_invalidate_ds_state(list, prev_dsv_format);
 
@@ -26154,6 +26158,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_EndRenderPass(d3d12_command_lis
         /* Do not clear this when suspending, since we need the compatibility information.
          * It's not valid to do normal rendering before we have properly ended the render pass. */
         memset(list->rtvs, 0, sizeof(list->rtvs));
+        list->rtv_dirty_count = 0;
         memset(&list->dsv, 0, sizeof(list->dsv));
 
         /* If we're not terminating the render pass fully, it's not legal to do normal rendering.

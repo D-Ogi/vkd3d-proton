@@ -1108,6 +1108,27 @@ static void test_lean_reset_nt_barrier_and_blockers(void)
             (VKD3D_FAST_DRAW_BLOCK_PATCH_TOPO | VKD3D_FAST_DRAW_BLOCK_PIPELINE),
             "patch topology must latch PATCH_TOPO|PIPELINE, got %#x", list->fast_draw_blockers);
 
+    /* BeginRenderPass with > ARRAY_SIZE(list->rtvs) descriptors clamps rtv_dirty_count,
+     * and EndRenderPass resets rtv_dirty_count back to 0. */
+    {
+        D3D12_RENDER_PASS_RENDER_TARGET_DESC rp_rts[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2];
+        memset(rp_rts, 0, sizeof(rp_rts));
+        for (i = 0; i < ARRAY_SIZE(rp_rts); ++i)
+        {
+            rp_rts[i].BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+            rp_rts[i].EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+        }
+        ID3D12GraphicsCommandList10_BeginRenderPass(iface, ARRAY_SIZE(rp_rts), rp_rts, NULL,
+                D3D12_RENDER_PASS_FLAG_NONE);
+        CHECK(list->rtv_dirty_count <= ARRAY_SIZE(list->rtvs) &&
+                list->rtv_dirty_count == ARRAY_SIZE(list->rtvs),
+                "BeginRenderPass must clamp rtv_dirty_count to %zu, got %u",
+                ARRAY_SIZE(list->rtvs), list->rtv_dirty_count);
+        ID3D12GraphicsCommandList10_EndRenderPass(iface);
+        CHECK(list->rtv_dirty_count == 0,
+                "EndRenderPass must reset rtv_dirty_count to 0, got %u", list->rtv_dirty_count);
+    }
+
     /* Close with no NT writes -> flag remains false. */
     hr = ID3D12GraphicsCommandList10_Close(iface);
     CHECK(SUCCEEDED(hr) && !vkd3d_tls_has_non_temporal_writes, "pass 2 Close cleanly kept NT flag false");
