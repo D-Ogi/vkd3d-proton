@@ -19242,12 +19242,61 @@ static inline bool vkd3d_index_buffer_view_equal(const D3D12_INDEX_BUFFER_VIEW *
             ((uint32_t)a->Format ^ (uint32_t)b->Format));
 }
 
+static inline bool d3d12_command_list_va_cache_lookup(struct d3d12_command_list *list,
+        struct vkd3d_va_range_cache_entry *entries, unsigned int entry_count,
+        VkDeviceAddress va, uint32_t generation,
+        VkBuffer *out_buffer, VkDeviceAddress *out_base_va, uint32_t *out_cookie)
+{
+    const struct vkd3d_unique_resource *resource;
+    unsigned int i, j;
+
+    for (i = 0; i < entry_count; ++i)
+    {
+        if (entries[i].generation == generation &&
+                va >= entries[i].va && va - entries[i].va < entries[i].size)
+        {
+            *out_buffer = entries[i].vk_buffer;
+            *out_base_va = entries[i].va;
+            *out_cookie = entries[i].cookie_index;
+            if (i > 0)
+            {
+                struct vkd3d_va_range_cache_entry hit = entries[i];
+                for (j = i; j > 0; --j)
+                    entries[j] = entries[j - 1];
+                entries[0] = hit;
+            }
+            return true;
+        }
+    }
+
+    resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, va);
+    if (!resource)
+        return false;
+
+    for (j = entry_count - 1; j > 0; --j)
+        entries[j] = entries[j - 1];
+    entries[0].va = resource->va;
+    entries[0].size = resource->size;
+    entries[0].vk_buffer = resource->vk_buffer;
+    entries[0].generation = generation;
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+    entries[0].cookie_index = resource->cookie.index;
+#else
+    entries[0].cookie_index = 0;
+#endif
+
+    *out_buffer = entries[0].vk_buffer;
+    *out_base_va = entries[0].va;
+    *out_cookie = entries[0].cookie_index;
+    return true;
+}
+
 static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_list_iface *iface,
         const D3D12_INDEX_BUFFER_VIEW *view)
 {
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
-    const struct vkd3d_unique_resource *resource = NULL;
     enum VkIndexType index_type;
+    uint32_t cookie_index = 0;
     uint32_t generation;
 
     VkDeviceSize old_offset, old_size;
@@ -19307,12 +19356,15 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
     list->index_buffer.vk_type = index_type;
     if (view->BufferLocation != 0)
     {
-        resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, view->BufferLocation);
-        if (resource)
+        VkBuffer resolved_buffer;
+        VkDeviceAddress resolved_va;
+
+        if (d3d12_command_list_va_cache_lookup(list, &list->ib_va_cache, 1,
+                view->BufferLocation, generation, &resolved_buffer, &resolved_va, &cookie_index))
         {
-            list->index_buffer.buffer = resource->vk_buffer;
-            list->index_buffer.buffer_va = resource->va;
-            list->index_buffer.offset = view->BufferLocation - resource->va;
+            list->index_buffer.buffer = resolved_buffer;
+            list->index_buffer.buffer_va = resolved_va;
+            list->index_buffer.offset = view->BufferLocation - resolved_va;
             list->index_buffer.size = view->SizeInBytes;
             list->index_buffer.view = *view;
             list->index_buffer.view_generation = generation;
@@ -19341,8 +19393,9 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
     VKD3D_BREADCRUMB_AUX32(index_type == VK_INDEX_TYPE_UINT32 ? 32 : 16);
     VKD3D_BREADCRUMB_AUX64(view->BufferLocation);
     VKD3D_BREADCRUMB_AUX64(view->SizeInBytes);
-    VKD3D_BREADCRUMB_COOKIE(resource ? resource->cookie.index : 0);
+    VKD3D_BREADCRUMB_COOKIE(cookie_index);
     VKD3D_BREADCRUMB_COMMAND_STATE(IBO);
+    (void)cookie_index;
 }
 
 /* amdgpu-wddm fork: the part of IASetVertexBuffers that resolves and records views, out of line so that a call that
@@ -19351,7 +19404,6 @@ static VKD3D_NOINLINE void d3d12_command_list_set_vertex_buffers(struct d3d12_co
         UINT start_slot, UINT view_count, const D3D12_VERTEX_BUFFER_VIEW *views, uint32_t generation)
 {
     struct vkd3d_dynamic_state *dyn_state = &list->dynamic_state;
-    const struct vkd3d_unique_resource *resource = NULL;
     uint32_t vbo_invalidate_mask = 0;
     bool invalidate = false;
     unsigned int i;
@@ -19368,6 +19420,7 @@ static VKD3D_NOINLINE void d3d12_command_list_set_vertex_buffers(struct d3d12_co
     {
         const uint32_t slot_bit = 1u << (start_slot + i);
         VkDeviceAddress buffer_va = 0;
+        uint32_t cookie_index = 0;
         bool invalid_va = false;
         VkBuffer buffer;
         VkDeviceSize offset;
@@ -19380,11 +19433,10 @@ static VKD3D_NOINLINE void d3d12_command_list_set_vertex_buffers(struct d3d12_co
 
         if (views[i].BufferLocation)
         {
-            if ((resource = vkd3d_va_map_deref(&list->device->memory_allocator.va_map, views[i].BufferLocation)))
+            if (d3d12_command_list_va_cache_lookup(list, list->vb_va_cache, ARRAY_SIZE(list->vb_va_cache),
+                    views[i].BufferLocation, generation, &buffer, &buffer_va, &cookie_index))
             {
-                buffer = resource->vk_buffer;
-                buffer_va = resource->va;
-                offset = views[i].BufferLocation - resource->va;
+                offset = views[i].BufferLocation - buffer_va;
                 stride = views[i].StrideInBytes;
                 size = views[i].SizeInBytes;
             }
@@ -19415,8 +19467,9 @@ static VKD3D_NOINLINE void d3d12_command_list_set_vertex_buffers(struct d3d12_co
         VKD3D_BREADCRUMB_AUX64(views[i].BufferLocation);
         VKD3D_BREADCRUMB_AUX32(views[i].StrideInBytes);
         VKD3D_BREADCRUMB_AUX64(views[i].SizeInBytes);
-        VKD3D_BREADCRUMB_COOKIE(resource ? resource->cookie.index : 0);
+        VKD3D_BREADCRUMB_COOKIE(cookie_index);
         VKD3D_BREADCRUMB_COMMAND_STATE(VBO);
+        (void)cookie_index;
 
         /* amdgpu-wddm fork: only a changed slot rebinds, as with the index buffer (draw-path2). A slot left clean
          * here is either still dirty from before or bound with exactly these values. */
@@ -19440,7 +19493,7 @@ static VKD3D_NOINLINE void d3d12_command_list_set_vertex_buffers(struct d3d12_co
     dyn_state->dirty_vbos |= vbo_invalidate_mask;
     dyn_state->bound_vbos_mask |= vbo_invalidate_mask;
 
-    if (invalidate)
+    if (invalidate && !(dyn_state->active_flags & VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE))
         d3d12_command_list_invalidate_current_pipeline(list, false);
 }
 

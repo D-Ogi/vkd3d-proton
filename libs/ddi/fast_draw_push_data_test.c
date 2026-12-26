@@ -63,6 +63,7 @@ static struct
     VkPipeline last_bound_pipeline;
     VkBuffer last_bound_ib;
     VkBuffer last_bound_vb;
+    VkDeviceSize last_vb_strides[2];
 
     uint32_t last_draw_count;
     uint32_t last_draw_instances;
@@ -94,6 +95,8 @@ static void mock_reset_counters(void)
     g_mock.last_bound_pipeline = VK_NULL_HANDLE;
     g_mock.last_bound_ib = VK_NULL_HANDLE;
     g_mock.last_bound_vb = VK_NULL_HANDLE;
+    g_mock.last_vb_strides[0] = 0;
+    g_mock.last_vb_strides[1] = 0;
 }
 
 static void mock_reset_all(void)
@@ -200,10 +203,19 @@ static void VKAPI_CALL mock_vkCmdBindVertexBuffers2(VkCommandBuffer cmd,
         uint32_t firstBinding, uint32_t bindingCount, const VkBuffer *pBuffers,
         const VkDeviceSize *pOffsets, const VkDeviceSize *pSizes, const VkDeviceSize *pStrides)
 {
-    (void)cmd; (void)firstBinding; (void)pOffsets; (void)pSizes; (void)pStrides;
+    uint32_t i;
+    (void)cmd; (void)pOffsets; (void)pSizes;
     g_mock.bind_vb2_calls++;
     if (bindingCount && pBuffers)
         g_mock.last_bound_vb = pBuffers[0];
+    if (pStrides)
+    {
+        for (i = 0; i < bindingCount; ++i)
+        {
+            if (firstBinding + i < 2)
+                g_mock.last_vb_strides[firstBinding + i] = pStrides[i];
+        }
+    }
 }
 
 static void VKAPI_CALL mock_vkCmdSetPrimitiveRestartEnable(VkCommandBuffer cmd, VkBool32 enable)
@@ -1906,6 +1918,304 @@ out:
     destroy_test_device(device);
 }
 
+struct va_mutex_holder
+{
+    pthread_mutex_t *mutex;
+    uint32_t locked;
+    uint32_t release;
+};
+
+static void *hold_va_mutex_thread(void *arg)
+{
+    struct va_mutex_holder *h = arg;
+    pthread_mutex_lock(h->mutex);
+    vkd3d_atomic_uint32_store_explicit(&h->locked, 1, vkd3d_memory_order_release);
+    while (!vkd3d_atomic_uint32_load_explicit(&h->release, vkd3d_memory_order_acquire))
+        Sleep(1);
+    pthread_mutex_unlock(h->mutex);
+    return NULL;
+}
+
+static void test_fast_path_1i_mru_va_cache_and_dynamic_stride(void)
+{
+    struct d3d12_device *device;
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list;
+    d3d12_command_list_iface *iface;
+    struct d3d12_pipeline_state pso_dyn_stride, pso_static_stride;
+    struct vkd3d_unique_resource ib_small, vb1_small, vb2_small, vb3_small, vb1_replaced;
+    struct va_mutex_holder holder;
+    pthread_t th = NULL;
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f };
+    D3D12_RECT sc = { 0, 0, 1280, 720 };
+    D3D12_INDEX_BUFFER_VIEW ibv;
+    D3D12_VERTEX_BUFFER_VIEW vbv[2];
+    HRESULT hr;
+    int rc;
+
+    mock_reset_all();
+    device = create_test_device(RS_TEST_DESCRIPTOR_HEAP);
+    CHECK(device != NULL, "create_test_device failed for 1I test");
+    if (!device)
+        return;
+
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+
+    init_graphics_pso(&pso_dyn_stride, device, (VkPipeline)(uintptr_t)0xa01u);
+    pso_dyn_stride.graphics.pipeline_dynamic_states |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+    pso_dyn_stride.graphics.vertex_buffer_mask = 0x3u;
+
+    init_graphics_pso(&pso_static_stride, device, (VkPipeline)(uintptr_t)0xa02u);
+    pso_static_stride.graphics.vertex_buffer_mask = 0x3u;
+
+    /* All four buffers are < VKD3D_VA_BLOCK_SIZE (64 KB), so vkd3d_va_map_deref()
+     * MUST acquire va_map->mutex whenever the MRU cache misses. */
+    memset(&ib_small, 0, sizeof(ib_small));
+    ib_small.vk_buffer = (VkBuffer)(uintptr_t)0xa101u;
+    ib_small.va = 0x90000000ull;
+    ib_small.size = 4096;
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+    ib_small.cookie.index = 41u;
+#endif
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &ib_small);
+
+    memset(&vb1_small, 0, sizeof(vb1_small));
+    vb1_small.vk_buffer = (VkBuffer)(uintptr_t)0xa201u;
+    vb1_small.va = 0x91000000ull;
+    vb1_small.size = 4096;
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+    vb1_small.cookie.index = 42u;
+#endif
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &vb1_small);
+
+    memset(&vb2_small, 0, sizeof(vb2_small));
+    vb2_small.vk_buffer = (VkBuffer)(uintptr_t)0xa202u;
+    vb2_small.va = 0x92000000ull;
+    vb2_small.size = 4096;
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &vb2_small);
+
+    memset(&vb3_small, 0, sizeof(vb3_small));
+    vb3_small.vk_buffer = (VkBuffer)(uintptr_t)0xa203u;
+    vb3_small.va = 0x93000000ull;
+    vb3_small.size = 4096;
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &vb3_small);
+
+    /* Prime MRU caches (ib_va_cache + 2-slot vb_va_cache) and prime a steady-state draw. */
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_dyn_stride.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc);
+
+    ibv.BufferLocation = ib_small.va;
+    ibv.SizeInBytes = 256;
+    ibv.Format = DXGI_FORMAT_R16_UINT;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+
+    vbv[0].BufferLocation = vb1_small.va;
+    vbv[0].SizeInBytes = 256;
+    vbv[0].StrideInBytes = 16;
+    vbv[1].BufferLocation = vb2_small.va;
+    vbv[1].SizeInBytes = 256;
+    vbv[1].StrideInBytes = 24;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 2, vbv);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(list->fast_draw_blockers == 0 && list->current_pipeline == pso_dyn_stride.graphics.pipeline,
+            "1I prime draw must reach steady state (blk=%#x)", list->fast_draw_blockers);
+
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+    CHECK(list->ib_va_cache.cookie_index == 41u && list->vb_va_cache[1].cookie_index == 42u,
+            "MRU VA cache must preserve breadcrumb cookie indices (ib=%u vb=%u)",
+            list->ib_va_cache.cookie_index, list->vb_va_cache[1].cookie_index);
+#else
+    CHECK(list->ib_va_cache.cookie_index == 0u && list->vb_va_cache[0].cookie_index == 0u,
+            "MRU VA cache cookie_index must be 0 when breadcrumbs disabled");
+#endif
+
+    /* 1. Hold va_map->mutex on a helper thread: stepping offsets inside ib_small, vb1_small, and
+     *    vb2_small MUST hit the MRU caches without ever touching va_map->mutex! */
+    holder.mutex = &device->memory_allocator.va_map.mutex;
+    holder.locked = 0;
+    holder.release = 0;
+    rc = pthread_create(&th, NULL, hold_va_mutex_thread, &holder);
+    CHECK(rc == 0, "spawn va_map mutex holder thread (rc=%d)", rc);
+    if (rc == 0)
+    {
+        while (!vkd3d_atomic_uint32_load_explicit(&holder.locked, vkd3d_memory_order_acquire))
+            Sleep(1);
+
+        ibv.BufferLocation = ib_small.va + 128;
+        ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+        CHECK(list->index_buffer.buffer == ib_small.vk_buffer &&
+                list->index_buffer.buffer_va == ib_small.va &&
+                list->index_buffer.offset == 128,
+                "IB MRU cache hit failed (buf=0x%llx off=%llu)",
+                (unsigned long long)(uintptr_t)list->index_buffer.buffer,
+                (unsigned long long)list->index_buffer.offset);
+
+        /* Alternate both small VBs at new offsets AND change stride on dynamic-stride PSO. */
+        vbv[0].BufferLocation = vb1_small.va + 64;
+        vbv[0].StrideInBytes = 32;
+        vbv[1].BufferLocation = vb2_small.va + 96;
+        vbv[1].StrideInBytes = 48;
+        ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 2, vbv);
+        CHECK(list->dynamic_state.vertex_buffers[0] == vb1_small.vk_buffer &&
+                list->dynamic_state.vertex_offsets[0] == 64 &&
+                list->dynamic_state.vertex_strides[0] == 32 &&
+                list->dynamic_state.vertex_buffers[1] == vb2_small.vk_buffer &&
+                list->dynamic_state.vertex_offsets[1] == 96 &&
+                list->dynamic_state.vertex_strides[1] == 48,
+                "2-slot VB MRU cache hit failed (b0=0x%llx o0=%llu b1=0x%llx o1=%llu)",
+                (unsigned long long)(uintptr_t)list->dynamic_state.vertex_buffers[0],
+                (unsigned long long)list->dynamic_state.vertex_offsets[0],
+                (unsigned long long)(uintptr_t)list->dynamic_state.vertex_buffers[1],
+                (unsigned long long)list->dynamic_state.vertex_offsets[1]);
+
+        /* 2. Dynamic-stride PSO: stride change must NOT invalidate current_pipeline or latch PIPELINE blocker,
+         *    and the subsequent draw must stay on fast churn (0 pipeline binds, 1 VB2 bind with new strides). */
+        CHECK(list->current_pipeline == pso_dyn_stride.graphics.pipeline &&
+                (list->fast_draw_blockers & VKD3D_FAST_DRAW_BLOCK_PIPELINE) == 0 &&
+                (list->dynamic_state.dirty_flags & VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE) != 0,
+                "stride change with dynamic VERTEX_BUFFER_STRIDE must keep current_pipeline valid (pipe=0x%llx blk=%#x dyn=%#x)",
+                (unsigned long long)(uintptr_t)list->current_pipeline,
+                list->fast_draw_blockers, list->dynamic_state.dirty_flags);
+
+        mock_reset_counters();
+        ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+        CHECK(g_mock.bind_pipeline_calls == 0 &&
+                g_mock.bind_vb2_calls == 1 &&
+                g_mock.draw_indexed_calls == 1 &&
+                g_mock.last_vb_strides[0] == 32 &&
+                g_mock.last_vb_strides[1] == 48 &&
+                list->dynamic_state.dirty_flags == 0 &&
+                list->fast_draw_blockers == 0,
+                "dynamic-stride draw must stay on fast churn (pipe=%u vb2=%u draw=%u s0=%llu s1=%llu dyn=%#x blk=%#x)",
+                g_mock.bind_pipeline_calls, g_mock.bind_vb2_calls, g_mock.draw_indexed_calls,
+                (unsigned long long)g_mock.last_vb_strides[0],
+                (unsigned long long)g_mock.last_vb_strides[1],
+                list->dynamic_state.dirty_flags, list->fast_draw_blockers);
+
+        /* Verify MRU promotion preserves both slots cleanly without duplicating/clobbering slot 1. */
+        vbv[0].BufferLocation = vb1_small.va + 256;
+        ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv[0]);
+        CHECK(list->dynamic_state.vertex_buffers[0] == vb1_small.vk_buffer &&
+                list->dynamic_state.vertex_offsets[0] == 256 &&
+                list->vb_va_cache[0].vk_buffer == vb1_small.vk_buffer &&
+                list->vb_va_cache[1].vk_buffer == vb2_small.vk_buffer,
+                "VB MRU promotion failed (off=%llu mru0=0x%llx mru1=0x%llx)",
+                (unsigned long long)list->dynamic_state.vertex_offsets[0],
+                (unsigned long long)(uintptr_t)list->vb_va_cache[0].vk_buffer,
+                (unsigned long long)(uintptr_t)list->vb_va_cache[1].vk_buffer);
+
+        vkd3d_atomic_uint32_store_explicit(&holder.release, 1, vkd3d_memory_order_release);
+        pthread_join(th, NULL);
+    }
+
+    /* 2b. Verify 2-slot LRU eviction with a 3rd small VB (evicts vb2_small, keeps vb1_small in slot 1). */
+    vbv[0].BufferLocation = vb3_small.va + 32;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv[0]);
+    CHECK(list->dynamic_state.vertex_buffers[0] == vb3_small.vk_buffer &&
+            list->dynamic_state.vertex_offsets[0] == 32 &&
+            list->vb_va_cache[0].vk_buffer == vb3_small.vk_buffer &&
+            list->vb_va_cache[1].vk_buffer == vb1_small.vk_buffer,
+            "VB LRU eviction failed (mru0=0x%llx mru1=0x%llx)",
+            (unsigned long long)(uintptr_t)list->vb_va_cache[0].vk_buffer,
+            (unsigned long long)(uintptr_t)list->vb_va_cache[1].vk_buffer);
+
+    /* 2c. Verify ib_va_cache and vb_va_cache survive Close() + Reset() and hit without va_map->mutex. */
+    hr = ID3D12GraphicsCommandList10_Close(iface);
+    CHECK(SUCCEEDED(hr), "1I Close before Reset failed: %#x", (unsigned int)hr);
+    hr = ID3D12GraphicsCommandList10_Reset(iface, &alloc->ID3D12CommandAllocator_iface, NULL);
+    CHECK(SUCCEEDED(hr), "1I Reset failed: %#x", (unsigned int)hr);
+
+    holder.locked = 0;
+    holder.release = 0;
+    rc = pthread_create(&th, NULL, hold_va_mutex_thread, &holder);
+    CHECK(rc == 0, "spawn post-Reset mutex holder thread (rc=%d)", rc);
+    if (rc == 0)
+    {
+        while (!vkd3d_atomic_uint32_load_explicit(&holder.locked, vkd3d_memory_order_acquire))
+            Sleep(1);
+
+        ibv.BufferLocation = ib_small.va + 512;
+        ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+        vbv[0].BufferLocation = vb1_small.va + 512;
+        ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv[0]);
+        CHECK(list->index_buffer.buffer == ib_small.vk_buffer &&
+                list->index_buffer.offset == 512 &&
+                list->dynamic_state.vertex_buffers[0] == vb1_small.vk_buffer &&
+                list->dynamic_state.vertex_offsets[0] == 512,
+                "post-Reset MRU cache must hit without va_map->mutex (ib=0x%llx vb=0x%llx)",
+                (unsigned long long)(uintptr_t)list->index_buffer.buffer,
+                (unsigned long long)(uintptr_t)list->dynamic_state.vertex_buffers[0]);
+
+        vkd3d_atomic_uint32_store_explicit(&holder.release, 1, vkd3d_memory_order_release);
+        pthread_join(th, NULL);
+    }
+
+    /* 3. Static-stride PSO (without VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE): stride change MUST still invalidate pipeline. */
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_static_stride.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(list->current_pipeline == pso_static_stride.graphics.pipeline &&
+            (list->dynamic_state.active_flags & VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE) == 0,
+            "static-stride PSO prime failed (flags=%#x)", list->dynamic_state.active_flags);
+    vbv[0].StrideInBytes = 64;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv[0]);
+    CHECK(list->current_pipeline == VK_NULL_HANDLE &&
+            (list->fast_draw_blockers & VKD3D_FAST_DRAW_BLOCK_PIPELINE) != 0,
+            "stride change without dynamic VERTEX_BUFFER_STRIDE must still invalidate current_pipeline");
+
+    /* 4. Generation invalidation: remove vb1_small and insert vb1_replaced at the EXACT SAME VA
+     *    with a new VkBuffer -> MRU cache must miss and resolve vb1_replaced. */
+    vkd3d_va_map_remove(&device->memory_allocator.va_map, &vb1_small);
+    memset(&vb1_replaced, 0, sizeof(vb1_replaced));
+    vb1_replaced.vk_buffer = (VkBuffer)(uintptr_t)0xa999u;
+    vb1_replaced.va = vb1_small.va;
+    vb1_replaced.size = 4096;
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &vb1_replaced);
+
+    vbv[0].BufferLocation = vb1_replaced.va + 128;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv[0]);
+    CHECK(list->dynamic_state.vertex_buffers[0] == vb1_replaced.vk_buffer &&
+            list->dynamic_state.vertex_offsets[0] == 128,
+            "va_map generation bump must invalidate stale VB MRU cache (buf=0x%llx off=%llu)",
+            (unsigned long long)(uintptr_t)list->dynamic_state.vertex_buffers[0],
+            (unsigned long long)list->dynamic_state.vertex_offsets[0]);
+
+    /* 5. Re-prime ib_va_cache at the CURRENT generation so the range bounds check is genuinely
+     *    evaluated (not short-circuited by stale generation), then test exact upper (va + size)
+     *    and lower (va - 1) boundaries. */
+    ibv.BufferLocation = ib_small.va;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+    CHECK(list->ib_va_cache.vk_buffer == ib_small.vk_buffer &&
+            list->ib_va_cache.generation == vkd3d_va_map_generation(&device->memory_allocator.va_map),
+            "ib_va_cache re-prime at current generation failed (gen=%u map_gen=%u)",
+            list->ib_va_cache.generation,
+            vkd3d_va_map_generation(&device->memory_allocator.va_map));
+
+    ibv.BufferLocation = ib_small.va + ib_small.size;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+    CHECK(list->index_buffer.buffer == VK_NULL_HANDLE,
+            "IB VA at exact upper boundary va+size must miss MRU cache and resolve NULL (0x%llx)",
+            (unsigned long long)(uintptr_t)list->index_buffer.buffer);
+
+    ibv.BufferLocation = ib_small.va - 1;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+    CHECK(list->index_buffer.buffer == VK_NULL_HANDLE,
+            "IB VA at lower boundary va-1 must miss MRU cache and resolve NULL (0x%llx)",
+            (unsigned long long)(uintptr_t)list->index_buffer.buffer);
+
+    hr = ID3D12GraphicsCommandList10_Close(iface);
+    CHECK(SUCCEEDED(hr), "1I Close failed: %#x", (unsigned int)hr);
+
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    destroy_test_device(device);
+}
+
 int main(void)
 {
     test_concert_coalesced_fast_draw();
@@ -1914,6 +2224,7 @@ int main(void)
     test_lean_reset_nt_barrier_and_blockers();
     test_fast_path_1g_noop_filters_and_descriptor_heaps();
     test_fast_path_1h_inline_churn_and_dispatch_mesh();
+    test_fast_path_1i_mru_va_cache_and_dynamic_stride();
 
     if (failures)
     {

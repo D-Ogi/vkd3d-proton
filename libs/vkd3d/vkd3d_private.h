@@ -449,7 +449,7 @@ struct vkd3d_va_map
 
 static inline uint32_t vkd3d_va_map_generation(struct vkd3d_va_map *va_map)
 {
-    return vkd3d_atomic_uint32_load_explicit(&va_map->generation, vkd3d_memory_order_relaxed);
+    return vkd3d_atomic_uint32_load_explicit(&va_map->generation, vkd3d_memory_order_acquire);
 }
 
 const char *vkd3d_get_rtas_kind_string(enum vkd3d_rtas_kind rtas_kind);
@@ -4199,6 +4199,18 @@ struct vkd3d_index_buffer
     D3D12_INDEX_BUFFER_VIEW view;
 };
 
+/* amdgpu-wddm fork: per-command-list generation-validated MRU VA-range cache for
+ * IASetIndexBuffer and IASetVertexBuffers offset churn inside mega-buffers and <64 KB buffers.
+ * Automatically invalidated by va_map->generation; zeroed on create, untouched by Reset(). */
+struct vkd3d_va_range_cache_entry
+{
+    VkDeviceAddress va;
+    VkDeviceSize size;
+    VkBuffer vk_buffer;
+    uint32_t generation;
+    uint32_t cookie_index;
+};
+
 struct vkd3d_dgc_batch_draw
 {
     struct d3d12_command_signature *signature;
@@ -4401,6 +4413,10 @@ struct d3d12_command_list
     /* Temporary replay state for ExecuteBundleWithTimestamps (ABI 1.15, BD-506). */
     struct d3d12_query_heap *bundle_timestamp_heap;
     uint32_t bundle_timestamp_base_slot;
+
+    /* amdgpu-wddm fork: generation-validated MRU VA-range caches for IB and VB offset churn. */
+    struct vkd3d_va_range_cache_entry ib_va_cache;
+    struct vkd3d_va_range_cache_entry vb_va_cache[2];
 };
 
 HRESULT d3d12_command_list_create(struct d3d12_device *device,

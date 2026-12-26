@@ -180,9 +180,6 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
     struct vkd3d_va_block *block;
     size_t index;
 
-    /* amdgpu-wddm fork: a VA of this resource may name another one from now on. */
-    vkd3d_atomic_uint32_increment(&va_map->generation, vkd3d_memory_order_relaxed);
-
     if (resource->size >= VKD3D_VA_BLOCK_SIZE)
     {
         min_va = resource->va;
@@ -221,6 +218,10 @@ void vkd3d_va_map_remove(struct vkd3d_va_map *va_map, const struct vkd3d_unique_
 
         pthread_mutex_unlock(&va_map->mutex);
     }
+
+    /* amdgpu-wddm fork: release-order after removal so a reader that acquire-loads
+     * the new generation before vkd3d_va_map_deref() cannot cache the removed entry. */
+    vkd3d_atomic_uint32_increment(&va_map->generation, vkd3d_memory_order_release);
 }
 
 static struct vkd3d_unique_resource *vkd3d_va_map_deref_mutable(struct vkd3d_va_map *va_map, VkDeviceAddress va)
