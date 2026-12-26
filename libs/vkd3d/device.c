@@ -6748,12 +6748,23 @@ static FORCEINLINE void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_des
 
 VKD3D_THREAD_LOCAL bool vkd3d_tls_has_non_temporal_writes = false;
 
+static VKD3D_NOINLINE void d3d12_device_copy_descriptors_simple_fallback(d3d12_device_iface *iface,
+        UINT descriptor_count, D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
+        D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
+        D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type)
+{
+    struct d3d12_device *device = unsafe_impl_from_ID3D12Device(iface);
+    d3d12_device_copy_descriptors(device,
+            1, &dst_descriptor_range_offset, &descriptor_count,
+            1, &src_descriptor_range_offset, &descriptor_count,
+            descriptor_heap_type);
+}
+
 static FORCEINLINE void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_embedded_64_16_packed(d3d12_device_iface *iface,
         UINT descriptor_count, const D3D12_CPU_DESCRIPTOR_HANDLE dst_descriptor_range_offset,
         const D3D12_CPU_DESCRIPTOR_HANDLE src_descriptor_range_offset,
         D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type)
 {
-    struct d3d12_device *device;
     TRACE("iface %p, descriptor_count %u, dst_descriptor_range_offset %#zx, "
           "src_descriptor_range_offset %#zx, descriptor_heap_type %#x.\n",
             iface, descriptor_count, dst_descriptor_range_offset.ptr, src_descriptor_range_offset.ptr,
@@ -6795,6 +6806,24 @@ static FORCEINLINE void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_emb
                         (const void *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK));
             }
         }
+        else if (descriptor_count == 2)
+        {
+            if (VKD3D_EXPECT_TRUE(!(dst_descriptor_range_offset.ptr & VKD3D_RESOURCE_EMBEDDED_CACHED_MASK)))
+            {
+                const uint8_t *src = (const uint8_t *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK);
+                uint8_t *dst = (uint8_t *)dst_descriptor_range_offset.ptr;
+                vkd3d_memcpy_aligned_64_non_temporal(dst, src);
+                vkd3d_memcpy_aligned_64_non_temporal(dst + 64, src + 64);
+                vkd3d_note_non_temporal_write();
+            }
+            else
+            {
+                const uint8_t *src = (const uint8_t *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK);
+                uint8_t *dst = (uint8_t *)(dst_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK);
+                vkd3d_memcpy_aligned_64_cached(dst, src);
+                vkd3d_memcpy_aligned_64_cached(dst + 64, src + 64);
+            }
+        }
         else
         {
             if (VKD3D_EXPECT_TRUE(!(dst_descriptor_range_offset.ptr & VKD3D_RESOURCE_EMBEDDED_CACHED_MASK)))
@@ -6802,7 +6831,7 @@ static FORCEINLINE void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_emb
                 vkd3d_memcpy_aligned_non_temporal(
                         (void *)dst_descriptor_range_offset.ptr,
                         (const void *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK),
-                        64 * descriptor_count);
+                        64 * (size_t)descriptor_count);
                 vkd3d_note_non_temporal_write();
             }
             else
@@ -6813,7 +6842,7 @@ static FORCEINLINE void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_emb
                 vkd3d_memcpy_aligned_cached(
                         (void *)(dst_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK),
                         (const void *)(src_descriptor_range_offset.ptr - VKD3D_RESOURCE_EMBEDDED_CACHED_MASK),
-                        64 * descriptor_count);
+                        64 * (size_t)descriptor_count);
             }
         }
     }
@@ -6830,16 +6859,13 @@ static FORCEINLINE void STDMETHODCALLTYPE d3d12_device_CopyDescriptorsSimple_emb
             vkd3d_memcpy_aligned_cached(
                     (void *)dst_descriptor_range_offset.ptr,
                     (const void *)src_descriptor_range_offset.ptr,
-                    16 * descriptor_count);
+                    16 * (size_t)descriptor_count);
         }
     }
     else
     {
-        device = unsafe_impl_from_ID3D12Device(iface);
-        d3d12_device_copy_descriptors(device,
-                1, &dst_descriptor_range_offset, &descriptor_count,
-                1, &src_descriptor_range_offset, &descriptor_count,
-                descriptor_heap_type);
+        d3d12_device_copy_descriptors_simple_fallback(iface, descriptor_count,
+                dst_descriptor_range_offset, src_descriptor_range_offset, descriptor_heap_type);
     }
 }
 

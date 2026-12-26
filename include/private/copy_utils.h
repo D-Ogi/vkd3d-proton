@@ -83,20 +83,44 @@ static inline void vkd3d_memcpy_aligned_non_temporal(void *dst_, const void *src
 {
     const uint8_t *src = src_;
     uint8_t *dst = dst_;
-    size_t i;
 
-    for (i = 0; i < size; i += 16)
-        vkd3d_memcpy_aligned_16_non_temporal(dst + i, src + i);
+    while (size >= 64)
+    {
+        vkd3d_memcpy_aligned_64_non_temporal(dst, src);
+        dst += 64;
+        src += 64;
+        size -= 64;
+    }
+
+    while (size >= 16)
+    {
+        vkd3d_memcpy_aligned_16_non_temporal(dst, src);
+        dst += 16;
+        src += 16;
+        size -= 16;
+    }
 }
 
 static inline void vkd3d_memcpy_aligned_cached(void *dst_, const void *src_, size_t size)
 {
     const uint8_t *src = src_;
     uint8_t *dst = dst_;
-    size_t i;
 
-    for (i = 0; i < size; i += 16)
-        vkd3d_memcpy_aligned_16_cached(dst + i, src + i);
+    while (size >= 64)
+    {
+        vkd3d_memcpy_aligned_64_cached(dst, src);
+        dst += 64;
+        src += 64;
+        size -= 64;
+    }
+
+    while (size >= 16)
+    {
+        vkd3d_memcpy_aligned_16_cached(dst, src);
+        dst += 16;
+        src += 16;
+        size -= 16;
+    }
 }
 
 #define vkd3d_memcpy_non_temporal_barrier() _mm_sfence()

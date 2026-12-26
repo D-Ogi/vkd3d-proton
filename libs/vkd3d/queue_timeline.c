@@ -24,6 +24,8 @@
 #include <assert.h>
 #include <stdio.h>
 
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
+
 #define NUM_ENTRIES (256 * 1024)
 
 HRESULT vkd3d_queue_timeline_trace_init(struct vkd3d_queue_timeline_trace *trace, struct d3d12_device *device)
@@ -725,3 +727,8 @@ void vkd3d_queue_timeline_trace_end_execute_overhead(struct vkd3d_queue_timeline
     state = &trace->state[cookie.index];
     state->overhead_end_offset = vkd3d_get_current_time_ns() - state->start_ts;
 }
+
+#else
+/* Release flavour uses static inline no-ops in vkd3d_private.h. */
+typedef int vkd3d_queue_timeline_release_tu_unused;
+#endif

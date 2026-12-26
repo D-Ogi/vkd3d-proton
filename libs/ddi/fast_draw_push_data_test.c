@@ -12,6 +12,7 @@
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #include "root_signature_test_device.h"
+#include "copy_utils.h"
 
 static unsigned int checks;
 
@@ -50,6 +51,10 @@ static struct
     unsigned int dispatch_calls;
     unsigned int bind_ib2_calls;
     unsigned int bind_vb2_calls;
+    unsigned int bind_vb3_calls;
+    uint32_t last_vb3_first;
+    uint32_t last_vb3_count;
+    VkBindVertexBuffer3InfoKHR last_vb3_infos[2];
     unsigned int set_viewport_calls;
     unsigned int set_scissor_calls;
     unsigned int set_prim_restart_calls;
@@ -82,6 +87,10 @@ static void mock_reset_counters(void)
     g_mock.dispatch_calls = 0;
     g_mock.bind_ib2_calls = 0;
     g_mock.bind_vb2_calls = 0;
+    g_mock.bind_vb3_calls = 0;
+    g_mock.last_vb3_first = 0;
+    g_mock.last_vb3_count = 0;
+    memset(g_mock.last_vb3_infos, 0, sizeof(g_mock.last_vb3_infos));
     g_mock.set_viewport_calls = 0;
     g_mock.set_scissor_calls = 0;
     g_mock.set_prim_restart_calls = 0;
@@ -216,6 +225,18 @@ static void VKAPI_CALL mock_vkCmdBindVertexBuffers2(VkCommandBuffer cmd,
                 g_mock.last_vb_strides[firstBinding + i] = pStrides[i];
         }
     }
+}
+
+static void VKAPI_CALL mock_vkCmdBindVertexBuffers3KHR(VkCommandBuffer cmd,
+        uint32_t firstBinding, uint32_t bindingCount, const VkBindVertexBuffer3InfoKHR *pBindingInfos)
+{
+    uint32_t i;
+    (void)cmd;
+    g_mock.bind_vb3_calls++;
+    g_mock.last_vb3_first = firstBinding;
+    g_mock.last_vb3_count = bindingCount;
+    for (i = 0; i < bindingCount && i < 2; ++i)
+        g_mock.last_vb3_infos[i] = pBindingInfos[i];
 }
 
 static void VKAPI_CALL mock_vkCmdSetPrimitiveRestartEnable(VkCommandBuffer cmd, VkBool32 enable)
@@ -381,6 +402,7 @@ static struct d3d12_device *create_test_device(enum rs_test_binding_model model)
     device->vk_procs.vkCmdSetPrimitiveTopology = mock_vkCmdSetPrimitiveTopology;
     device->vk_procs.vkCmdBindIndexBuffer2KHR = mock_vkCmdBindIndexBuffer2KHR;
     device->vk_procs.vkCmdBindVertexBuffers2 = mock_vkCmdBindVertexBuffers2;
+    device->vk_procs.vkCmdBindVertexBuffers3KHR = mock_vkCmdBindVertexBuffers3KHR;
     device->vk_procs.vkCmdSetPrimitiveRestartEnable = mock_vkCmdSetPrimitiveRestartEnable;
     device->vk_procs.vkCmdSetPrimitiveRestartIndexEXT = mock_vkCmdSetPrimitiveRestartIndexEXT;
     device->vk_procs.vkCmdSetStencilReference = mock_vkCmdSetStencilReference;
@@ -2216,6 +2238,162 @@ static void test_fast_path_1i_mru_va_cache_and_dynamic_stride(void)
     destroy_test_device(device);
 }
 
+static void test_fast_path_1j_copy_utils_and_vbo_addr1(void)
+{
+    static const size_t sizes[] = { 0, 16, 32, 64, 80, 128, 144 };
+    struct d3d12_device *device;
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list;
+    d3d12_command_list_iface *iface;
+    struct d3d12_pipeline_state pso;
+    struct vkd3d_unique_resource vb1, vb2;
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f };
+    D3D12_RECT sc = { 0, 0, 1280, 720 };
+    D3D12_VERTEX_BUFFER_VIEW vbv[2];
+    _Alignas(64) uint8_t src_buf[256];
+    _Alignas(64) uint8_t dst_buf[256];
+    unsigned int s, i;
+    HRESULT hr;
+
+    /* 1. Verify 64B-batched + 16B-tail aligned memcpy helpers (non-temporal & cached)
+     *    at both 64B-aligned (+64) and 16B-only-aligned (+16) offsets with guard bytes. */
+    for (i = 0; i < sizeof(src_buf); ++i)
+        src_buf[i] = (uint8_t)(0x10u + i);
+
+    for (s = 0; s < ARRAY_SIZE(sizes); ++s)
+    {
+        static const size_t offsets[] = { 16, 64 };
+        size_t sz = sizes[s];
+        unsigned int o;
+
+        for (o = 0; o < ARRAY_SIZE(offsets); ++o)
+        {
+            size_t off = offsets[o];
+
+            memset(dst_buf, 0x5au, sizeof(dst_buf));
+            vkd3d_memcpy_aligned_non_temporal(dst_buf + off, src_buf + off, sz);
+            vkd3d_memcpy_non_temporal_barrier();
+            CHECK((sz == 0 || memcmp(dst_buf + off, src_buf + off, sz) == 0) &&
+                    dst_buf[off - 1] == 0x5au && dst_buf[off + sz] == 0x5au,
+                    "vkd3d_memcpy_aligned_non_temporal off=%zu size=%zu exact copy + guard failed",
+                    off, sz);
+
+            memset(dst_buf, 0xa5u, sizeof(dst_buf));
+            vkd3d_memcpy_aligned_cached(dst_buf + off, src_buf + off, sz);
+            CHECK((sz == 0 || memcmp(dst_buf + off, src_buf + off, sz) == 0) &&
+                    dst_buf[off - 1] == 0xa5u && dst_buf[off + sz] == 0xa5u,
+                    "vkd3d_memcpy_aligned_cached off=%zu size=%zu exact copy + guard failed",
+                    off, sz);
+        }
+    }
+
+    /* 2. Verify inline range.count == 1 and multi-slot range.count == 2 vkCmdBindVertexBuffers3KHR. */
+    mock_reset_all();
+    device = create_test_device(RS_TEST_DESCRIPTOR_HEAP);
+    CHECK(device != NULL, "create_test_device failed for 1J test");
+    if (!device)
+        return;
+
+    device->device_info.device_address_commands_features.deviceAddressCommands = VK_TRUE;
+
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+
+    init_graphics_pso(&pso, device, (VkPipeline)(uintptr_t)0xb01u);
+    pso.graphics.pipeline_dynamic_states |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+    pso.graphics.vertex_buffer_mask = 0x3u;
+
+    memset(&vb1, 0, sizeof(vb1));
+    vb1.vk_buffer = (VkBuffer)(uintptr_t)0xb101u;
+    vb1.va = 0x95000000ull;
+    vb1.size = 4096;
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &vb1);
+
+    memset(&vb2, 0, sizeof(vb2));
+    vb2.vk_buffer = (VkBuffer)(uintptr_t)0xb102u;
+    vb2.va = 0x96000000ull;
+    vb2.size = 4096;
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &vb2);
+
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc);
+
+    /* Multi-slot bind (count == 2) */
+    vbv[0].BufferLocation = vb1.va + 64;
+    vbv[0].SizeInBytes = 512;
+    vbv[0].StrideInBytes = 32;
+    vbv[1].BufferLocation = vb2.va + 128;
+    vbv[1].SizeInBytes = 256;
+    vbv[1].StrideInBytes = 16;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 2, vbv);
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.bind_vb3_calls == 1 && g_mock.last_vb3_first == 0 && g_mock.last_vb3_count == 2 &&
+            g_mock.last_vb3_infos[0].addressRange.address == vb1.va + 64 &&
+            g_mock.last_vb3_infos[0].addressRange.size == 512 &&
+            g_mock.last_vb3_infos[0].addressRange.stride == 32 &&
+            g_mock.last_vb3_infos[1].addressRange.address == vb2.va + 128 &&
+            g_mock.last_vb3_infos[1].addressRange.size == 256 &&
+            g_mock.last_vb3_infos[1].addressRange.stride == 16,
+            "multi-slot BindVertexBuffers3KHR failed (calls=%u cnt=%u)",
+            g_mock.bind_vb3_calls, g_mock.last_vb3_count);
+
+    /* Single-slot inline fast path (range.count == 1, valid buffer) */
+    vbv[0].BufferLocation = vb1.va + 256;
+    vbv[0].SizeInBytes = 1024;
+    vbv[0].StrideInBytes = 48;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv[0]);
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.bind_vb3_calls == 1 && g_mock.last_vb3_first == 0 && g_mock.last_vb3_count == 1 &&
+            g_mock.last_vb3_infos[0].sType == VK_STRUCTURE_TYPE_BIND_VERTEX_BUFFER_3_INFO_KHR &&
+            g_mock.last_vb3_infos[0].setStride == VK_TRUE &&
+            g_mock.last_vb3_infos[0].addressRange.address == vb1.va + 256 &&
+            g_mock.last_vb3_infos[0].addressRange.size == 1024 &&
+            g_mock.last_vb3_infos[0].addressRange.stride == 48,
+            "single-slot inline BindVertexBuffers3KHR failed (calls=%u cnt=%u addr=0x%llx)",
+            g_mock.bind_vb3_calls, g_mock.last_vb3_count,
+            (unsigned long long)g_mock.last_vb3_infos[0].addressRange.address);
+
+    /* Single-slot inline fast path on non-zero slot (start_slot == 1, range.count == 1) */
+    vbv[1].BufferLocation = vb2.va + 512;
+    vbv[1].SizeInBytes = 768;
+    vbv[1].StrideInBytes = 24;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 1, 1, &vbv[1]);
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.bind_vb3_calls == 1 && g_mock.last_vb3_first == 1 && g_mock.last_vb3_count == 1 &&
+            g_mock.last_vb3_infos[0].addressRange.address == vb2.va + 512 &&
+            g_mock.last_vb3_infos[0].addressRange.size == 768 &&
+            g_mock.last_vb3_infos[0].addressRange.stride == 24,
+            "single-slot non-zero BindVertexBuffers3KHR failed (calls=%u first=%u cnt=%u)",
+            g_mock.bind_vb3_calls, g_mock.last_vb3_first, g_mock.last_vb3_count);
+
+    /* Single-slot inline fast path with NULL buffer (BufferLocation == 0 -> address/size/stride 0) */
+    vbv[0].BufferLocation = 0;
+    vbv[0].SizeInBytes = 0;
+    vbv[0].StrideInBytes = 0;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv[0]);
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.bind_vb3_calls == 1 && g_mock.last_vb3_count == 1 &&
+            g_mock.last_vb3_infos[0].addressRange.address == 0 &&
+            g_mock.last_vb3_infos[0].addressRange.size == 0 &&
+            g_mock.last_vb3_infos[0].addressRange.stride == 0,
+            "single-slot inline NULL BindVertexBuffers3KHR failed (calls=%u addr=0x%llx)",
+            g_mock.bind_vb3_calls,
+            (unsigned long long)g_mock.last_vb3_infos[0].addressRange.address);
+
+    hr = ID3D12GraphicsCommandList10_Close(iface);
+    CHECK(SUCCEEDED(hr), "1J Close failed: %#x", (unsigned int)hr);
+
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    destroy_test_device(device);
+}
+
 int main(void)
 {
     test_concert_coalesced_fast_draw();
@@ -2225,6 +2403,7 @@ int main(void)
     test_fast_path_1g_noop_filters_and_descriptor_heaps();
     test_fast_path_1h_inline_churn_and_dispatch_mesh();
     test_fast_path_1i_mru_va_cache_and_dynamic_stride();
+    test_fast_path_1j_copy_utils_and_vbo_addr1();
 
     if (failures)
     {

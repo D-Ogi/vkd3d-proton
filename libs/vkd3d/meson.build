@@ -141,9 +141,15 @@ if app_db == ''
   app_db = 'vkd3d_proton_app_db.txt'
 endif
 
+vkd3d_lib_c_args = []
+if not vkd3d_debug
+  vkd3d_lib_c_args += ['-DNDEBUG']
+endif
+
 vkd3d_lib = static_library('vkd3d-proton', vkd3d_src, glsl_generator.process(vkd3d_shaders),
   workaround_generator.process(workaround_db),
   db_generator.process(app_db), vkd3d_build, vkd3d_version,
+  c_args              : vkd3d_lib_c_args,
   dependencies        : [ vkd3d_common_dep, vkd3d_shader_dep ] + vkd3d_extra_libs,
   include_directories : vkd3d_private_includes)
 

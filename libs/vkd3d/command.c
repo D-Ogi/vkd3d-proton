@@ -10625,7 +10625,33 @@ static inline void d3d12_command_list_update_vertex_buffers(struct d3d12_command
 
         if (d3d12_device_binds_buffers_by_address(list->device))
         {
-            d3d12_command_list_bind_vertex_buffers_by_address(list, range.offset, range.count);
+            if (VKD3D_EXPECT_TRUE(range.count == 1))
+            {
+                VkBindVertexBuffer3InfoKHR info;
+                uint32_t slot = range.offset;
+
+                info.sType = VK_STRUCTURE_TYPE_BIND_VERTEX_BUFFER_3_INFO_KHR;
+                info.pNext = NULL;
+                info.setStride = VK_TRUE;
+                info.addressFlags = 0;
+                if (dyn_state->vertex_buffers[slot])
+                {
+                    info.addressRange.address = dyn_state->vertex_buffer_vas[slot] + dyn_state->vertex_offsets[slot];
+                    info.addressRange.size = dyn_state->vertex_sizes[slot];
+                    info.addressRange.stride = dyn_state->vertex_strides[slot];
+                }
+                else
+                {
+                    info.addressRange.address = 0;
+                    info.addressRange.size = 0;
+                    info.addressRange.stride = 0;
+                }
+                VK_CALL(vkCmdBindVertexBuffers3KHR(list->cmd.vk_command_buffer, slot, 1, &info));
+            }
+            else
+            {
+                d3d12_command_list_bind_vertex_buffers_by_address(list, range.offset, range.count);
+            }
         }
         else
         {
@@ -18607,25 +18633,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetDescriptorHeaps(d3d12_comman
         d3d12_command_list_set_descriptor_heaps_sets(list, heap_count, heaps);
 }
 
-/* amdgpu-wddm fork: keep raw VA root descriptors and descriptor table offsets packed inside
- * bindings->root_constants at their exact push-data offsets, so draws push the coalesced span
- * directly without gathering. A set to a parameter that is no table of the root signature only
- * goes to descriptor_tables, as before. */
-static inline void d3d12_command_list_store_descriptor_table_offset(struct vkd3d_pipeline_bindings *bindings,
-        const struct d3d12_root_signature *root_signature, unsigned int index)
-{
-    if (vkd3d_root_parameter_mask_test(&root_signature->descriptor_table_mask, index))
-    {
-        uint32_t dword_idx = root_signature->descriptor_table_offset / sizeof(uint32_t) +
-                root_signature_get_descriptor_table(root_signature, index)->table_index;
-        bindings->root_constants[dword_idx] = bindings->descriptor_tables[index];
-        if (dword_idx + 1 > bindings->root_argument_high_water)
-            bindings->root_argument_high_water = dword_idx + 1;
-        vkd3d_pipeline_bindings_mark_push_data_dirty(bindings,
-                dword_idx * sizeof(uint32_t), (dword_idx + 1) * sizeof(uint32_t));
-    }
-}
-
 static void d3d12_command_list_gather_root_argument_slices(struct vkd3d_pipeline_bindings *bindings)
 {
     const struct d3d12_root_signature *root_signature = bindings->root_signature;
@@ -18726,31 +18733,45 @@ static inline void d3d12_command_list_validate_heap_index(struct d3d12_command_l
 }
 #endif
 
-static inline bool d3d12_command_list_descriptor_table_unchanged(
-        const struct vkd3d_pipeline_bindings *bindings,
+/* amdgpu-wddm fork: single-lookup unchanged check + packed descriptor table offset store so
+ * hot SetGraphicsRootDescriptorTable calls look up root_signature->descriptor_table_mask and
+ * table_index only once instead of twice. */
+static FORCEINLINE bool d3d12_command_list_update_descriptor_table_offset(
+        struct vkd3d_pipeline_bindings *bindings,
         const struct d3d12_root_signature *root_signature,
         unsigned int index, uint32_t offset)
 {
-    if (root_signature && root_signature->hoist_info.num_desc)
-        return false;
+    bool written = vkd3d_root_parameter_mask_test(&bindings->descriptor_table_written_mask, index);
+    bool same_table = written && bindings->descriptor_tables[index] == offset;
+    bool in_root_sig = root_signature &&
+            vkd3d_root_parameter_mask_test(&root_signature->descriptor_table_mask, index);
+    uint32_t dword_idx = 0;
 
-    if (bindings->descriptor_tables[index] != offset ||
-            !vkd3d_root_parameter_mask_test(&bindings->descriptor_table_written_mask, index))
-        return false;
-
-    if (!root_signature ||
-            !vkd3d_root_parameter_mask_test(&root_signature->descriptor_table_mask, index))
-        return true;
-
-    {
-        uint32_t dword_idx = root_signature->descriptor_table_offset / sizeof(uint32_t) +
+    if (in_root_sig)
+        dword_idx = root_signature->descriptor_table_offset / sizeof(uint32_t) +
                 root_signature_get_descriptor_table(root_signature, index)->table_index;
-        return bindings->root_constants[dword_idx] == offset &&
-                dword_idx + 1 <= bindings->root_argument_high_water;
+
+    if (same_table && (!root_signature || !root_signature->hoist_info.num_desc) &&
+            (!in_root_sig || (bindings->root_constants[dword_idx] == offset &&
+                    dword_idx + 1 <= bindings->root_argument_high_water)))
+        return false;
+
+    bindings->descriptor_tables[index] = offset;
+    vkd3d_root_parameter_mask_set(&bindings->descriptor_table_written_mask, index);
+
+    if (in_root_sig)
+    {
+        bindings->root_constants[dword_idx] = offset;
+        if (dword_idx + 1 > bindings->root_argument_high_water)
+            bindings->root_argument_high_water = dword_idx + 1;
+        vkd3d_pipeline_bindings_mark_push_data_dirty(bindings,
+                dword_idx * sizeof(uint32_t), (dword_idx + 1) * sizeof(uint32_t));
     }
+
+    return true;
 }
 
-static inline void d3d12_command_list_set_descriptor_table_embedded(struct d3d12_command_list *list,
+static FORCEINLINE void d3d12_command_list_set_descriptor_table_embedded(struct d3d12_command_list *list,
         struct vkd3d_pipeline_bindings *bindings, unsigned int index,
         D3D12_GPU_DESCRIPTOR_HANDLE base_descriptor,
         unsigned int cbv_srv_uav_size_log2,
@@ -18774,14 +18795,10 @@ static inline void d3d12_command_list_set_descriptor_table_embedded(struct d3d12
 
     offset = d3d12_desc_heap_offset_from_embedded_gpu_handle(
             base_descriptor, cbv_srv_uav_size_log2, sampler_size_log2);
-    if (!d3d12_command_list_descriptor_table_unchanged(bindings, root_signature, index, offset))
+    if (d3d12_command_list_update_descriptor_table_offset(bindings, root_signature, index, offset))
     {
-        bindings->descriptor_tables[index] = offset;
-        vkd3d_root_parameter_mask_set(&bindings->descriptor_table_written_mask, index);
-
         if (root_signature)
         {
-            d3d12_command_list_store_descriptor_table_offset(bindings, root_signature, index);
 #ifdef VKD3D_ENABLE_BREADCRUMBS
             /* This path is quite hot, so skip debug checks in release builds. */
             d3d12_command_list_validate_heap_index(list, root_signature, index,
@@ -18823,14 +18840,10 @@ static inline void d3d12_command_list_set_descriptor_table(struct d3d12_command_
 
     assert(index < ARRAY_SIZE(bindings->descriptor_tables));
     offset = d3d12_desc_heap_offset_from_gpu_handle(base_descriptor);
-    if (!d3d12_command_list_descriptor_table_unchanged(bindings, root_signature, index, offset))
+    if (d3d12_command_list_update_descriptor_table_offset(bindings, root_signature, index, offset))
     {
-        bindings->descriptor_tables[index] = offset;
-        vkd3d_root_parameter_mask_set(&bindings->descriptor_table_written_mask, index);
-
         if (root_signature)
         {
-            d3d12_command_list_store_descriptor_table_offset(bindings, root_signature, index);
 #ifdef VKD3D_ENABLE_BREADCRUMBS
             /* This path is quite hot, so skip debug checks in release builds. */
             d3d12_command_list_validate_heap_index(list, root_signature, index,
@@ -19017,7 +19030,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetGraphicsRoot32BitConstants(d
             root_parameter_index, dst_offset, constant_count, data);
 }
 
-static void d3d12_command_list_set_push_descriptor_info(struct d3d12_command_list *list,
+static VKD3D_NOINLINE void d3d12_command_list_set_push_descriptor_info(struct d3d12_command_list *list,
         struct vkd3d_pipeline_bindings *bindings, unsigned int index, D3D12_GPU_VIRTUAL_ADDRESS gpu_address)
 {
     const struct d3d12_root_signature *root_signature = bindings->root_signature;
@@ -19101,7 +19114,7 @@ static void d3d12_command_list_set_root_descriptor_va(struct d3d12_command_list 
     descriptor->info.va = gpu_address;
 }
 
-static void d3d12_command_list_set_root_descriptor(struct d3d12_command_list *list,
+static FORCEINLINE void d3d12_command_list_set_root_descriptor(struct d3d12_command_list *list,
         struct vkd3d_pipeline_bindings *bindings, unsigned int index, D3D12_GPU_VIRTUAL_ADDRESS gpu_address)
 {
     struct vkd3d_root_descriptor_info *descriptor = &bindings->root_descriptors[index];
@@ -29499,6 +29512,7 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
     unsigned int *breadcrumb_indices;
 #endif
     unsigned int cmd_submit_count;
+    unsigned int unique_allocators = 0;
     bool hazard_query_resets;
     bool cmd_on_stack = false;
     uint32_t *cmd_cost;
@@ -29622,27 +29636,9 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
         }
     }
 
-    if (command_list_count <= VKD3D_SUBMISSION_INLINE_ALLOCATORS)
-    {
-        allocators = NULL;
-        allocators_out = sub.execute.inline_allocators;
-    }
-    else
-    {
-        if (!(allocators = vkd3d_calloc(command_list_count, sizeof(*allocators))))
-        {
-            ERR("Failed to allocate outstanding submissions count.\n");
-            d3d12_command_queue_set_inline_submit_hr(command_queue, E_OUTOFMEMORY);
-            if (!cmd_on_stack)
-            {
-                vkd3d_free(cmd_cost);
-                vkd3d_free(buffers);
-            }
-            vkd3d_free(markers_owned_buf);
-            return;
-        }
-        allocators_out = allocators;
-    }
+    allocators = NULL;
+    allocators_out = sub.execute.inline_allocators;
+    unique_allocators = 0;
 
 #ifdef VKD3D_ENABLE_BREADCRUMBS
     if (VKD3D_CONFIG_FLAG_IS_SET(BREADCRUMBS_TRACE))
@@ -29736,7 +29732,58 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
 
         num_transitions += cmd_list->init_transitions_count;
 
-        allocators_out[i] = cmd_list->submit_allocator;
+        /* amdgpu-wddm fork: deduplicate command allocators per submission so multi-list submits
+         * sharing one allocator stay on inline_allocators with 0 heap allocations and 1 inc/dec.
+         * Bounded scan keeps worst-case O(N) even with hundreds of distinct allocators. */
+        {
+            struct d3d12_command_allocator *submit_alloc = cmd_list->submit_allocator;
+            bool seen = false;
+
+            if (unique_allocators && allocators_out[unique_allocators - 1] == submit_alloc)
+            {
+                seen = true;
+            }
+            else if (unique_allocators <= 16u)
+            {
+                unsigned int alloc_idx;
+                for (alloc_idx = 0; alloc_idx < unique_allocators; alloc_idx++)
+                {
+                    if (allocators_out[alloc_idx] == submit_alloc)
+                    {
+                        seen = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!seen)
+            {
+                if (unique_allocators == VKD3D_SUBMISSION_INLINE_ALLOCATORS && !allocators)
+                {
+                    if (!(allocators = vkd3d_calloc(command_list_count, sizeof(*allocators))))
+                    {
+                        ERR("Failed to allocate outstanding submissions count.\n");
+                        d3d12_command_queue_set_inline_submit_hr(command_queue, E_OUTOFMEMORY);
+                        if (!cmd_on_stack)
+                        {
+                            vkd3d_free(buffers);
+                            vkd3d_free(cmd_cost);
+                        }
+                        vkd3d_free(markers_owned_buf);
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+                        vkd3d_free(breadcrumb_indices);
+#endif
+                        vkd3d_queue_timeline_trace_complete_execute(&command_queue->device->queue_timeline_trace,
+                                NULL, timeline_cookie);
+                        return;
+                    }
+                    memcpy(allocators, sub.execute.inline_allocators,
+                            VKD3D_SUBMISSION_INLINE_ALLOCATORS * sizeof(*allocators));
+                    allocators_out = allocators;
+                }
+                allocators_out[unique_allocators++] = submit_alloc;
+            }
+        }
 
         /* If we cannot hoist, we need to break suspend-resume :'( */
         if (hazard_query_resets && cmd_list->cmd.vk_query_reset_commands)
@@ -29943,8 +29990,8 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
     sub.execute.cmd_count = cmd_submit_count;
     sub.execute.cmd_on_stack = cmd_on_stack;
     sub.execute.command_allocators = allocators;
-    sub.execute.num_command_allocators = command_list_count;
-    for (i = 0; i < command_list_count; i++)
+    sub.execute.num_command_allocators = unique_allocators;
+    for (i = 0; i < unique_allocators; i++)
         d3d12_command_allocator_inc_ref(allocators_out[i]);
     sub.execute.low_latency_frame_id = d3d12_command_queue_latency_frame_id(command_queue);
 #ifdef VKD3D_ENABLE_BREADCRUMBS
@@ -31564,8 +31611,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
         command_queue->serializing_semaphore_signaled = command_queue->serializing_semaphore && is_last;
         need_fallback_wait_semaphore = fallback;
 
-        memset(submit_desc, 0, sizeof(submit_desc));
-        num_submits = 0;
+        if (!is_last)
+        {
+            memset(submit_desc, 0, sizeof(submit_desc));
+            num_submits = 0;
+        }
 
         if (stagger_submissions)
         {
@@ -32450,29 +32500,97 @@ static bool d3d12_command_queue_inline_retire(struct d3d12_command_queue *queue,
 
     for (;;)
     {
+        bool popped = false;
+
         limit = max_entries ? min(ARRAY_SIZE(entries), max_entries - retired) : ARRAY_SIZE(entries);
 
         pthread_mutex_lock(&worker->mutex);
         count = min(worker->enqueued_fence_count, limit);
-        memcpy(entries, worker->enqueued_fences, count * sizeof(*entries));
-        pthread_mutex_unlock(&worker->mutex);
-
-        for (ready = 0; ready < count; ready++)
+        if (!count)
         {
-            if (!force && !d3d12_command_queue_inline_entry_is_complete(queue, &entries[ready], own_value))
-                break;
+            pthread_mutex_unlock(&worker->mutex);
+            return progress;
         }
 
-        if (!ready)
-            return progress;
+        if (force)
+        {
+            ready = count;
+            memcpy(entries, worker->enqueued_fences, ready * sizeof(*entries));
+            worker->enqueued_fence_count -= ready;
+            memmove(worker->enqueued_fences, worker->enqueued_fences + ready,
+                    worker->enqueued_fence_count * sizeof(*worker->enqueued_fences));
+            vkd3d_atomic_uint32_store_explicit(&worker->enqueued_fence_count_atomic,
+                    worker->enqueued_fence_count, vkd3d_memory_order_release);
+            popped = true;
+            pthread_mutex_unlock(&worker->mutex);
+        }
+        else
+        {
+            bool resolved_in_lock = true;
+            VkSemaphore own_sem = queue->vkd3d_queue->submission_timeline;
 
-        pthread_mutex_lock(&worker->mutex);
-        worker->enqueued_fence_count -= ready;
-        memmove(worker->enqueued_fences, worker->enqueued_fences + ready,
-                worker->enqueued_fence_count * sizeof(*worker->enqueued_fences));
-        vkd3d_atomic_uint32_store_explicit(&worker->enqueued_fence_count_atomic,
-                worker->enqueued_fence_count, vkd3d_memory_order_release);
-        pthread_mutex_unlock(&worker->mutex);
+            for (ready = 0; ready < count; ready++)
+            {
+                const struct vkd3d_fence_wait_info *info = &worker->enqueued_fences[ready].fence_info;
+                if (info->vk_semaphore == own_sem)
+                {
+                    if (own_value < info->vk_semaphore_value)
+                        break;
+                    if (info->release_callback == vkd3d_waiting_fence_ensure_signal_order)
+                    {
+                        resolved_in_lock = false;
+                        break;
+                    }
+                }
+                else
+                {
+                    resolved_in_lock = false;
+                    break;
+                }
+            }
+
+            if (resolved_in_lock)
+            {
+                if (!ready)
+                {
+                    pthread_mutex_unlock(&worker->mutex);
+                    return progress;
+                }
+                memcpy(entries, worker->enqueued_fences, ready * sizeof(*entries));
+                worker->enqueued_fence_count -= ready;
+                memmove(worker->enqueued_fences, worker->enqueued_fences + ready,
+                        worker->enqueued_fence_count * sizeof(*worker->enqueued_fences));
+                vkd3d_atomic_uint32_store_explicit(&worker->enqueued_fence_count_atomic,
+                        worker->enqueued_fence_count, vkd3d_memory_order_release);
+                popped = true;
+                pthread_mutex_unlock(&worker->mutex);
+            }
+            else
+            {
+                memcpy(entries, worker->enqueued_fences, count * sizeof(*entries));
+                pthread_mutex_unlock(&worker->mutex);
+            }
+        }
+
+        if (!popped)
+        {
+            for (; ready < count; ready++)
+            {
+                if (!d3d12_command_queue_inline_entry_is_complete(queue, &entries[ready], own_value))
+                    break;
+            }
+
+            if (!ready)
+                return progress;
+
+            pthread_mutex_lock(&worker->mutex);
+            worker->enqueued_fence_count -= ready;
+            memmove(worker->enqueued_fences, worker->enqueued_fences + ready,
+                    worker->enqueued_fence_count * sizeof(*worker->enqueued_fences));
+            vkd3d_atomic_uint32_store_explicit(&worker->enqueued_fence_count_atomic,
+                    worker->enqueued_fence_count, vkd3d_memory_order_release);
+            pthread_mutex_unlock(&worker->mutex);
+        }
 
         /* A forced fence signal still completes: dropped, it would leave its update pending on the
          * fence forever, for waits that the next queue on this VkQueue resolves by submission order

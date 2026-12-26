@@ -3471,21 +3471,12 @@ struct vkd3d_pipeline_bindings
 {
     const struct d3d12_root_signature *root_signature;
 
-    VkDescriptorSet static_sampler_set;
+    /* amdgpu-wddm fork: keep hot VK_EXT_descriptor_heap draw/push-data state packed
+     * at the head of the struct in the same L1 cache lines as root_constants[]. */
     uint32_t dirty_flags; /* vkd3d_pipeline_dirty_flags */
-
-    /* By root parameter index. */
-    uint32_t descriptor_tables[VKD3D_MAX_ROOT_PARAMETERS];
-    /* amdgpu-wddm fork: parameters written in descriptor_tables[] since Reset, so Reset clears
-     * only written slots instead of memsetting all 512 bytes. */
-    struct vkd3d_root_parameter_mask descriptor_table_written_mask;
-    /* By descriptor set index. */
-    uint64_t legacy_descriptor_set_dirty_mask;
-
-    /* By root parameter index. Needed when VK_KHR_push_descriptor is not available. */
-    struct vkd3d_root_descriptor_info root_descriptors[VKD3D_MAX_ROOT_PARAMETERS];
-    struct vkd3d_root_parameter_mask root_descriptor_dirty_mask;
-    struct vkd3d_root_parameter_mask root_descriptor_active_mask;
+    uint32_t push_data_dirty_min;
+    uint32_t push_data_dirty_max;
+    uint32_t root_argument_high_water;
 
     /* By DWORD offset in the root argument block: raw VA root descriptors at [0, raw_va_count * 2),
      * root 32-bit constants at [raw_va_count * 2, descriptor_table_offset / 4), and descriptor table
@@ -3497,14 +3488,20 @@ struct vkd3d_pipeline_bindings
         uint32_t root_constants[VKD3D_MAX_ROOT_COST];
         VkDeviceAddress root_descriptor_vas[VKD3D_MAX_ROOT_COST / 2];
     };
-    /* By root parameter index. */
-    struct vkd3d_root_parameter_mask root_constant_dirty_mask;
 
-    /* amdgpu-wddm fork: tracked dirty byte span [push_data_dirty_min, push_data_dirty_max) inside
-     * root_constants[] for O(1) coalesced vkCmdPushDataEXT, plus high-water DWORD count for lean Reset. */
-    uint32_t push_data_dirty_min;
-    uint32_t push_data_dirty_max;
-    uint32_t root_argument_high_water;
+    /* By root parameter index. */
+    struct vkd3d_root_parameter_mask descriptor_table_written_mask;
+    struct vkd3d_root_parameter_mask root_descriptor_dirty_mask;
+    struct vkd3d_root_parameter_mask root_descriptor_active_mask;
+    struct vkd3d_root_parameter_mask root_constant_dirty_mask;
+    uint32_t descriptor_tables[VKD3D_MAX_ROOT_PARAMETERS];
+
+    VkDescriptorSet static_sampler_set;
+    /* By descriptor set index. */
+    uint64_t legacy_descriptor_set_dirty_mask;
+
+    /* By root parameter index. Needed when VK_KHR_push_descriptor is not available. */
+    struct vkd3d_root_descriptor_info root_descriptors[VKD3D_MAX_ROOT_PARAMETERS];
 };
 
 enum vkd3d_fast_draw_blocker_flags
@@ -4892,9 +4889,9 @@ HRESULT d3d12_command_queue_create(struct d3d12_device *device,
         const D3D12_COMMAND_QUEUE_DESC *desc, uint32_t vk_family_index, struct d3d12_command_queue **queue);
 HRESULT d3d12_command_queue_create_inline(struct d3d12_device *device,
         const D3D12_COMMAND_QUEUE_DESC *desc, void *cookie, struct d3d12_command_queue **queue);
-#define VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES 4
+#define VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES 16
 #define VKD3D_INLINE_RETIRE_SUBMIT_BATCH 8u
-#define VKD3D_INLINE_RETIRE_HIGH_WATER 16u
+#define VKD3D_INLINE_RETIRE_HIGH_WATER 128u
 void d3d12_device_inline_retire_ex(struct d3d12_device *device, bool try_only);
 void d3d12_device_inline_retire(struct d3d12_device *device);
 HRESULT d3d12_device_inline_wait_semaphores(struct d3d12_device *device, uint32_t count,
@@ -7027,6 +7024,7 @@ static inline bool vkd3d_queue_timeline_trace_cookie_is_valid(struct vkd3d_queue
     return cookie.index != 0;
 }
 
+#ifdef AMDGPU_WDDM_LAB_FLAVOUR
 HRESULT vkd3d_queue_timeline_trace_init(struct vkd3d_queue_timeline_trace *trace,
         struct d3d12_device *device);
 void vkd3d_queue_timeline_trace_cleanup(struct vkd3d_queue_timeline_trace *trace);
@@ -7091,6 +7089,175 @@ void vkd3d_queue_timeline_trace_end_execute_overhead(struct vkd3d_queue_timeline
         struct vkd3d_queue_timeline_trace_cookie cookie);
 void vkd3d_queue_timeline_trace_complete_pso_compile(struct vkd3d_queue_timeline_trace *trace,
         struct vkd3d_queue_timeline_trace_cookie cookie, uint64_t pso_hash, const char *completion_kind);
+#else
+/* amdgpu-wddm fork: in release flavour queue timeline tracing is compile-time disabled, so inline
+ * no-ops avoid hundreds of cross-TU calls per frame on shortlist-heavy workloads. */
+static inline HRESULT vkd3d_queue_timeline_trace_init(struct vkd3d_queue_timeline_trace *trace,
+        struct d3d12_device *device)
+{
+    (void)trace;
+    (void)device;
+    return S_OK;
+}
+static inline void vkd3d_queue_timeline_trace_cleanup(struct vkd3d_queue_timeline_trace *trace)
+{
+    (void)trace;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_event_signal(struct vkd3d_queue_timeline_trace *trace,
+        vkd3d_native_sync_handle handle, d3d12_fence_iface *fence, uint64_t value)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace; (void)handle; (void)fence; (void)value;
+    return cookie;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_signal(struct vkd3d_queue_timeline_trace *trace,
+        d3d12_fence_iface *fence, uint64_t value)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace; (void)fence; (void)value;
+    return cookie;
+}
+static inline void vkd3d_queue_timeline_trace_cpu_signal(struct vkd3d_queue_timeline_trace *trace,
+        d3d12_fence_iface *fence, uint64_t value)
+{
+    (void)trace; (void)fence; (void)value;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_wait(struct vkd3d_queue_timeline_trace *trace,
+        d3d12_fence_iface *fence, uint64_t value)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace; (void)fence; (void)value;
+    return cookie;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_swapchain_blit(struct vkd3d_queue_timeline_trace *trace,
+        uint64_t present_id)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace; (void)present_id;
+    return cookie;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_present_wait(struct vkd3d_queue_timeline_trace *trace,
+        uint64_t present_id)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace; (void)present_id;
+    return cookie;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_present_block(struct vkd3d_queue_timeline_trace *trace,
+        uint64_t present_id)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace; (void)present_id;
+    return cookie;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_low_latency_sleep(struct vkd3d_queue_timeline_trace *trace,
+        uint64_t present_id)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace; (void)present_id;
+    return cookie;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_pso_compile(struct vkd3d_queue_timeline_trace *trace)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace;
+    return cookie;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_sparse(struct vkd3d_queue_timeline_trace *trace, uint32_t num_tiles)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace; (void)num_tiles;
+    return cookie;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_execute(struct vkd3d_queue_timeline_trace *trace,
+        ID3D12CommandList * const *command_lists, unsigned int count)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace; (void)command_lists; (void)count;
+    return cookie;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_command_list(struct vkd3d_queue_timeline_trace *trace)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace;
+    return cookie;
+}
+static inline void vkd3d_queue_timeline_trace_register_instantaneous(struct vkd3d_queue_timeline_trace *trace,
+        enum vkd3d_queue_timeline_trace_state_type type, uint64_t value)
+{
+    (void)trace; (void)type; (void)value;
+}
+static inline struct vkd3d_queue_timeline_trace_cookie
+vkd3d_queue_timeline_trace_register_generic_region(struct vkd3d_queue_timeline_trace *trace, const char *tag)
+{
+    struct vkd3d_queue_timeline_trace_cookie cookie = { 0 };
+    (void)trace; (void)tag;
+    return cookie;
+}
+static inline void vkd3d_queue_timeline_trace_complete_event_signal(struct vkd3d_queue_timeline_trace *trace,
+        struct vkd3d_fence_worker *worker,
+        struct vkd3d_queue_timeline_trace_cookie cookie)
+{
+    (void)trace; (void)worker; (void)cookie;
+}
+static inline void vkd3d_queue_timeline_trace_complete_execute(struct vkd3d_queue_timeline_trace *trace,
+        struct vkd3d_fence_worker *worker,
+        struct vkd3d_queue_timeline_trace_cookie cookie)
+{
+    (void)trace; (void)worker; (void)cookie;
+}
+static inline void vkd3d_queue_timeline_trace_complete_present_wait(struct vkd3d_queue_timeline_trace *trace,
+        struct vkd3d_queue_timeline_trace_cookie cookie)
+{
+    (void)trace; (void)cookie;
+}
+static inline void vkd3d_queue_timeline_trace_complete_present_block(struct vkd3d_queue_timeline_trace *trace,
+        struct vkd3d_queue_timeline_trace_cookie cookie)
+{
+    (void)trace; (void)cookie;
+}
+static inline void vkd3d_queue_timeline_trace_complete_low_latency_sleep(struct vkd3d_queue_timeline_trace *trace,
+        struct vkd3d_queue_timeline_trace_cookie cookie)
+{
+    (void)trace; (void)cookie;
+}
+static inline void vkd3d_queue_timeline_trace_close_command_list(struct vkd3d_queue_timeline_trace *trace,
+        struct vkd3d_queue_timeline_trace_cookie cookie)
+{
+    (void)trace; (void)cookie;
+}
+static inline void vkd3d_queue_timeline_trace_begin_execute(struct vkd3d_queue_timeline_trace *trace,
+        struct vkd3d_queue_timeline_trace_cookie cookie)
+{
+    (void)trace; (void)cookie;
+}
+static inline void vkd3d_queue_timeline_trace_begin_execute_overhead(struct vkd3d_queue_timeline_trace *trace,
+        struct vkd3d_queue_timeline_trace_cookie cookie)
+{
+    (void)trace; (void)cookie;
+}
+static inline void vkd3d_queue_timeline_trace_end_execute_overhead(struct vkd3d_queue_timeline_trace *trace,
+        struct vkd3d_queue_timeline_trace_cookie cookie)
+{
+    (void)trace; (void)cookie;
+}
+static inline void vkd3d_queue_timeline_trace_complete_pso_compile(struct vkd3d_queue_timeline_trace *trace,
+        struct vkd3d_queue_timeline_trace_cookie cookie, uint64_t pso_hash, const char *completion_kind)
+{
+    (void)trace; (void)cookie; (void)pso_hash; (void)completion_kind;
+}
+#endif
 
 struct vkd3d_address_binding_report_buffer_info
 {

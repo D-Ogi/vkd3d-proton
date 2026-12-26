@@ -349,15 +349,17 @@ static void test_inline_retire_fastpaths(void)
         }
     }
 
-    /* 5. Wave 6A bounded try_only retirement: enqueue 10 completed entries on q0;
-     *    try_only retires exactly VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES (4) per call, and
+    /* 5. Wave 6A / Fast-Path 1J bounded try_only retirement: enqueue
+     *    2 * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES + 2 completed entries on q0;
+     *    try_only retires exactly VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES per call, and
      *    full d3d12_device_inline_retire drains the remaining entries to 0 with no leak/underflow. */
     {
+        const unsigned int total = 2u * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES + 2u;
         unsigned int cb_before = g_test.callback_calls;
         unsigned int i;
 
         g_test.val_q0 = 100;
-        for (i = 0; i < 10; i++)
+        for (i = 0; i < total; i++)
         {
             memset(&fence_info, 0, sizeof(fence_info));
             fence_info.vk_semaphore = g_test.sem_q0;
@@ -370,9 +372,9 @@ static void test_inline_retire_fastpaths(void)
         d3d12_device_inline_retire_ex(device, true);
         CHECK(g_test.callback_calls == cb_before + VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
                 vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
-                        vkd3d_memory_order_acquire) == 10u - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
+                        vkd3d_memory_order_acquire) == total - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
                 vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
-                        vkd3d_memory_order_acquire) == 10u - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                        vkd3d_memory_order_acquire) == total - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
                 "first try_only retire capped at %u entries (cb_delta=%u q0=%u dev=%u)",
                 (unsigned int)VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
                 g_test.callback_calls - cb_before,
@@ -401,18 +403,18 @@ static void test_inline_retire_fastpaths(void)
             }
         }
 
-        /* Second try_only retires another 4 entries, leaving 2; blocking retire drains remaining 2 to 0. */
+        /* Second try_only retires another TRY_MAX_ENTRIES entries, leaving 2; blocking retire drains remaining 2 to 0. */
         d3d12_device_inline_retire_ex(device, true);
         CHECK(g_test.callback_calls == cb_before + 2u * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
                 vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
-                        vkd3d_memory_order_acquire) == 10u - 2u * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                        vkd3d_memory_order_acquire) == total - 2u * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
                 "second try_only retired another %u entries (dev=%u)",
                 (unsigned int)VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
                 vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
                         vkd3d_memory_order_acquire));
 
         d3d12_device_inline_retire(device);
-        CHECK(g_test.callback_calls == cb_before + 10u &&
+        CHECK(g_test.callback_calls == cb_before + total &&
                 vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
                         vkd3d_memory_order_acquire) == 0 &&
                 vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
@@ -428,6 +430,7 @@ static void test_inline_retire_fastpaths(void)
     /* 7. Single-pass try_only across two active queues caps each queue at VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES
      *    and visits each queue once (no multi-pass progress loop). */
     {
+        const unsigned int per_q = VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES + 2u;
         unsigned int cb_before = g_test.callback_calls;
         unsigned int polls_q0_before = g_test.polls_q0;
         unsigned int polls_q1_before = g_test.polls_q1;
@@ -435,7 +438,7 @@ static void test_inline_retire_fastpaths(void)
 
         g_test.val_q0 = 200;
         g_test.val_q1 = 200;
-        for (i = 0; i < 6; i++)
+        for (i = 0; i < per_q; i++)
         {
             memset(&fence_info, 0, sizeof(fence_info));
             fence_info.vk_semaphore = g_test.sem_q0;
@@ -454,11 +457,11 @@ static void test_inline_retire_fastpaths(void)
         CHECK(g_test.polls_q0 == polls_q0_before + 1 && g_test.polls_q1 == polls_q1_before + 1 &&
                 g_test.callback_calls == cb_before + 2u * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
                 vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
-                        vkd3d_memory_order_acquire) == 6u - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
+                        vkd3d_memory_order_acquire) == per_q - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
                 vkd3d_atomic_uint32_load_explicit(&q1->fence_worker.enqueued_fence_count_atomic,
-                        vkd3d_memory_order_acquire) == 6u - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
+                        vkd3d_memory_order_acquire) == per_q - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES &&
                 vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
-                        vkd3d_memory_order_acquire) == 12u - 2u * VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                        vkd3d_memory_order_acquire) == 2u * (per_q - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES),
                 "single-pass try_only polled each queue once and retired %u each (q0=%u q1=%u dev=%u)",
                 (unsigned int)VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
                 vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
@@ -469,7 +472,7 @@ static void test_inline_retire_fastpaths(void)
                         vkd3d_memory_order_acquire));
 
         d3d12_device_inline_retire(device);
-        CHECK(g_test.callback_calls == cb_before + 12u &&
+        CHECK(g_test.callback_calls == cb_before + 2u * per_q &&
                 vkd3d_atomic_uint32_load_explicit(&q0->fence_worker.enqueued_fence_count_atomic,
                         vkd3d_memory_order_acquire) == 0 &&
                 vkd3d_atomic_uint32_load_explicit(&q1->fence_worker.enqueued_fence_count_atomic,
@@ -973,16 +976,37 @@ static void test_abi16_submission_timeline_and_zero_alloc_ecl(void)
         ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
         CHECK(g_test.polls_q0 == 1,
                 "batch-boundary submit polls semaphore once (polls=%u)", g_test.polls_q0);
+        {
+            uint32_t expected_retired = min(VKD3D_INLINE_RETIRE_SUBMIT_BATCH,
+                    (uint32_t)VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES);
+            CHECK(vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                    vkd3d_memory_order_acquire) ==
+                    VKD3D_INLINE_RETIRE_SUBMIT_BATCH + 1 - expected_retired,
+                    "batch-boundary try_only retired %u entries (pending=%u)",
+                    expected_retired,
+                    vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                            vkd3d_memory_order_acquire));
+        }
+
+        /* Drain, then enqueue TRY_MAX_ENTRIES + 4 ready entries and prove try_only caps at TRY_MAX_ENTRIES. */
+        g_test.val_q0 = vq->submission_timeline_count;
+        d3d12_device_inline_retire(device);
+        g_test.polls_q0 = 0;
+        g_test.val_q0 = vq->submission_timeline_count;
+        for (s = 0; s < (unsigned int)VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES + 4u; ++s)
+            ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, ifaces);
+        g_test.val_q0 = vq->submission_timeline_count;
+        d3d12_device_inline_retire_ex(device, true);
         CHECK(vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
-                vkd3d_memory_order_acquire) ==
-                VKD3D_INLINE_RETIRE_SUBMIT_BATCH + 1 - VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
-                "batch-boundary try_only retired bounded %u entries (pending=%u)",
-                VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
+                vkd3d_memory_order_acquire) == 4u,
+                "try_only caps single-pass retire at TRY_MAX_ENTRIES=%u (remaining=%u)",
+                (unsigned int)VKD3D_INLINE_RETIRE_TRY_MAX_ENTRIES,
                 vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
                         vkd3d_memory_order_acquire));
 
         /* Push pending up to VKD3D_INLINE_RETIRE_HIGH_WATER while GPU timeline stays behind,
          * then verify the next hot submit polls immediately regardless of batch counter. */
+        g_test.val_q0 = 0;
         while (vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
                 vkd3d_memory_order_acquire) < VKD3D_INLINE_RETIRE_HIGH_WATER)
         {
@@ -1085,6 +1109,59 @@ static void test_abi16_submission_timeline_and_zero_alloc_ecl(void)
 
             ID3D12CommandAllocator_Release(&reset_alloc->ID3D12CommandAllocator_iface);
         }
+    }
+
+    /* 12. Fast-Path 1J: ExecuteCommandLists allocator deduplication + single-lock partial retire. */
+    {
+        struct d3d12_command_allocator *saved[4];
+        uint64_t t_base = vq->submission_timeline_count;
+
+        for (i = 0; i < 4; i++)
+            saved[i] = lists[i]->submit_allocator;
+
+        /* 4 lists sharing 1 allocator (shortlists pattern): must addRef allocs[0] ONCE (1 -> 2), not 4x! */
+        for (i = 0; i < 4; i++)
+            lists[i]->submit_allocator = allocs[0];
+        ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 4, ifaces);
+        CHECK(allocs[0]->internal_refcount == 2 && allocs[1]->internal_refcount == 1,
+                "4-list shared-allocator ECL deduped to 1 refcount inc (%ld,%ld)",
+                (long)allocs[0]->internal_refcount, (long)allocs[1]->internal_refcount);
+
+        /* 4 lists interleaving 2 allocators [0, 1, 0, 1]: non-adjacent dedup keeps inline slots! */
+        lists[0]->submit_allocator = allocs[0];
+        lists[1]->submit_allocator = allocs[1];
+        lists[2]->submit_allocator = allocs[0];
+        lists[3]->submit_allocator = allocs[1];
+        ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 4, ifaces);
+        CHECK(allocs[0]->internal_refcount == 3 && allocs[1]->internal_refcount == 2,
+                "4-list interleaved [0,1,0,1] ECL deduped to 1 inc per unique allocator (%ld,%ld)",
+                (long)allocs[0]->internal_refcount, (long)allocs[1]->internal_refcount);
+
+        /* Partial single-lock retire: advance only 1 of 2 pending submissions, then 2 of 2. */
+        g_test.val_q0 = t_base;
+        d3d12_device_inline_retire(device);
+        CHECK(vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                vkd3d_memory_order_acquire) == 2u,
+                "single-lock retire with own_value behind leaves both entries pending");
+
+        g_test.val_q0 = t_base + 1;
+        d3d12_device_inline_retire(device);
+        CHECK(vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                vkd3d_memory_order_acquire) == 1u &&
+                allocs[0]->internal_refcount == 2 && allocs[1]->internal_refcount == 2,
+                "single-lock partial retire completed exactly first submission (%ld,%ld)",
+                (long)allocs[0]->internal_refcount, (long)allocs[1]->internal_refcount);
+
+        g_test.val_q0 = t_base + 2;
+        d3d12_device_inline_retire(device);
+        CHECK(vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                vkd3d_memory_order_acquire) == 0u &&
+                allocs[0]->internal_refcount == 1 && allocs[1]->internal_refcount == 1,
+                "single-lock retire released remaining deduped allocators (%ld,%ld)",
+                (long)allocs[0]->internal_refcount, (long)allocs[1]->internal_refcount);
+
+        for (i = 0; i < 4; i++)
+            lists[i]->submit_allocator = saved[i];
     }
 
     /* 9. Early error return while cmd_on_stack == true (recording list marks device removed
