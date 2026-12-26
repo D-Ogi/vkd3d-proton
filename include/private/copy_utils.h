@@ -19,13 +19,47 @@
 #ifndef __VKD3D_COPY_UTILS_H
 #define __VKD3D_COPY_UTILS_H
 
-#ifdef __SSE2__
+#ifdef __AVX2__
+#include <immintrin.h>
+#elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 #include <stdint.h>
 #include <memory.h>
 
 #ifdef __SSE2__
+
+#ifdef __AVX2__
+
+#define vkd3d_memcpy_aligned_64_non_temporal(dst, src) do { \
+    __m256i a, b; \
+    a = _mm256_load_si256((const __m256i *)(src) + 0); \
+    b = _mm256_load_si256((const __m256i *)(src) + 1); \
+    _mm256_stream_si256((__m256i *)(dst) + 0, a); \
+    _mm256_stream_si256((__m256i *)(dst) + 1, b); \
+} while(0)
+
+#define vkd3d_memcpy_aligned_32_non_temporal(dst, src) do { \
+    __m256i a; \
+    a = _mm256_load_si256((const __m256i *)(src)); \
+    _mm256_stream_si256((__m256i *)(dst), a); \
+} while(0)
+
+#define vkd3d_memcpy_aligned_64_cached(dst, src) do { \
+    __m256i a, b; \
+    a = _mm256_load_si256((const __m256i *)(src) + 0); \
+    b = _mm256_load_si256((const __m256i *)(src) + 1); \
+    _mm256_store_si256((__m256i *)(dst) + 0, a); \
+    _mm256_store_si256((__m256i *)(dst) + 1, b); \
+} while(0)
+
+#define vkd3d_memcpy_aligned_32_cached(dst, src) do { \
+    __m256i a; \
+    a = _mm256_load_si256((const __m256i *)(src)); \
+    _mm256_store_si256((__m256i *)(dst), a); \
+} while(0)
+
+#else
 
 #define vkd3d_memcpy_aligned_64_non_temporal(dst, src) do { \
     __m128i a, b, c, d; \
@@ -45,12 +79,6 @@
     b = _mm_load_si128((const __m128i *)(src) + 1); \
     _mm_stream_si128((__m128i *)(dst) + 0, a); \
     _mm_stream_si128((__m128i *)(dst) + 1, b); \
-} while(0)
-
-#define vkd3d_memcpy_aligned_16_non_temporal(dst, src) do { \
-    __m128i a; \
-    a = _mm_load_si128((const __m128i *)(src)); \
-    _mm_stream_si128((__m128i *)(dst), a); \
 } while(0)
 
 #define vkd3d_memcpy_aligned_64_cached(dst, src) do { \
@@ -73,6 +101,14 @@
     _mm_store_si128((__m128i *)(dst) + 1, b); \
 } while(0)
 
+#endif
+
+#define vkd3d_memcpy_aligned_16_non_temporal(dst, src) do { \
+    __m128i a; \
+    a = _mm_load_si128((const __m128i *)(src)); \
+    _mm_stream_si128((__m128i *)(dst), a); \
+} while(0)
+
 #define vkd3d_memcpy_aligned_16_cached(dst, src) do { \
     __m128i a; \
     a = _mm_load_si128((const __m128i *)(src)); \
@@ -84,9 +120,36 @@ static inline void vkd3d_memcpy_aligned_non_temporal(void *dst_, const void *src
     const uint8_t *src = src_;
     uint8_t *dst = dst_;
 
+#ifdef __AVX2__
+    if ((((uintptr_t)dst | (uintptr_t)src) & 31u) == 0)
+    {
+        while (size >= 64)
+        {
+            vkd3d_memcpy_aligned_64_non_temporal(dst, src);
+            dst += 64;
+            src += 64;
+            size -= 64;
+        }
+        if (size >= 32)
+        {
+            vkd3d_memcpy_aligned_32_non_temporal(dst, src);
+            dst += 32;
+            src += 32;
+            size -= 32;
+        }
+    }
+    else
+#endif
     while (size >= 64)
     {
-        vkd3d_memcpy_aligned_64_non_temporal(dst, src);
+        __m128i a = _mm_load_si128((const __m128i *)src + 0);
+        __m128i b = _mm_load_si128((const __m128i *)src + 1);
+        __m128i c = _mm_load_si128((const __m128i *)src + 2);
+        __m128i d = _mm_load_si128((const __m128i *)src + 3);
+        _mm_stream_si128((__m128i *)dst + 0, a);
+        _mm_stream_si128((__m128i *)dst + 1, b);
+        _mm_stream_si128((__m128i *)dst + 2, c);
+        _mm_stream_si128((__m128i *)dst + 3, d);
         dst += 64;
         src += 64;
         size -= 64;
@@ -106,9 +169,36 @@ static inline void vkd3d_memcpy_aligned_cached(void *dst_, const void *src_, siz
     const uint8_t *src = src_;
     uint8_t *dst = dst_;
 
+#ifdef __AVX2__
+    if ((((uintptr_t)dst | (uintptr_t)src) & 31u) == 0)
+    {
+        while (size >= 64)
+        {
+            vkd3d_memcpy_aligned_64_cached(dst, src);
+            dst += 64;
+            src += 64;
+            size -= 64;
+        }
+        if (size >= 32)
+        {
+            vkd3d_memcpy_aligned_32_cached(dst, src);
+            dst += 32;
+            src += 32;
+            size -= 32;
+        }
+    }
+    else
+#endif
     while (size >= 64)
     {
-        vkd3d_memcpy_aligned_64_cached(dst, src);
+        __m128i a = _mm_load_si128((const __m128i *)src + 0);
+        __m128i b = _mm_load_si128((const __m128i *)src + 1);
+        __m128i c = _mm_load_si128((const __m128i *)src + 2);
+        __m128i d = _mm_load_si128((const __m128i *)src + 3);
+        _mm_store_si128((__m128i *)dst + 0, a);
+        _mm_store_si128((__m128i *)dst + 1, b);
+        _mm_store_si128((__m128i *)dst + 2, c);
+        _mm_store_si128((__m128i *)dst + 3, d);
         dst += 64;
         src += 64;
         size -= 64;

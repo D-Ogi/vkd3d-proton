@@ -8511,10 +8511,18 @@ static void d3d12_command_list_reset_bindings(struct vkd3d_pipeline_bindings *bi
     bindings->dirty_flags = 0;
     bindings->legacy_descriptor_set_dirty_mask = 0;
 
-    while (!vkd3d_root_parameter_mask_is_empty(&bindings->descriptor_table_written_mask))
+    if (VKD3D_EXPECT_FALSE(bindings->descriptor_tables_shadow_dirty))
     {
-        unsigned int idx = vkd3d_root_parameter_mask_iter(&bindings->descriptor_table_written_mask);
-        bindings->descriptor_tables[idx] = 0;
+        while (!vkd3d_root_parameter_mask_is_empty(&bindings->descriptor_table_written_mask))
+        {
+            unsigned int idx = vkd3d_root_parameter_mask_iter(&bindings->descriptor_table_written_mask);
+            bindings->descriptor_tables[idx] = 0;
+        }
+        bindings->descriptor_tables_shadow_dirty = false;
+    }
+    else
+    {
+        vkd3d_root_parameter_mask_clear(&bindings->descriptor_table_written_mask);
     }
 
     while (!vkd3d_root_parameter_mask_is_empty(&bindings->root_descriptor_active_mask))
@@ -9496,7 +9504,7 @@ static inline void d3d12_command_list_update_heap_push_data(struct d3d12_command
         }
     }
 
-    if (bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS)
+    if (VKD3D_EXPECT_FALSE(bindings->dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS))
         bindings->dirty_flags &= ~VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
 }
 
@@ -9740,7 +9748,16 @@ static unsigned int d3d12_command_list_fetch_root_descriptor_vas(struct d3d12_co
     while (!vkd3d_root_parameter_mask_is_empty(&root_descriptor_mask))
     {
         unsigned int root_parameter_index = vkd3d_root_parameter_mask_iter(&root_descriptor_mask);
-        dst_data->root_descriptor_vas[va_idx++] = bindings->root_descriptors[root_parameter_index].info.va;
+        VkDeviceAddress va;
+
+        if (root_signature->pure_heap_push &&
+                vkd3d_root_parameter_mask_test(&bindings->root_descriptor_raw_va_valid_mask, root_parameter_index) &&
+                root_signature->param_dword_offset[root_parameter_index] != 0xffu)
+            va = bindings->root_descriptor_vas[root_signature->param_dword_offset[root_parameter_index] >> 1];
+        else
+            va = bindings->root_descriptors[root_parameter_index].info.va;
+
+        dst_data->root_descriptor_vas[va_idx++] = va;
     }
 
     return va_idx;
@@ -9775,10 +9792,16 @@ static void d3d12_command_list_fetch_root_parameter_uniform_block_data(struct d3
 
     while (!vkd3d_root_parameter_mask_is_empty(&descriptor_table_mask))
     {
+        uint32_t table_offset;
         root_parameter_index = vkd3d_root_parameter_mask_iter(&descriptor_table_mask);
         table = root_signature_get_descriptor_table(root_signature, root_parameter_index);
-        dst_data->root_constants[first_table_offset + table->table_index] =
-                bindings->descriptor_tables[root_parameter_index];
+        if (root_signature->pure_heap_push &&
+                vkd3d_root_parameter_mask_test(&bindings->descriptor_table_written_mask, root_parameter_index) &&
+                root_signature->param_dword_offset[root_parameter_index] != 0xffu)
+            table_offset = bindings->root_constants[root_signature->param_dword_offset[root_parameter_index]];
+        else
+            table_offset = bindings->descriptor_tables[root_parameter_index];
+        dst_data->root_constants[first_table_offset + table->table_index] = table_offset;
     }
 }
 
@@ -10225,6 +10248,33 @@ static bool vkd3d_bc250_hint_descriptor(struct d3d12_device *device, const struc
  * command buffer, pipeline, root signature, heap or those bindings changed; descriptors rewritten in place after
  * that go unseen. Unbounded ranges, a ray tracing pipeline's local root signatures and what does not fit leave the
  * hint incomplete. */
+static inline uint32_t vkd3d_bindings_get_descriptor_table_offset(
+        const struct vkd3d_pipeline_bindings *bindings,
+        const struct d3d12_root_signature *rs, unsigned int index)
+{
+    if (rs && rs->pure_heap_push)
+    {
+        uint8_t off = rs->param_dword_offset[index];
+        if (off != 0xffu)
+            return bindings->root_constants[off];
+    }
+    return bindings->descriptor_tables[index];
+}
+
+static inline VkDeviceAddress vkd3d_bindings_get_root_descriptor_va(
+        const struct vkd3d_pipeline_bindings *bindings,
+        const struct d3d12_root_signature *rs, unsigned int index)
+{
+    if (rs && rs->pure_heap_push &&
+            vkd3d_root_parameter_mask_test(&rs->root_descriptor_raw_va_mask, index))
+    {
+        uint8_t off = rs->param_dword_offset[index];
+        if (off != 0xffu)
+            return bindings->root_descriptor_vas[off >> 1];
+    }
+    return bindings->root_descriptors[index].info.va;
+}
+
 static VKD3D_NOINLINE void d3d12_command_list_bc250_uav_hint(struct d3d12_command_list *list,
         const struct vkd3d_pipeline_bindings *bindings, VkPipelineBindPoint vk_bind_point)
 {
@@ -10257,9 +10307,11 @@ static VKD3D_NOINLINE void d3d12_command_list_bc250_uav_hint(struct d3d12_comman
 
     hash = 0xcbf29ce484222325ull;
     for (mask = state->table_mask; !vkd3d_root_parameter_mask_is_empty(&mask); )
-        hash = vkd3d_bc250_hash(hash, bindings->descriptor_tables[vkd3d_root_parameter_mask_iter(&mask)]);
+        hash = vkd3d_bc250_hash(hash, vkd3d_bindings_get_descriptor_table_offset(bindings, rs,
+                vkd3d_root_parameter_mask_iter(&mask)));
     for (mask = state->root_mask; !vkd3d_root_parameter_mask_is_empty(&mask); )
-        hash = vkd3d_bc250_hash(hash, bindings->root_descriptors[vkd3d_root_parameter_mask_iter(&mask)].info.va);
+        hash = vkd3d_bc250_hash(hash, vkd3d_bindings_get_root_descriptor_va(bindings, rs,
+                vkd3d_root_parameter_mask_iter(&mask)));
 
     if (state->vk_command_buffer == list->cmd.vk_command_buffer && state->pipeline == list->command_buffer_pipeline &&
             state->root_signature == rs && state->heap == heap && state->hash == hash)
@@ -10307,7 +10359,7 @@ static VKD3D_NOINLINE void d3d12_command_list_bc250_uav_hint(struct d3d12_comman
 
             for (k = 0; k < b->register_count; k++)
             {
-                index = bindings->descriptor_tables[i] + b->descriptor_offset + k;
+                index = vkd3d_bindings_get_descriptor_table_offset(bindings, rs, i) + b->descriptor_offset + k;
                 if (index >= heap->desc.NumDescriptors || count == VKD3D_BC250_HINT_MAX)
                 {
                     complete = false;
@@ -10327,7 +10379,7 @@ static VKD3D_NOINLINE void d3d12_command_list_bc250_uav_hint(struct d3d12_comman
             complete = false;
             continue;
         }
-        if (!(va = bindings->root_descriptors[i].info.va))
+        if (!(va = vkd3d_bindings_get_root_descriptor_va(bindings, rs, i)))
             continue;
 
         memset(&out[count], 0, sizeof(out[count]));
@@ -10739,6 +10791,52 @@ static inline void d3d12_command_list_update_vertex_buffers(struct d3d12_command
     update_vbos = dyn_state->dirty_vbos & list->state->graphics.vertex_buffer_mask;
     dyn_state->dirty_vbos &= ~update_vbos;
     stride_align_masks = list->state->graphics.vertex_buffer_stride_align_mask;
+
+    if (VKD3D_EXPECT_TRUE(update_vbos && (update_vbos & (update_vbos - 1)) == 0 &&
+            d3d12_device_binds_buffers_by_address(list->device)))
+    {
+        uint32_t slot = vkd3d_bitmask_tzcnt32(update_vbos);
+        uint32_t align_mask = stride_align_masks[slot];
+        VkBindVertexBuffer3InfoKHR info;
+
+        if (VKD3D_EXPECT_FALSE((dyn_state->vertex_offsets[slot] | dyn_state->vertex_strides[slot]) & align_mask))
+        {
+            if (dyn_state->vertex_offsets[slot] & align_mask)
+            {
+                FIXME("Binding VBO at offset %"PRIu64", but required alignment is %u.\n",
+                      dyn_state->vertex_offsets[slot], align_mask + 1);
+                dyn_state->vertex_offsets[slot] &= ~(VkDeviceSize)align_mask;
+                dyn_state->vertex_view_mask &= ~(1u << slot);
+            }
+            if (dyn_state->vertex_strides[slot] & align_mask)
+            {
+                FIXME("Binding VBO with stride %"PRIu64", but required alignment is %u.\n",
+                      dyn_state->vertex_strides[slot], align_mask + 1);
+                dyn_state->vertex_strides[slot] =
+                        (dyn_state->vertex_strides[slot] + align_mask) & ~(VkDeviceSize)align_mask;
+                dyn_state->vertex_view_mask &= ~(1u << slot);
+            }
+        }
+
+        info.sType = VK_STRUCTURE_TYPE_BIND_VERTEX_BUFFER_3_INFO_KHR;
+        info.pNext = NULL;
+        info.setStride = VK_TRUE;
+        info.addressFlags = 0;
+        if (dyn_state->vertex_buffers[slot])
+        {
+            info.addressRange.address = dyn_state->vertex_buffer_vas[slot] + dyn_state->vertex_offsets[slot];
+            info.addressRange.size = dyn_state->vertex_sizes[slot];
+            info.addressRange.stride = dyn_state->vertex_strides[slot];
+        }
+        else
+        {
+            info.addressRange.address = 0;
+            info.addressRange.size = 0;
+            info.addressRange.stride = 0;
+        }
+        VK_CALL(vkCmdBindVertexBuffers3KHR(list->cmd.vk_command_buffer, slot, 1, &info));
+        return;
+    }
 
     while (update_vbos)
     {
@@ -18765,6 +18863,8 @@ static void d3d12_command_list_set_descriptor_heaps(struct d3d12_command_list *l
          */
         memset(list->graphics_bindings.descriptor_tables, 0, sizeof(list->graphics_bindings.descriptor_tables));
         memset(list->compute_bindings.descriptor_tables, 0, sizeof(list->compute_bindings.descriptor_tables));
+        list->graphics_bindings.descriptor_tables_shadow_dirty = false;
+        list->compute_bindings.descriptor_tables_shadow_dirty = false;
         vkd3d_root_parameter_mask_clear(&list->graphics_bindings.descriptor_table_written_mask);
         vkd3d_root_parameter_mask_clear(&list->compute_bindings.descriptor_table_written_mask);
         if (list->graphics_bindings.root_signature)
@@ -18857,6 +18957,8 @@ static void d3d12_command_list_set_descriptor_heaps_buffers(struct d3d12_command
     {
         memset(list->graphics_bindings.descriptor_tables, 0, sizeof(list->graphics_bindings.descriptor_tables));
         memset(list->compute_bindings.descriptor_tables, 0, sizeof(list->compute_bindings.descriptor_tables));
+        list->graphics_bindings.descriptor_tables_shadow_dirty = false;
+        list->compute_bindings.descriptor_tables_shadow_dirty = false;
         vkd3d_root_parameter_mask_clear(&list->graphics_bindings.descriptor_table_written_mask);
         vkd3d_root_parameter_mask_clear(&list->compute_bindings.descriptor_table_written_mask);
         if (list->graphics_bindings.root_signature)
@@ -18918,6 +19020,8 @@ static void d3d12_command_list_set_descriptor_heaps_sets(struct d3d12_command_li
     {
         memset(list->graphics_bindings.descriptor_tables, 0, sizeof(list->graphics_bindings.descriptor_tables));
         memset(list->compute_bindings.descriptor_tables, 0, sizeof(list->compute_bindings.descriptor_tables));
+        list->graphics_bindings.descriptor_tables_shadow_dirty = false;
+        list->compute_bindings.descriptor_tables_shadow_dirty = false;
         vkd3d_root_parameter_mask_clear(&list->graphics_bindings.descriptor_table_written_mask);
         vkd3d_root_parameter_mask_clear(&list->compute_bindings.descriptor_table_written_mask);
         if (list->graphics_bindings.root_signature)
@@ -18994,11 +19098,59 @@ static void d3d12_command_list_gather_root_argument_slices(struct vkd3d_pipeline
     }
 }
 
+static void d3d12_command_list_scatter_pure_heap_push_bindings(
+        struct vkd3d_pipeline_bindings *bindings, const struct d3d12_root_signature *old_rs)
+{
+    struct vkd3d_root_parameter_mask mask;
+    unsigned int idx;
+
+    /* Flush raw-VA root descriptors written directly into root_descriptor_vas[] back into the
+     * per-parameter shadow array so cross-root-signature inheritance sees them cleanly. */
+    mask = old_rs->root_descriptor_raw_va_mask;
+    mask.words[0] &= bindings->root_descriptor_raw_va_valid_mask.words[0];
+    mask.words[1] &= bindings->root_descriptor_raw_va_valid_mask.words[1];
+    while (!vkd3d_root_parameter_mask_is_empty(&mask))
+    {
+        uint8_t dword_off;
+        idx = vkd3d_root_parameter_mask_iter(&mask);
+        dword_off = old_rs->param_dword_offset[idx];
+        if (dword_off != 0xffu)
+        {
+            bindings->root_descriptors[idx].vk_descriptor_type = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+            bindings->root_descriptors[idx].info.va = bindings->root_descriptor_vas[dword_off >> 1];
+            vkd3d_root_parameter_mask_set(&bindings->root_descriptor_active_mask, idx);
+        }
+    }
+
+    /* Flush descriptor table offsets written directly into root_constants[] back into
+     * descriptor_tables[] and mark the shadow dirty for reset_bindings(). */
+    mask = old_rs->descriptor_table_mask;
+    mask.words[0] &= bindings->descriptor_table_written_mask.words[0];
+    mask.words[1] &= bindings->descriptor_table_written_mask.words[1];
+    if (!vkd3d_root_parameter_mask_is_empty(&mask))
+    {
+        bindings->descriptor_tables_shadow_dirty = true;
+        while (!vkd3d_root_parameter_mask_is_empty(&mask))
+        {
+            uint8_t dword_off;
+            idx = vkd3d_root_parameter_mask_iter(&mask);
+            dword_off = old_rs->param_dword_offset[idx];
+            if (dword_off != 0xffu)
+                bindings->descriptor_tables[idx] = bindings->root_constants[dword_off];
+        }
+    }
+}
+
 static void d3d12_command_list_set_root_signature(struct d3d12_command_list *list,
         struct vkd3d_pipeline_bindings *bindings, const struct d3d12_root_signature *root_signature)
 {
-    if (bindings->root_signature == root_signature)
+    const struct d3d12_root_signature *old_rs = bindings->root_signature;
+
+    if (old_rs == root_signature)
         return;
+
+    if (old_rs && old_rs->pure_heap_push)
+        d3d12_command_list_scatter_pure_heap_push_bindings(bindings, old_rs);
 
     bindings->root_signature = root_signature;
     bindings->static_sampler_set = VK_NULL_HANDLE;
@@ -19090,6 +19242,7 @@ static FORCEINLINE bool d3d12_command_list_update_descriptor_table_offset(
         return false;
 
     bindings->descriptor_tables[index] = offset;
+    bindings->descriptor_tables_shadow_dirty = true;
     vkd3d_root_parameter_mask_set(&bindings->descriptor_table_written_mask, index);
 
     if (in_root_sig)
@@ -19128,6 +19281,37 @@ static FORCEINLINE void d3d12_command_list_set_descriptor_table_embedded(struct 
 
     offset = d3d12_desc_heap_offset_from_embedded_gpu_handle(
             base_descriptor, cbv_srv_uav_size_log2, sampler_size_log2);
+
+    /* amdgpu-wddm fork: pure_heap_push fast path stays inside L1 cache lines 0-1 of bindings
+     * without dirtying descriptor_tables[] (+616 B away) or VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS. */
+    if (VKD3D_EXPECT_TRUE(root_signature && root_signature->pure_heap_push &&
+            vkd3d_root_parameter_mask_test(&root_signature->descriptor_table_mask, index)))
+    {
+        uint32_t dword_idx = root_signature->param_dword_offset[index];
+        bool written = vkd3d_root_parameter_mask_test(&bindings->descriptor_table_written_mask, index);
+
+        if (!written || bindings->root_constants[dword_idx] != offset ||
+                dword_idx + 1 > bindings->root_argument_high_water)
+        {
+            bindings->root_constants[dword_idx] = offset;
+            vkd3d_root_parameter_mask_set(&bindings->descriptor_table_written_mask, index);
+            if (dword_idx + 1 > bindings->root_argument_high_water)
+                bindings->root_argument_high_water = dword_idx + 1;
+            vkd3d_pipeline_bindings_mark_push_data_dirty(bindings,
+                    dword_idx * sizeof(uint32_t), (dword_idx + 1) * sizeof(uint32_t));
+#ifdef VKD3D_ENABLE_BREADCRUMBS
+            d3d12_command_list_validate_heap_index(list, root_signature, index, base_descriptor, offset);
+            if (root_signature->descriptor_table_count)
+                bindings->dirty_flags |= VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS;
+#endif
+        }
+
+        VKD3D_BREADCRUMB_AUX32(index);
+        VKD3D_BREADCRUMB_AUX32(offset);
+        VKD3D_BREADCRUMB_COMMAND_STATE(ROOT_TABLE);
+        return;
+    }
+
     if (d3d12_command_list_update_descriptor_table_offset(bindings, root_signature, index, offset))
     {
         if (root_signature)
@@ -19135,7 +19319,7 @@ static FORCEINLINE void d3d12_command_list_set_descriptor_table_embedded(struct 
 #ifdef VKD3D_ENABLE_BREADCRUMBS
             /* This path is quite hot, so skip debug checks in release builds. */
             d3d12_command_list_validate_heap_index(list, root_signature, index,
-                base_descriptor, bindings->descriptor_tables[index]);
+                base_descriptor, offset);
 #endif
 
             if (root_signature->descriptor_table_count)
@@ -19150,7 +19334,7 @@ static FORCEINLINE void d3d12_command_list_set_descriptor_table_embedded(struct 
     }
 
     VKD3D_BREADCRUMB_AUX32(index);
-    VKD3D_BREADCRUMB_AUX32(bindings->descriptor_tables[index]);
+    VKD3D_BREADCRUMB_AUX32(offset);
     VKD3D_BREADCRUMB_COMMAND_STATE(ROOT_TABLE);
 }
 
@@ -19489,14 +19673,16 @@ static FORCEINLINE void d3d12_command_list_set_root_descriptor(struct d3d12_comm
         {
             uint32_t start = va_idx * sizeof(VkDeviceAddress);
 
-            d3d12_command_list_set_root_descriptor_va(list, &bindings->root_descriptors[index], gpu_address);
             bindings->root_descriptor_vas[va_idx] = gpu_address;
             if (end_dword > bindings->root_argument_high_water)
                 bindings->root_argument_high_water = end_dword;
             vkd3d_pipeline_bindings_mark_push_data_dirty(bindings, start, start + sizeof(VkDeviceAddress));
             if (VKD3D_EXPECT_FALSE(!root_signature->pure_heap_push))
+            {
+                d3d12_command_list_set_root_descriptor_va(list, &bindings->root_descriptors[index], gpu_address);
                 vkd3d_root_parameter_mask_set(&bindings->root_descriptor_dirty_mask, index);
-            vkd3d_root_parameter_mask_set(&bindings->root_descriptor_active_mask, index);
+                vkd3d_root_parameter_mask_set(&bindings->root_descriptor_active_mask, index);
+            }
             vkd3d_root_parameter_mask_set(&bindings->root_descriptor_raw_va_valid_mask, index);
         }
     }
@@ -19674,6 +19860,75 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetIndexBuffer(d3d12_command_
     VkBuffer old_buffer;
 
     TRACE("iface %p, view %p.\n", iface, view);
+
+    /* amdgpu-wddm fork: when VK_KHR_device_address_commands is active (RADV GFX10/11/12) and
+     * breadcrumbs are off, vkCmdBindIndexBuffer3KHR consumes the raw GPU VA directly without
+     * needing a VkBuffer handle, so skip the device-global va_map generation atomic and lookup. */
+    if (VKD3D_EXPECT_TRUE(d3d12_device_binds_buffers_by_address(list->device) &&
+            d3d12_command_list_buffer_view_keys_usable()))
+    {
+        const VkBuffer direct_sentinel = (VkBuffer)(uintptr_t)1;
+
+        old_buffer = list->index_buffer.buffer;
+        old_offset = list->index_buffer.offset;
+        old_size = list->index_buffer.size;
+        old_type = list->index_buffer.vk_type;
+
+        if (VKD3D_EXPECT_FALSE(!view || view->SizeInBytes == 0 || view->BufferLocation == 0))
+        {
+            list->index_buffer.view_valid = false;
+            list->index_buffer.buffer = VK_NULL_HANDLE;
+            list->index_buffer.buffer_va = 0;
+            list->index_buffer.offset = 0;
+            list->index_buffer.size = 0;
+            list->index_buffer.dxgi_format = (!view || view->SizeInBytes == 0) ? DXGI_FORMAT_UNKNOWN : view->Format;
+            if (!view || view->SizeInBytes == 0)
+                list->index_buffer.vk_type = VK_INDEX_TYPE_UINT16;
+            else if (view->Format == DXGI_FORMAT_R32_UINT)
+                list->index_buffer.vk_type = VK_INDEX_TYPE_UINT32;
+            else
+            {
+                if (view->Format != DXGI_FORMAT_R16_UINT)
+                    FIXME_ONCE("Invalid index format %#x. This will map to R16_UINT to match observed driver behavior.\n", view->Format);
+                list->index_buffer.vk_type = VK_INDEX_TYPE_UINT16;
+            }
+            if (old_buffer != VK_NULL_HANDLE)
+            {
+                list->index_buffer.is_dirty = true;
+                list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER;
+                if (VKD3D_EXPECT_FALSE(d3d12_command_list_needs_primitive_restart_update(list)))
+                    list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
+            }
+            return;
+        }
+
+        if (VKD3D_EXPECT_TRUE(view->Format == DXGI_FORMAT_R16_UINT))
+            index_type = VK_INDEX_TYPE_UINT16;
+        else if (VKD3D_EXPECT_TRUE(view->Format == DXGI_FORMAT_R32_UINT))
+            index_type = VK_INDEX_TYPE_UINT32;
+        else
+        {
+            FIXME_ONCE("Invalid index format %#x. This will map to R16_UINT to match observed driver behavior.\n", view->Format);
+            index_type = VK_INDEX_TYPE_UINT16;
+        }
+
+        list->index_buffer.dxgi_format = view->Format;
+        if (old_buffer == direct_sentinel && list->index_buffer.buffer_va == 0 &&
+                old_offset == view->BufferLocation && old_size == view->SizeInBytes && old_type == index_type)
+            return;
+
+        list->index_buffer.view_valid = false;
+        list->index_buffer.buffer = direct_sentinel;
+        list->index_buffer.buffer_va = 0;
+        list->index_buffer.offset = view->BufferLocation;
+        list->index_buffer.size = view->SizeInBytes;
+        list->index_buffer.vk_type = index_type;
+        list->index_buffer.is_dirty = true;
+        list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER;
+        if (VKD3D_EXPECT_FALSE(d3d12_command_list_needs_primitive_restart_update(list)))
+            list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
+        return;
+    }
 
     generation = vkd3d_va_map_generation(&list->device->memory_allocator.va_map);
     if (view && list->index_buffer.view_valid && list->index_buffer.view_generation == generation &&
@@ -19886,8 +20141,120 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(d3d12_comman
     }
 
     /* Native drivers appear to ignore this call. Buffer bindings are kept as-is. */
-    if (!views)
+    if (!views || !view_count)
         return;
+
+    /* amdgpu-wddm fork: when VK_KHR_device_address_commands is active (RADV GFX10/11/12) and
+     * breadcrumbs are off, vkCmdBindVertexBuffers3KHR consumes the raw GPU VA directly without
+     * needing a VkBuffer handle, avoiding the va_map generation atomic, VA cache lookup, and
+     * out-of-line set_vertex_buffers call on hot single-slot binds. */
+    if (VKD3D_EXPECT_TRUE(d3d12_device_binds_buffers_by_address(list->device) &&
+            d3d12_command_list_buffer_view_keys_usable()))
+    {
+        const VkBuffer direct_sentinel = (VkBuffer)(uintptr_t)1;
+
+        if (VKD3D_EXPECT_TRUE(view_count == 1))
+        {
+            VkBuffer buffer;
+            VkDeviceSize offset, size;
+            uint32_t stride, slot_bit;
+            bool stride_changed;
+
+            if (VKD3D_EXPECT_TRUE(views[0].BufferLocation != 0))
+            {
+                buffer = direct_sentinel;
+                offset = views[0].BufferLocation;
+                size = views[0].SizeInBytes;
+                stride = views[0].StrideInBytes;
+            }
+            else
+            {
+                buffer = VK_NULL_HANDLE;
+                offset = 0;
+                size = 0;
+                stride = VKD3D_NULL_BUFFER_SIZE;
+            }
+
+            if (dyn_state->vertex_buffers[start_slot] == buffer &&
+                    dyn_state->vertex_buffer_vas[start_slot] == 0 &&
+                    dyn_state->vertex_offsets[start_slot] == offset &&
+                    dyn_state->vertex_sizes[start_slot] == size &&
+                    dyn_state->vertex_strides[start_slot] == stride)
+                return;
+
+            stride_changed = dyn_state->vertex_strides[start_slot] != stride;
+            slot_bit = 1u << start_slot;
+            dyn_state->vertex_buffers[start_slot] = buffer;
+            dyn_state->vertex_buffer_vas[start_slot] = 0;
+            dyn_state->vertex_offsets[start_slot] = offset;
+            dyn_state->vertex_sizes[start_slot] = size;
+            dyn_state->vertex_strides[start_slot] = stride;
+            dyn_state->vertex_view_mask &= ~slot_bit;
+            dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+            dyn_state->dirty_vbos |= slot_bit;
+            dyn_state->bound_vbos_mask |= slot_bit;
+            if (VKD3D_EXPECT_FALSE(stride_changed &&
+                    !(dyn_state->active_flags & VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE)))
+                d3d12_command_list_invalidate_current_pipeline_fast(list);
+            return;
+        }
+        else
+        {
+            uint32_t vbo_invalidate_mask = 0;
+            bool invalidate = false;
+
+            for (i = 0; i < view_count; ++i)
+            {
+                unsigned int slot = start_slot + i;
+                uint32_t slot_bit = 1u << slot;
+                VkBuffer buffer;
+                VkDeviceSize offset, size;
+                uint32_t stride;
+
+                if (VKD3D_EXPECT_TRUE(views[i].BufferLocation != 0))
+                {
+                    buffer = direct_sentinel;
+                    offset = views[i].BufferLocation;
+                    size = views[i].SizeInBytes;
+                    stride = views[i].StrideInBytes;
+                }
+                else
+                {
+                    buffer = VK_NULL_HANDLE;
+                    offset = 0;
+                    size = 0;
+                    stride = VKD3D_NULL_BUFFER_SIZE;
+                }
+
+                if (dyn_state->vertex_buffers[slot] == buffer &&
+                        dyn_state->vertex_buffer_vas[slot] == 0 &&
+                        dyn_state->vertex_offsets[slot] == offset &&
+                        dyn_state->vertex_sizes[slot] == size &&
+                        dyn_state->vertex_strides[slot] == stride)
+                    continue;
+
+                invalidate |= dyn_state->vertex_strides[slot] != stride;
+                dyn_state->vertex_buffers[slot] = buffer;
+                dyn_state->vertex_buffer_vas[slot] = 0;
+                dyn_state->vertex_offsets[slot] = offset;
+                dyn_state->vertex_sizes[slot] = size;
+                dyn_state->vertex_strides[slot] = stride;
+                dyn_state->vertex_view_mask &= ~slot_bit;
+                vbo_invalidate_mask |= slot_bit;
+            }
+
+            if (!vbo_invalidate_mask)
+                return;
+
+            dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+            dyn_state->dirty_vbos |= vbo_invalidate_mask;
+            dyn_state->bound_vbos_mask |= vbo_invalidate_mask;
+            if (VKD3D_EXPECT_FALSE(invalidate &&
+                    !(dyn_state->active_flags & VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE)))
+                d3d12_command_list_invalidate_current_pipeline_fast(list);
+            return;
+        }
+    }
 
     /* amdgpu-wddm fork: every slot set again to the view it holds, under the generation it was resolved in, is the
      * call d3d12_command_list_set_vertex_buffers would skip slot by slot (draw-path2). */

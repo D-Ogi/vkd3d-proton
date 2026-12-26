@@ -50,6 +50,8 @@ static struct
     unsigned int draw_mesh_calls;
     unsigned int dispatch_calls;
     unsigned int bind_ib2_calls;
+    unsigned int bind_ib3_calls;
+    VkBindIndexBuffer3InfoKHR last_ib3_info;
     unsigned int bind_vb2_calls;
     unsigned int bind_vb3_calls;
     uint32_t last_vb3_first;
@@ -98,6 +100,8 @@ static void mock_reset_counters(void)
     g_mock.draw_mesh_calls = 0;
     g_mock.dispatch_calls = 0;
     g_mock.bind_ib2_calls = 0;
+    g_mock.bind_ib3_calls = 0;
+    memset(&g_mock.last_ib3_info, 0, sizeof(g_mock.last_ib3_info));
     g_mock.bind_vb2_calls = 0;
     g_mock.bind_vb3_calls = 0;
     g_mock.last_vb3_first = 0;
@@ -267,6 +271,15 @@ static void VKAPI_CALL mock_vkCmdBindIndexBuffer2KHR(VkCommandBuffer cmd,
     (void)cmd; (void)offset; (void)size; (void)indexType;
     g_mock.bind_ib2_calls++;
     g_mock.last_bound_ib = buffer;
+}
+
+static void VKAPI_CALL mock_vkCmdBindIndexBuffer3KHR(VkCommandBuffer cmd,
+        const VkBindIndexBuffer3InfoKHR *pInfo)
+{
+    (void)cmd;
+    g_mock.bind_ib3_calls++;
+    if (pInfo)
+        g_mock.last_ib3_info = *pInfo;
 }
 
 static void VKAPI_CALL mock_vkCmdBindVertexBuffers2(VkCommandBuffer cmd,
@@ -472,6 +485,7 @@ static struct d3d12_device *create_test_device(enum rs_test_binding_model model)
     device->vk_procs.vkCmdBeginConditionalRenderingEXT = mock_vkCmdBeginConditionalRenderingEXT;
     device->vk_procs.vkCmdEndConditionalRenderingEXT = mock_vkCmdEndConditionalRenderingEXT;
     device->vk_procs.vkCmdBindIndexBuffer2KHR = mock_vkCmdBindIndexBuffer2KHR;
+    device->vk_procs.vkCmdBindIndexBuffer3KHR = mock_vkCmdBindIndexBuffer3KHR;
     device->vk_procs.vkCmdBindVertexBuffers2 = mock_vkCmdBindVertexBuffers2;
     device->vk_procs.vkCmdBindVertexBuffers3KHR = mock_vkCmdBindVertexBuffers3KHR;
     device->vk_procs.vkCmdSetPrimitiveRestartEnable = mock_vkCmdSetPrimitiveRestartEnable;
@@ -3095,6 +3109,274 @@ out_1m:
     destroy_test_device(device);
 }
 
+static void test_fast_path_1n_copy_pure_heap_and_direct_va(void)
+{
+    struct d3d12_device *device;
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list;
+    d3d12_command_list_iface *iface;
+    struct d3d12_root_signature *rs_a = NULL, *rs_b = NULL;
+    struct d3d12_pipeline_state pso;
+    D3D12_ROOT_SIGNATURE_DESC1 desc_a, desc_b;
+    D3D12_ROOT_PARAMETER1 params_a[3], params_b[3];
+    D3D12_DESCRIPTOR_RANGE1 range_a, range_b;
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f };
+    D3D12_RECT sc = { 0, 0, 1280, 720 };
+    D3D12_INDEX_BUFFER_VIEW ibv;
+    D3D12_VERTEX_BUFFER_VIEW vbv[2];
+    _Alignas(64) uint8_t src_region[2048];
+    _Alignas(64) uint8_t dst_region[2048];
+    vkd3d_cpu_descriptor_va_t src_cpu_va, dst_gpu_va, dst_cpu_va;
+    unsigned int i;
+    HRESULT hr;
+
+    /* 1. Embedded planar 32B/64B/96B descriptor copy: GPU-dest branchless NT path vs CPU-dest cached+metadata path. */
+    for (i = 0; i < sizeof(src_region); ++i)
+        src_region[i] = (uint8_t)(0x21u + i);
+
+    /* log2_offset = 10 -> metadata sits at payload + 1024 B. */
+    src_cpu_va = (vkd3d_cpu_descriptor_va_t)(uintptr_t)src_region | 10u;
+    dst_gpu_va = (vkd3d_cpu_descriptor_va_t)(uintptr_t)dst_region;
+    dst_cpu_va = (vkd3d_cpu_descriptor_va_t)(uintptr_t)dst_region | 10u;
+
+    /* GPU-dest count == 1 (32B), count == 2 (64B), count == 3 (96B): copies payload only, sets TLS NT flag. */
+    memset(dst_region, 0x77u, sizeof(dst_region));
+    vkd3d_tls_has_non_temporal_writes = false;
+    d3d12_desc_copy_embedded_resource_single_32(dst_gpu_va, src_cpu_va);
+    vkd3d_flush_non_temporal_writes();
+    CHECK(memcmp(dst_region, src_region, 32) == 0 && dst_region[32] == 0x77u && dst_region[1024] == 0x77u,
+            "1N embedded single_32 GPU-dest copy mismatch");
+
+    memset(dst_region, 0x77u, sizeof(dst_region));
+    vkd3d_tls_has_non_temporal_writes = false;
+    d3d12_desc_copy_embedded_resource_pair_64(dst_gpu_va, src_cpu_va);
+    CHECK(vkd3d_tls_has_non_temporal_writes, "1N embedded pair_64 GPU-dest must note NT write");
+    vkd3d_flush_non_temporal_writes();
+    CHECK(memcmp(dst_region, src_region, 64) == 0 && dst_region[64] == 0x77u && dst_region[1024] == 0x77u,
+            "1N embedded pair_64 GPU-dest copy mismatch");
+
+    memset(dst_region, 0x77u, sizeof(dst_region));
+    d3d12_desc_copy_embedded_resource(dst_gpu_va, src_cpu_va, 96);
+    vkd3d_flush_non_temporal_writes();
+    CHECK(memcmp(dst_region, src_region, 96) == 0 && dst_region[96] == 0x77u && dst_region[1024] == 0x77u,
+            "1N embedded general 96B GPU-dest copy mismatch");
+
+    /* CPU-dest count == 1, 2, 3: must copy both payload and metadata (+1024). */
+    memset(dst_region, 0x55u, sizeof(dst_region));
+    d3d12_desc_copy_embedded_resource_single_32(dst_cpu_va, src_cpu_va);
+    CHECK(memcmp(dst_region, src_region, 32) == 0 &&
+            memcmp(dst_region + 1024, src_region + 1024, 32) == 0 &&
+            dst_region[32] == 0x55u && dst_region[1024 + 32] == 0x55u,
+            "1N embedded single_32 CPU-dest payload+metadata mismatch");
+
+    memset(dst_region, 0x55u, sizeof(dst_region));
+    d3d12_desc_copy_embedded_resource_pair_64(dst_cpu_va, src_cpu_va);
+    CHECK(memcmp(dst_region, src_region, 64) == 0 &&
+            memcmp(dst_region + 1024, src_region + 1024, 64) == 0 &&
+            dst_region[64] == 0x55u && dst_region[1024 + 64] == 0x55u,
+            "1N embedded pair_64 CPU-dest payload+metadata mismatch");
+
+    memset(dst_region, 0x55u, sizeof(dst_region));
+    d3d12_desc_copy_embedded_resource(dst_cpu_va, src_cpu_va, 96);
+    CHECK(memcmp(dst_region, src_region, 96) == 0 &&
+            memcmp(dst_region + 1024, src_region + 1024, 96) == 0 &&
+            dst_region[96] == 0x55u && dst_region[1024 + 96] == 0x55u,
+            "1N embedded 96B CPU-dest payload+metadata mismatch");
+
+    /* 2. pure_heap_push root-setter slimming + cross-root-signature lazy scatter + direct-VA VB/IB. */
+    mock_reset_all();
+    device = create_test_device(RS_TEST_DESCRIPTOR_HEAP);
+    CHECK(device != NULL, "1N create_test_device failed");
+    if (!device)
+        return;
+
+    device->device_info.device_address_commands_features.deviceAddressCommands = VK_TRUE;
+
+    memset(&desc_a, 0, sizeof(desc_a));
+    memset(params_a, 0, sizeof(params_a));
+    memset(&range_a, 0, sizeof(range_a));
+    params_a[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params_a[0].Constants.ShaderRegister = 0;
+    params_a[0].Constants.Num32BitValues = 2;
+    params_a[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params_a[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params_a[1].Descriptor.ShaderRegister = 1;
+    params_a[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    range_a.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range_a.NumDescriptors = 4;
+    range_a.BaseShaderRegister = 0;
+    params_a[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params_a[2].DescriptorTable.NumDescriptorRanges = 1;
+    params_a[2].DescriptorTable.pDescriptorRanges = &range_a;
+    params_a[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    desc_a.NumParameters = 3;
+    desc_a.pParameters = params_a;
+
+    hr = rs_test_create_root_signature(device, &desc_a, &rs_a);
+    CHECK(SUCCEEDED(hr) && rs_a && rs_a->pure_heap_push, "1N rs_a must be pure_heap_push");
+
+    /* Second root signature with same param indices 1 (CBV) and 2 (table), extra constants at 0. */
+    memset(&desc_b, 0, sizeof(desc_b));
+    memset(params_b, 0, sizeof(params_b));
+    memset(&range_b, 0, sizeof(range_b));
+    params_b[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params_b[0].Constants.ShaderRegister = 0;
+    params_b[0].Constants.Num32BitValues = 4;
+    params_b[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    params_b[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params_b[1].Descriptor.ShaderRegister = 1;
+    params_b[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    range_b.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range_b.NumDescriptors = 8;
+    range_b.BaseShaderRegister = 0;
+    params_b[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params_b[2].DescriptorTable.NumDescriptorRanges = 1;
+    params_b[2].DescriptorTable.pDescriptorRanges = &range_b;
+    params_b[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    desc_b.NumParameters = 3;
+    desc_b.pParameters = params_b;
+
+    hr = rs_test_create_root_signature(device, &desc_b, &rs_b);
+    CHECK(SUCCEEDED(hr) && rs_b && rs_b->pure_heap_push, "1N rs_b must be pure_heap_push");
+    if (!rs_a || !rs_b)
+        goto out_1n;
+
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+    init_graphics_pso(&pso, device, (VkPipeline)(uintptr_t)0xe01u);
+    pso.graphics.pipeline_dynamic_states |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+    pso.graphics.vertex_buffer_mask = 0x1u;
+    pso.graphics.vertex_buffer_stride_align_mask[0] = 3u;
+
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs_a->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc);
+
+    /* Setting raw-VA CBV + table under pure_heap_push must skip shadow arrays and dirty_flags bit. */
+    list->graphics_bindings.dirty_flags = 0;
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 1, 0x33001000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 2, make_embedded_table_handle(device, 42));
+    CHECK(list->graphics_bindings.root_descriptors[1].info.va == 0 &&
+            vkd3d_root_parameter_mask_is_empty(&list->graphics_bindings.root_descriptor_active_mask) &&
+            list->graphics_bindings.descriptor_tables[2] == 0 &&
+            !list->graphics_bindings.descriptor_tables_shadow_dirty,
+            "1N pure_heap_push root setters must avoid shadow arrays");
+#ifndef VKD3D_ENABLE_BREADCRUMBS
+    CHECK((list->graphics_bindings.dirty_flags & VKD3D_PIPELINE_DIRTY_DESCRIPTOR_TABLE_OFFSETS) == 0,
+            "1N pure_heap_push table setter must skip DIRTY_DESCRIPTOR_TABLE_OFFSETS in release");
+#endif
+    /* H1 regression (Work Graphs DispatchGraph): fetch_root_parameter_data must read live
+     * pure_heap_push CBV VA and descriptor table offset even while shadow arrays remain zero. */
+    {
+        union vkd3d_root_parameter_data fetched;
+        memset(&fetched, 0, sizeof(fetched));
+        d3d12_command_list_fetch_root_parameter_data(list, &list->graphics_bindings, &fetched);
+        CHECK(fetched.root_descriptor_vas[0] == 0x33001000ull &&
+                fetched.root_constants[rs_a->descriptor_table_offset / sizeof(uint32_t)] == 42u,
+                "1N fetch_root_parameter_data must read pure_heap_push values without scattering (va=%#"PRIx64" tbl=%u)",
+                fetched.root_descriptor_vas[0],
+                fetched.root_constants[rs_a->descriptor_table_offset / sizeof(uint32_t)]);
+    }
+
+    /* Direct-VA IB and 1-slot VB NOT in va_map must bind directly via vkCmdBind*3KHR! */
+    ibv.BufferLocation = 0x77000000ull;
+    ibv.SizeInBytes = 1024;
+    ibv.Format = DXGI_FORMAT_R32_UINT;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+
+    vbv[0].BufferLocation = 0x78000000ull;
+    vbv[0].SizeInBytes = 2048;
+    vbv[0].StrideInBytes = 32;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, vbv);
+
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.bind_ib3_calls == 1 &&
+            g_mock.last_ib3_info.addressRange.address == 0x77000000ull &&
+            g_mock.last_ib3_info.addressRange.size == 1024 &&
+            g_mock.last_ib3_info.indexType == VK_INDEX_TYPE_UINT32,
+            "1N direct-VA IB bind failed (calls=%u addr=%#"PRIx64")",
+            g_mock.bind_ib3_calls, g_mock.last_ib3_info.addressRange.address);
+    CHECK(g_mock.bind_vb3_calls == 1 && g_mock.last_vb3_first == 0 && g_mock.last_vb3_count == 1 &&
+            g_mock.last_vb3_infos[0].addressRange.address == 0x78000000ull &&
+            g_mock.last_vb3_infos[0].addressRange.size == 2048 &&
+            g_mock.last_vb3_infos[0].addressRange.stride == 32,
+            "1N direct-VA 1-slot VB bind failed (calls=%u addr=%#"PRIx64")",
+            g_mock.bind_vb3_calls, g_mock.last_vb3_infos[0].addressRange.address);
+    CHECK(read_u64(g_mock.gpu_push_data, (uint32_t)rs_a->param_dword_offset[1] * 4u) == 0x33001000ull &&
+            read_u32(g_mock.gpu_push_data, (uint32_t)rs_a->param_dword_offset[2] * 4u) == 42u,
+            "1N pure_heap_push draw push data mismatch");
+
+    /* Repeat identical IB, VB, CBV, and table -> 0 rebinds and 0 push_data calls. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, vbv);
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 1, 0x33001000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 2, make_embedded_table_handle(device, 42));
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.bind_ib3_calls == 0 && g_mock.bind_vb3_calls == 0 && g_mock.push_data_calls == 0,
+            "1N repeated direct-VA/root binds must be no-ops (ib=%u vb=%u push=%u)",
+            g_mock.bind_ib3_calls, g_mock.bind_vb3_calls, g_mock.push_data_calls);
+
+    /* Switching root signatures must lazily scatter pure_heap_push values and inherit them into rs_b. */
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs_b->ID3D12RootSignature_iface);
+    CHECK(list->graphics_bindings.root_descriptors[1].info.va == 0x33001000ull &&
+            list->graphics_bindings.descriptor_tables[2] == 42u &&
+            list->graphics_bindings.descriptor_tables_shadow_dirty,
+            "1N SetRootSignature must lazily scatter pure_heap_push root descriptors & tables");
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(read_u64(g_mock.gpu_push_data, (uint32_t)rs_b->param_dword_offset[1] * 4u) == 0x33001000ull &&
+            read_u32(g_mock.gpu_push_data, (uint32_t)rs_b->param_dword_offset[2] * 4u) == 42u,
+            "1N rs_b must inherit scattered CBV VA and table offset cleanly");
+
+    /* Single-bit update_vertex_buffers alignment clamp + NULL VB/IB direct-VA unbind. */
+    vbv[0].BufferLocation = 0x78000002ull;
+    vbv[0].StrideInBytes = 33;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, vbv);
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.bind_vb3_calls == 1 &&
+            g_mock.last_vb3_infos[0].addressRange.address == 0x78000000ull &&
+            g_mock.last_vb3_infos[0].addressRange.stride == 36,
+            "1N single-bit update_vertex_buffers alignment clamp mismatch (addr=%#"PRIx64" stride=%"PRIu64")",
+            g_mock.last_vb3_infos[0].addressRange.address, g_mock.last_vb3_infos[0].addressRange.stride);
+
+    ibv.BufferLocation = 0;
+    ibv.SizeInBytes = 0;
+    vbv[0].BufferLocation = 0;
+    vbv[0].SizeInBytes = 0;
+    vbv[0].StrideInBytes = 0;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, vbv);
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.bind_ib3_calls == 1 && g_mock.last_ib3_info.addressRange.address == 0 &&
+            g_mock.bind_vb3_calls == 1 && g_mock.last_vb3_infos[0].addressRange.address == 0,
+            "1N direct-VA NULL IB/VB unbind failed");
+
+    /* Reset must clear scattered shadows and shadow_dirty flag cleanly. */
+    hr = ID3D12GraphicsCommandList10_Close(iface);
+    CHECK(SUCCEEDED(hr), "1N Close failed: %#x", (unsigned int)hr);
+    hr = ID3D12GraphicsCommandList10_Reset(iface, &alloc->ID3D12CommandAllocator_iface, NULL);
+    CHECK(SUCCEEDED(hr), "1N Reset failed: %#x", (unsigned int)hr);
+    CHECK(list->graphics_bindings.root_descriptors[1].info.va == 0 &&
+            list->graphics_bindings.descriptor_tables[2] == 0 &&
+            !list->graphics_bindings.descriptor_tables_shadow_dirty,
+            "1N Reset must clear scattered root_descriptors and descriptor_tables");
+
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+out_1n:
+    if (rs_a)
+        rs_test_release_root_signature(rs_a);
+    if (rs_b)
+        rs_test_release_root_signature(rs_b);
+    destroy_test_device(device);
+}
+
 int main(void)
 {
     test_concert_coalesced_fast_draw();
@@ -3107,6 +3389,7 @@ int main(void)
     test_fast_path_1j_copy_utils_and_vbo_addr1();
     test_fast_path_1l_dynamic_churn_topology_and_dispatch();
     test_fast_path_1m_stencil_root_va_and_vb_cache();
+    test_fast_path_1n_copy_pure_heap_and_direct_va();
 
     if (failures)
     {

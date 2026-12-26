@@ -1900,52 +1900,52 @@ static inline void vkd3d_flush_non_temporal_writes(void)
     }
 }
 
+VKD3D_NOINLINE void d3d12_desc_copy_embedded_resource_slow(vkd3d_cpu_descriptor_va_t dst_va,
+        vkd3d_cpu_descriptor_va_t src_va, size_t size);
+
 static inline void d3d12_desc_copy_embedded_resource(vkd3d_cpu_descriptor_va_t dst_va,
         vkd3d_cpu_descriptor_va_t src_va, size_t size)
 {
-    struct d3d12_desc_split_embedded dst, src;
-
-    dst = d3d12_desc_decode_embedded_resource_va(dst_va);
-    src = d3d12_desc_decode_embedded_resource_va(src_va);
-
-    /* Copy metadata if we're doing CPU -> CPU descriptor copy.
-     * Copying from GPU descriptor heap is not allowed. */
-    if (VKD3D_EXPECT_TRUE(dst.metadata == NULL))
+    /* Fast GPU-visible destination path: bits [4:0] == 0 means 32B-aligned descriptor buffer
+     * with no planar metadata, and clearing bits [4:0] on src_va yields the 32B-aligned payload
+     * pointer for every CPU or GPU source handle without decoding metadata. */
+    if (VKD3D_EXPECT_TRUE((dst_va & VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK) == 0))
     {
-        /* If we don't have metadata it means we're writing to a descriptor buffer,
-         * prefer NT writes. */
-        vkd3d_memcpy_aligned_non_temporal(dst.payload, src.payload, size);
+        const void *src_payload = (const void *)(src_va & ~(uintptr_t)VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK);
+        vkd3d_memcpy_aligned_non_temporal((void *)dst_va, src_payload, size);
         vkd3d_note_non_temporal_write();
+        return;
     }
-    else
-    {
-        vkd3d_memcpy_aligned_cached(dst.payload, src.payload, size);
-        vkd3d_memcpy_aligned_cached(dst.metadata, src.metadata, size);
-    }
+
+    d3d12_desc_copy_embedded_resource_slow(dst_va, src_va, size);
 }
 
 static inline void d3d12_desc_copy_embedded_resource_single_32(vkd3d_cpu_descriptor_va_t dst_va,
         vkd3d_cpu_descriptor_va_t src_va)
 {
-    struct d3d12_desc_split_embedded dst, src;
-
-    dst = d3d12_desc_decode_embedded_resource_va(dst_va);
-    src = d3d12_desc_decode_embedded_resource_va(src_va);
-
-    /* Copy metadata if we're doing CPU -> CPU descriptor copy.
-     * Copying from GPU descriptor heap is not allowed. */
-    if (VKD3D_EXPECT_TRUE(dst.metadata == NULL))
+    if (VKD3D_EXPECT_TRUE((dst_va & VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK) == 0))
     {
-        /* If we don't have metadata it means we're writing to a descriptor buffer,
-         * prefer NT writes. */
-        vkd3d_memcpy_aligned_32_non_temporal(dst.payload, src.payload);
+        const void *src_payload = (const void *)(src_va & ~(uintptr_t)VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK);
+        vkd3d_memcpy_aligned_32_non_temporal((void *)dst_va, src_payload);
         vkd3d_note_non_temporal_write();
+        return;
     }
-    else
+
+    d3d12_desc_copy_embedded_resource_slow(dst_va, src_va, 32);
+}
+
+static inline void d3d12_desc_copy_embedded_resource_pair_64(vkd3d_cpu_descriptor_va_t dst_va,
+        vkd3d_cpu_descriptor_va_t src_va)
+{
+    if (VKD3D_EXPECT_TRUE((dst_va & VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK) == 0))
     {
-        vkd3d_memcpy_aligned_32_cached(dst.payload, src.payload);
-        vkd3d_memcpy_aligned_32_cached(dst.metadata, src.metadata);
+        const void *src_payload = (const void *)(src_va & ~(uintptr_t)VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK);
+        vkd3d_memcpy_aligned_64_non_temporal((void *)dst_va, src_payload);
+        vkd3d_note_non_temporal_write();
+        return;
     }
+
+    d3d12_desc_copy_embedded_resource_slow(dst_va, src_va, 64);
 }
 
 static inline struct d3d12_desc_split d3d12_desc_decode_va(vkd3d_cpu_descriptor_va_t va)
@@ -3487,6 +3487,7 @@ struct vkd3d_pipeline_bindings
     uint32_t push_data_dirty_min;
     uint32_t push_data_dirty_max;
     uint32_t root_argument_high_water;
+    bool descriptor_tables_shadow_dirty;
     struct vkd3d_root_parameter_mask descriptor_table_written_mask;
     struct vkd3d_root_parameter_mask root_descriptor_active_mask;
     struct vkd3d_root_parameter_mask root_descriptor_raw_va_valid_mask;
