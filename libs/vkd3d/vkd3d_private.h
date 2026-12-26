@@ -334,8 +334,10 @@ struct vkd3d_fence_worker
     uint32_t enqueued_fence_count;
     /* Lock-free mirror of enqueued_fence_count for inline retirement idle-queue skips. */
     uint32_t enqueued_fence_count_atomic;
+    /* Power-of-2 circular ring buffer head and capacity (in elements). */
+    uint32_t enqueued_fences_head;
+    uint32_t enqueued_fences_cap;
     struct vkd3d_waiting_fence *enqueued_fences;
-    size_t enqueued_fences_size;
 
     struct d3d12_device *device;
     struct d3d12_command_queue *queue;
@@ -2667,6 +2669,7 @@ struct d3d12_graphics_pipeline_state
      * avoid touching cold stages[]/code[] and looping vertex_buffer_stride_align_mask[]. */
     uint32_t fragment_meta_flags;
     uint32_t vertex_buffer_align_mask_or;
+    bool fast_bind_eligible;
 };
 
 static inline bool d3d12_graphics_pipeline_is_vs_patch_stream_output(
@@ -3487,6 +3490,7 @@ struct vkd3d_pipeline_bindings
     uint32_t push_data_dirty_min;
     uint32_t push_data_dirty_max;
     uint32_t root_argument_high_water;
+    bool pure_heap_push;
     bool descriptor_tables_shadow_dirty;
     struct vkd3d_root_parameter_mask descriptor_table_written_mask;
     struct vkd3d_root_parameter_mask root_descriptor_active_mask;
@@ -3539,6 +3543,9 @@ struct vkd3d_dynamic_state
     uint32_t dirty_flags; /* vkd3d_dynamic_state_flags */
     uint32_t dirty_vbos;
     uint32_t bound_vbos_mask;
+    /* amdgpu-wddm fork: bit i is set iff (vertex_offsets[i] & 3u) != 0, allowing O(1) skip
+     * of d3d12_command_list_check_vbo_alignment() when all bound VBO offsets are 4-byte aligned. */
+    uint32_t unaligned_vbo_offsets_mask;
 
     uint32_t viewport_count;
     uint32_t scissor_count;
@@ -4028,6 +4035,16 @@ struct d3d12_command_list_clear_uav_tracking
 
 struct d3d12_command_list_sequence
 {
+    /* Emit normal commands here (kept at head of struct for hot draw L1 locality). */
+    VkCommandBuffer vk_command_buffer;
+    /* Number of draws, dispatches, copies etc. Used to fuse barrier-only
+     * command buffers for staggered submissions. */
+    uint32_t estimated_cost;
+    unsigned int iteration_count;
+    unsigned int active_non_inline_running_queries;
+    bool observes_indirect_argument_barrier;
+    bool has_post_indirect_barrier_work;
+
     /* A command list can be split into multiple sequences of
      * init -> command -> init -> command.
      * This facilitates batching.
@@ -4035,19 +4052,9 @@ struct d3d12_command_list_sequence
      * This allows us to hoist predication CS streams nicely even in cases
      * where INDIRECT_ARGUMENT barriers appear in the stream. */
     struct d3d12_command_list_iteration iterations[VKD3D_MAX_COMMAND_LIST_SEQUENCES];
-    unsigned int iteration_count;
-    unsigned int active_non_inline_running_queries;
-    bool observes_indirect_argument_barrier;
-    bool has_post_indirect_barrier_work;
 
     struct d3d12_command_list_clear_uav_tracking clear_uav;
 
-    /* Number of draws, dispatches, copies etc. Used to fuse barrier-only
-     * command buffers for staggered submissions. */
-    uint32_t estimated_cost;
-
-    /* Emit normal commands here. */
-    VkCommandBuffer vk_command_buffer;
     /* For query commands which should be thrown to the start of ID3D12CommandList.
      * These commands can be hoisted to start of ExecuteCommandList if there are no hazards. */
     VkCommandBuffer vk_query_reset_commands;
@@ -4249,34 +4256,67 @@ struct vkd3d_dgc_batch
 
 struct d3d12_command_list
 {
+    /* amdgpu-wddm fork: pack the hottest draw-path scalars and pointers into the front
+     * cache lines instead of scattering them across >11 KB of cold render-pass/debug state. */
     d3d12_command_list_iface ID3D12GraphicsCommandList_iface;
     d3d12_command_list_vkd3d_ext_iface ID3D12GraphicsCommandListExt_iface;
     LONG refcount;
-
-    D3D12_COMMAND_LIST_TYPE type;
-    VkQueueFlags vk_queue_flags;
-
+    uint32_t fast_draw_blockers;
+    enum vkd3d_pipeline_type active_pipeline_type;
+    bool inline_queues;
     bool is_recording;
     bool is_valid;
     /* amdgpu-wddm fork: a recording ran out of memory. Close then returns E_OUTOFMEMORY. */
     bool is_out_of_memory;
+    struct d3d12_device *device;
+    const struct vkd3d_vk_device_procs *vk_procs;
+    struct d3d12_pipeline_state *state;
+
+    /* This is VK_NULL_HANDLE when we are no longer sure which pipeline to bind,
+     * if this is NULL, we might need to lookup a pipeline key in order to bind the correct pipeline. */
+    VkPipeline current_pipeline;
+
+    /* This is the actual pipeline which is bound to the pipeline. This lets us elide
+     * possible calls to vkCmdBindPipeline and avoids invalidating dynamic state. */
+    VkPipeline command_buffer_pipeline;
+
+    struct d3d12_command_allocator *allocator;
+    struct d3d12_command_allocator *submit_allocator;
+
+    D3D12_COMMAND_LIST_TYPE type;
+    VkQueueFlags vk_queue_flags;
+    uint32_t current_meta_flags;
+    uint32_t dsv_plane_optimal_mask;
+    VkImageLayout dsv_layout;
+    unsigned int xfb_buffer_count;
     bool debug_capture;
     bool has_replaced_shaders;
     /* amdgpu-wddm fork: lazy reset tracking and single-mask fast-draw blocker latch. */
     bool compute_bindings_touched;
     bool so_buffers_touched;
     uint8_t rtv_dirty_count;
-    uint32_t fast_draw_blockers;
+    bool is_inside_render_pass;
+    D3D12_RENDER_PASS_FLAGS render_pass_flags;
+    unsigned int fb_width;
+    unsigned int fb_height;
+    unsigned int fb_layer_count;
 
     struct vkd3d_index_buffer index_buffer;
     /* amdgpu-wddm fork: generation-validated MRU VA-range cache adjacent to index_buffer. */
     struct vkd3d_va_range_cache_entry ib_va_cache;
-    struct vkd3d_dgc_batch dgc_batch;
+
+    struct vkd3d_pipeline_bindings graphics_bindings;
+    struct vkd3d_dynamic_state dynamic_state;
+    /* amdgpu-wddm fork: 4-entry generation-validated MRU VA-range cache adjacent to dynamic_state. */
+    struct vkd3d_va_range_cache_entry vb_va_cache[4];
 
     struct d3d12_command_list_sequence cmd;
+    struct vkd3d_pipeline_bindings compute_bindings;
+    union vkd3d_descriptor_heap_state descriptor_heap;
+    struct vkd3d_rendering_info rendering_info;
 
-    bool is_inside_render_pass;
-    D3D12_RENDER_PASS_FLAGS render_pass_flags;
+    struct vkd3d_dgc_batch dgc_batch;
+
     struct d3d12_rtv_desc rtvs[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
     struct d3d12_rtv_desc dsv;
 
@@ -4294,14 +4334,6 @@ struct d3d12_command_list
     size_t rtv_resolve_region_size;
     size_t rtv_resolve_region_count;
 
-    uint32_t dsv_plane_optimal_mask;
-    VkImageLayout dsv_layout;
-    unsigned int fb_width;
-    unsigned int fb_height;
-    unsigned int fb_layer_count;
-
-    unsigned int xfb_buffer_count;
-
     struct vkd3d_predication_state
     {
         VkDeviceAddress va;
@@ -4312,33 +4344,9 @@ struct d3d12_command_list
         bool current_enabled;
     } predication;
 
-    /* This is VK_NULL_HANDLE when we are no longer sure which pipeline to bind,
-     * if this is NULL, we might need to lookup a pipeline key in order to bind the correct pipeline. */
-    VkPipeline current_pipeline;
-
-    /* This is the actual pipeline which is bound to the pipeline. This lets us elide
-     * possible calls to vkCmdBindPipeline and avoids invalidating dynamic state. */
-    VkPipeline command_buffer_pipeline;
-
-    struct vkd3d_rendering_info rendering_info;
-    struct vkd3d_dynamic_state dynamic_state;
-    /* amdgpu-wddm fork: 4-entry generation-validated MRU VA-range cache adjacent to dynamic_state. */
-    struct vkd3d_va_range_cache_entry vb_va_cache[4];
-    struct vkd3d_pipeline_bindings graphics_bindings;
-    struct vkd3d_pipeline_bindings compute_bindings;
-    enum vkd3d_pipeline_type active_pipeline_type;
-
-    union vkd3d_descriptor_heap_state descriptor_heap;
-
-    struct d3d12_pipeline_state *state;
     struct d3d12_rt_state_object *rt_state;
     D3D12_SET_WORK_GRAPH_DESC wg_state;
     const struct d3d12_rt_state_object_variant *rt_state_variant;
-    uint32_t current_meta_flags;
-
-    struct d3d12_command_allocator *allocator;
-    struct d3d12_command_allocator *submit_allocator;
-    struct d3d12_device *device;
 
     VkBuffer so_buffers[D3D12_SO_BUFFER_SLOT_COUNT];
     VkDeviceSize so_buffer_offsets[D3D12_SO_BUFFER_SLOT_COUNT];

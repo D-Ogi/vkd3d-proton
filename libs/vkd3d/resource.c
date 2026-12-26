@@ -6943,10 +6943,35 @@ static void d3d12_descriptor_heap_write_null_descriptor_template(vkd3d_cpu_descr
                     VKD3D_DESCRIPTOR_QA_TYPE_RT_ACCELERATION_STRUCTURE_BIT, vkd3d_null_cookie());
 }
 
+/* amdgpu-wddm fork: write a 32B-aligned stack descriptor payload into a shader-visible
+ * GPU descriptor heap with non-temporal stores (avoiding RFO cache pollution on WC BAR),
+ * falling back to cached memcpy for CPU heaps or non-32/64B descriptor sizes. */
+static inline void vkd3d_write_heap_descriptor_payload(vkd3d_cpu_descriptor_va_t desc_va,
+        void *dst_payload, const void *stack_payload, size_t size)
+{
+    if (VKD3D_EXPECT_TRUE((desc_va & VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK) == 0))
+    {
+        if (size == 32)
+        {
+            vkd3d_memcpy_aligned_32_non_temporal(dst_payload, stack_payload);
+            vkd3d_note_non_temporal_write();
+            return;
+        }
+        if (size == 64)
+        {
+            vkd3d_memcpy_aligned_64_non_temporal(dst_payload, stack_payload);
+            vkd3d_note_non_temporal_write();
+            return;
+        }
+    }
+
+    memcpy(dst_payload, stack_payload, size);
+}
+
 void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
         struct d3d12_device *device, const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc)
 {
-    DECLSPEC_ALIGN(8) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
+    DECLSPEC_ALIGN(32) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     VkResourceDescriptorInfoEXT desc_info;
     struct d3d12_desc_split_embedded d;
@@ -6983,7 +7008,8 @@ void d3d12_desc_create_cbv_heap(vkd3d_cpu_descriptor_va_t desc_va,
     desc_range.address = stack_payload + device->bindless_state.packed_raw_buffer_offset;
     desc_range.size = device->bindless_state.heap.ubo_size;
     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
-    memcpy(d.payload, stack_payload, device->bindless_state.cbv_srv_uav_size);
+    vkd3d_write_heap_descriptor_payload(desc_va, d.payload, stack_payload,
+            device->bindless_state.cbv_srv_uav_size);
 }
 
 void d3d12_desc_create_cbv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
@@ -7322,14 +7348,15 @@ static void vkd3d_create_buffer_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
 {
     const struct vkd3d_bindless_state *bindless = &device->bindless_state;
-    DECLSPEC_ALIGN(8) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
+    DECLSPEC_ALIGN(32) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct vkd3d_descriptor_metadata_buffer_view view;
     VkTexelBufferDescriptorInfoEXT texel_buffer_info;
-    VkResourceDescriptorInfoEXT desc_info;
+    VkResourceDescriptorInfoEXT desc_infos[2];
+    VkHostAddressRangeEXT desc_ranges[2];
     struct d3d12_desc_split_embedded d;
     VkDeviceAddressRangeEXT ssbo_range;
-    VkHostAddressRangeEXT desc_range;
+    uint32_t write_count = 0;
 
     if (!desc)
     {
@@ -7339,24 +7366,23 @@ static void vkd3d_create_buffer_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
 
     d = d3d12_desc_decode_embedded_resource_va(desc_va);
 
-    memset(&desc_info, 0, sizeof(desc_info));
-    desc_info.sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
-
     memset(stack_payload, 0, bindless->cbv_srv_uav_size);
 
     if (desc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE)
     {
-        desc_info.type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        memset(&desc_infos[0], 0, sizeof(desc_infos[0]));
+        desc_infos[0].sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
+        desc_infos[0].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
         if (desc->RaytracingAccelerationStructure.Location)
         {
             ssbo_range.address = desc->RaytracingAccelerationStructure.Location;
             ssbo_range.size = 0; /* 0 size is allowed by spec. */
-            desc_info.data.pAddressRange = &ssbo_range;
+            desc_infos[0].data.pAddressRange = &ssbo_range;
         }
 
-        desc_range.address = stack_payload + device->bindless_state.packed_raw_buffer_offset;
-        desc_range.size = device->device_info.descriptor_heap_properties.bufferDescriptorSize;
-        VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+        desc_ranges[0].address = stack_payload + device->bindless_state.packed_raw_buffer_offset;
+        desc_ranges[0].size = device->device_info.descriptor_heap_properties.bufferDescriptorSize;
+        VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_infos[0], &desc_ranges[0]));
     }
     else
     {
@@ -7416,7 +7442,11 @@ static void vkd3d_create_buffer_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
 
         if (emit_typed)
         {
-            desc_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            VkResourceDescriptorInfoEXT *info = &desc_infos[write_count];
+
+            memset(info, 0, sizeof(*info));
+            info->sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
+            info->type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
             if (resource)
             {
                 memset(&texel_buffer_info, 0, sizeof(texel_buffer_info));
@@ -7438,32 +7468,35 @@ static void vkd3d_create_buffer_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
                 }
 
                 if (texel_buffer_info.format != VK_FORMAT_UNDEFINED)
-                    desc_info.data.pTexelBuffer = &texel_buffer_info;
+                    info->data.pTexelBuffer = &texel_buffer_info;
             }
 
-            desc_range.address = stack_payload;
-            desc_range.size = device->bindless_state.heap.uniform_texel_buffer_size;
-            VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+            desc_ranges[write_count].address = stack_payload;
+            desc_ranges[write_count].size = device->bindless_state.heap.uniform_texel_buffer_size;
+            ++write_count;
         }
 
         if (emit_raw)
         {
-            desc_info.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            VkResourceDescriptorInfoEXT *info = &desc_infos[write_count];
+
+            memset(info, 0, sizeof(*info));
+            info->sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
+            info->type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             if (resource)
             {
                 ssbo_range.address = view.va;
                 ssbo_range.size = view.range;
-                desc_info.data.pAddressRange = &ssbo_range;
-            }
-            else
-            {
-                desc_info.data.pAddressRange = NULL;
+                info->data.pAddressRange = &ssbo_range;
             }
 
-            desc_range.address = stack_payload + bindless->packed_raw_buffer_offset;
-            desc_range.size = device->device_info.descriptor_heap_properties.bufferDescriptorSize;
-            VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+            desc_ranges[write_count].address = stack_payload + bindless->packed_raw_buffer_offset;
+            desc_ranges[write_count].size = device->device_info.descriptor_heap_properties.bufferDescriptorSize;
+            ++write_count;
         }
+
+        if (write_count)
+            VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, write_count, desc_infos, desc_ranges));
     }
 
     if (bindless->flags & VKD3D_BINDLESS_MUTABLE_EMBEDDED_PACKED_METADATA)
@@ -7473,7 +7506,7 @@ static void vkd3d_create_buffer_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
                 offsetof(struct vkd3d_descriptor_metadata_view, info.buffer.range), &exact_range, sizeof(exact_range));
     }
 
-    memcpy(d.payload, stack_payload, bindless->cbv_srv_uav_size);
+    vkd3d_write_heap_descriptor_payload(desc_va, d.payload, stack_payload, bindless->cbv_srv_uav_size);
 }
 
 static void vkd3d_create_buffer_srv_embedded(vkd3d_cpu_descriptor_va_t desc_va,
@@ -8146,7 +8179,7 @@ static void vkd3d_create_texture_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
         struct d3d12_device *device, struct d3d12_resource *resource,
         const D3D12_SHADER_RESOURCE_VIEW_DESC *desc)
 {
-    DECLSPEC_ALIGN(8) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
+    DECLSPEC_ALIGN(32) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct vkd3d_texture_view_create_info create_info;
     VkResourceDescriptorInfoEXT desc_info;
@@ -8177,7 +8210,8 @@ static void vkd3d_create_texture_srv_heap(vkd3d_cpu_descriptor_va_t desc_va,
     desc_range.address = stack_payload;
     desc_range.size = device->bindless_state.heap.sampled_image_size;
     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
-    memcpy(d.payload, stack_payload, device->bindless_state.cbv_srv_uav_size);
+    vkd3d_write_heap_descriptor_payload(desc_va, d.payload, stack_payload,
+            device->bindless_state.cbv_srv_uav_size);
 }
 
 static void vkd3d_create_texture_srv(vkd3d_cpu_descriptor_va_t desc_va,
@@ -8403,16 +8437,20 @@ static void vkd3d_create_buffer_uav_heap(vkd3d_cpu_descriptor_va_t desc_va, stru
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
 {
     const struct vkd3d_bindless_state *bindless = &device->bindless_state;
-    DECLSPEC_ALIGN(8) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
+    DECLSPEC_ALIGN(32) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkTexelBufferDescriptorInfoEXT counter_texel_buffer_info;
     struct vkd3d_descriptor_metadata_buffer_view view;
     VkTexelBufferDescriptorInfoEXT texel_buffer_info;
-    VkResourceDescriptorInfoEXT desc_info;
+    VkResourceDescriptorInfoEXT desc_infos[3];
+    VkHostAddressRangeEXT desc_ranges[3];
     struct d3d12_desc_split_embedded d;
     VkDeviceAddressRangeEXT ssbo_range;
-    VkHostAddressRangeEXT desc_range;
+    VkDeviceAddress counter_va = 0;
+    bool write_counter_bda = false;
     bool can_emit_sibling_typed;
     bool can_emit_sibling_raw;
+    uint32_t write_count = 0;
     bool is_byte_address;
     bool emit_typed;
     uint32_t stride;
@@ -8424,9 +8462,6 @@ static void vkd3d_create_buffer_uav_heap(vkd3d_cpu_descriptor_va_t desc_va, stru
         FIXME("Default buffer UAV not supported.\n");
         return;
     }
-
-    memset(&desc_info, 0, sizeof(desc_info));
-    desc_info.sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
 
     d = d3d12_desc_decode_embedded_resource_va_with_metadata(desc_va,
             device->bindless_state.packed_metadata_offset, stack_payload);
@@ -8489,7 +8524,11 @@ static void vkd3d_create_buffer_uav_heap(vkd3d_cpu_descriptor_va_t desc_va, stru
 
     if (emit_typed)
     {
-        desc_info.type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        VkResourceDescriptorInfoEXT *info = &desc_infos[write_count];
+
+        memset(info, 0, sizeof(*info));
+        info->sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
+        info->type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
         if (resource)
         {
             memset(&texel_buffer_info, 0, sizeof(texel_buffer_info));
@@ -8511,66 +8550,85 @@ static void vkd3d_create_buffer_uav_heap(vkd3d_cpu_descriptor_va_t desc_va, stru
             }
 
             if (texel_buffer_info.format != VK_FORMAT_UNDEFINED)
-                desc_info.data.pTexelBuffer = &texel_buffer_info;
+                info->data.pTexelBuffer = &texel_buffer_info;
         }
 
-        desc_range.address = stack_payload;
-        desc_range.size = device->bindless_state.heap.storage_texel_buffer_size;
-        VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+        desc_ranges[write_count].address = stack_payload;
+        desc_ranges[write_count].size = device->bindless_state.heap.storage_texel_buffer_size;
+        ++write_count;
     }
 
     if (emit_raw)
     {
-        desc_info.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        VkResourceDescriptorInfoEXT *info = &desc_infos[write_count];
 
+        memset(info, 0, sizeof(*info));
+        info->sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
+        info->type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         if (resource)
         {
             ssbo_range.address = view.va;
             ssbo_range.size = view.range;
-            desc_info.data.pAddressRange = &ssbo_range;
-        }
-        else
-        {
-            desc_info.data.pAddressRange = NULL;
+            info->data.pAddressRange = &ssbo_range;
         }
 
-        desc_range.address = stack_payload + bindless->packed_raw_buffer_offset;
-        desc_range.size = device->device_info.descriptor_heap_properties.bufferDescriptorSize;
-        VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+        desc_ranges[write_count].address = stack_payload + bindless->packed_raw_buffer_offset;
+        desc_ranges[write_count].size = device->device_info.descriptor_heap_properties.bufferDescriptorSize;
+        ++write_count;
     }
 
     if (counter_resource && stride != 0)
     {
-        desc_info.type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
-        desc_info.data.pTexelBuffer = &texel_buffer_info;
-
-        /* Could use SSBO here, but texel buffer is more convenient w.r.t. heap mappings and
-         * descriptor buffer path uses texel buffers too. */
-        memset(&texel_buffer_info, 0, sizeof(texel_buffer_info));
-        texel_buffer_info.sType = VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT;
-
-        texel_buffer_info.addressRange.address = counter_resource->res.va;
-
+        counter_va = counter_resource->res.va;
         if (desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER_BYTE_OFFSET)
-            texel_buffer_info.addressRange.address += desc->BufferByteOffset.CounterOffsetInBytes;
+            counter_va += desc->BufferByteOffset.CounterOffsetInBytes;
         else
-            texel_buffer_info.addressRange.address += desc->Buffer.CounterOffsetInBytes;
-
-        texel_buffer_info.addressRange.size = sizeof(uint32_t);
-        texel_buffer_info.format = VK_FORMAT_R32_UINT;
-        desc_range.address = stack_payload;
-        desc_range.size = device->device_info.descriptor_heap_properties.bufferDescriptorSize;
+            counter_va += desc->Buffer.CounterOffsetInBytes;
 
         if (bindless->heap.uav_counter_embedded_offset == 0)
         {
-            VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
+            VkResourceDescriptorInfoEXT *info;
+
+            /* If emit_typed also targeted stack_payload[0], flush first so a single
+             * vkWriteResourceDescriptorsEXT never receives overlapping output ranges. */
+            if (VKD3D_EXPECT_FALSE(emit_typed && write_count))
+            {
+                VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, write_count, desc_infos, desc_ranges));
+                write_count = 0;
+            }
+
+            /* Could use SSBO here, but texel buffer is more convenient w.r.t. heap mappings and
+             * descriptor buffer path uses texel buffers too. */
+            memset(&counter_texel_buffer_info, 0, sizeof(counter_texel_buffer_info));
+            counter_texel_buffer_info.sType = VK_STRUCTURE_TYPE_TEXEL_BUFFER_DESCRIPTOR_INFO_EXT;
+            counter_texel_buffer_info.addressRange.address = counter_va;
+            counter_texel_buffer_info.addressRange.size = sizeof(uint32_t);
+            counter_texel_buffer_info.format = VK_FORMAT_R32_UINT;
+
+            info = &desc_infos[write_count];
+            memset(info, 0, sizeof(*info));
+            info->sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
+            info->type = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            info->data.pTexelBuffer = &counter_texel_buffer_info;
+
+            desc_ranges[write_count].address = stack_payload;
+            desc_ranges[write_count].size = device->device_info.descriptor_heap_properties.bufferDescriptorSize;
+            ++write_count;
         }
         else
         {
-            /* Ugly hackery. Place UAV counter BDA at end of payload. */
-            memcpy(stack_payload + bindless->heap.uav_counter_embedded_offset,
-                    &texel_buffer_info.addressRange.address, sizeof(VkDeviceAddress));
+            write_counter_bda = true;
         }
+    }
+
+    if (write_count)
+        VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, write_count, desc_infos, desc_ranges));
+
+    if (write_counter_bda)
+    {
+        /* Ugly hackery. Place UAV counter BDA at end of payload. */
+        memcpy(stack_payload + bindless->heap.uav_counter_embedded_offset,
+                &counter_va, sizeof(VkDeviceAddress));
     }
 
     /* The metadata write may be redirected to stack payload memory. */
@@ -8583,7 +8641,7 @@ static void vkd3d_create_buffer_uav_heap(vkd3d_cpu_descriptor_va_t desc_va, stru
         memcpy(stack_payload + bindless->packed_metadata_offset +
                 offsetof(struct vkd3d_descriptor_metadata_view, info.buffer.range), &view.range, sizeof(view.range));
 
-    memcpy(d.payload, stack_payload, bindless->cbv_srv_uav_size);
+    vkd3d_write_heap_descriptor_payload(desc_va, d.payload, stack_payload, bindless->cbv_srv_uav_size);
 }
 
 static void vkd3d_create_buffer_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va, struct d3d12_device *device,
@@ -9010,7 +9068,7 @@ static void vkd3d_create_texture_uav_heap(vkd3d_cpu_descriptor_va_t desc_va,
         struct d3d12_device *device, struct d3d12_resource *resource,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc)
 {
-    DECLSPEC_ALIGN(8) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
+    DECLSPEC_ALIGN(32) uint8_t stack_payload[VKD3D_MAX_DESCRIPTOR_SIZE];
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
     struct vkd3d_texture_view_create_info create_info;
     VkResourceDescriptorInfoEXT desc_info;
@@ -9054,7 +9112,8 @@ static void vkd3d_create_texture_uav_heap(vkd3d_cpu_descriptor_va_t desc_va,
     desc_range.address = stack_payload;
     desc_range.size = device->bindless_state.heap.storage_image_size;
     VK_CALL(vkWriteResourceDescriptorsEXT(device->vk_device, 1, &desc_info, &desc_range));
-    memcpy(d.payload, stack_payload, device->bindless_state.cbv_srv_uav_size);
+    vkd3d_write_heap_descriptor_payload(desc_va, d.payload, stack_payload,
+            device->bindless_state.cbv_srv_uav_size);
 }
 
 static void vkd3d_create_texture_uav_embedded(vkd3d_cpu_descriptor_va_t desc_va,

@@ -1460,6 +1460,328 @@ static void test_fast_path_1k_inline_barrier_command_buffer(void)
     free(device);
 }
 
+static struct
+{
+    uint64_t values[64];
+    unsigned int count;
+    bool all_complete;
+} g_ring_log;
+
+static void ring_order_callback(struct vkd3d_fence_worker *worker, void *userdata, bool complete)
+{
+    uint64_t seq = 0;
+    (void)worker;
+    memcpy(&seq, userdata, sizeof(seq));
+    if (g_ring_log.count < ARRAY_SIZE(g_ring_log.values))
+        g_ring_log.values[g_ring_log.count++] = seq;
+    if (!complete)
+        g_ring_log.all_complete = false;
+}
+
+static VkResult VKAPI_CALL fake_queue_submit2_strict(VkQueue vk_queue, uint32_t submit_count,
+        const VkSubmitInfo2 *submits, VkFence fence)
+{
+    uint32_t i, j;
+
+    for (i = 0; i < submit_count; i++)
+    {
+        CHECK(submits[i].sType == VK_STRUCTURE_TYPE_SUBMIT_INFO_2 &&
+                submits[i].pNext == NULL && submits[i].flags == 0,
+                "1O strict submit_desc[%u] header must be explicitly initialized", i);
+        for (j = 0; j < submits[i].commandBufferInfoCount; j++)
+        {
+            CHECK(submits[i].pCommandBufferInfos[j].sType == VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO &&
+                    submits[i].pCommandBufferInfos[j].pNext == NULL &&
+                    submits[i].pCommandBufferInfos[j].deviceMask == 0,
+                    "1O strict cmd[%u] must be explicitly initialized", j);
+        }
+        for (j = 0; j < submits[i].signalSemaphoreInfoCount; j++)
+        {
+            CHECK(submits[i].pSignalSemaphoreInfos[j].sType == VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO &&
+                    submits[i].pSignalSemaphoreInfos[j].pNext == NULL &&
+                    submits[i].pSignalSemaphoreInfos[j].deviceIndex == 0,
+                    "1O strict signal_sem[%u] must be explicitly initialized", j);
+        }
+    }
+    return fake_queue_submit2(vk_queue, submit_count, submits, fence);
+}
+
+static void test_fast_path_1o_ring_buffer_and_inline_ecl(void)
+{
+    struct d3d12_device *device = calloc(1, sizeof(*device));
+    struct d3d12_command_queue *q = calloc(1, sizeof(*q));
+    struct vkd3d_queue *vq = calloc(1, sizeof(*vq));
+    struct d3d12_command_queue *queues[1] = { q };
+    struct vkd3d_fence_wait_info fence_info;
+    struct vkd3d_fence_worker *worker;
+    unsigned int i;
+    HRESULT hr;
+
+    CHECK(device && q && vq, "1O ring test alloc fixtures");
+    if (!device || !q || !vq)
+    {
+        free(vq);
+        free(q);
+        free(device);
+        return;
+    }
+
+    memset(&g_test, 0, sizeof(g_test));
+    memset(&g_ring_log, 0, sizeof(g_ring_log));
+    g_ring_log.all_complete = true;
+    g_test.sem_q0 = (VkSemaphore)(uintptr_t)0x9001;
+    g_test.val_q0 = 0;
+
+    device->inline_queues = true;
+    device->vk_procs.vkGetSemaphoreCounterValue = fake_get_semaphore_counter_value;
+    pthread_mutex_init(&device->inline_mutex, NULL);
+    pthread_mutex_init(&device->memory_transfers.mutex, NULL);
+    device->inline_command_queues = queues;
+    device->inline_command_queue_count = 1;
+
+    vq->submission_timeline = g_test.sem_q0;
+    q->device = device;
+    q->vkd3d_queue = vq;
+    worker = &q->fence_worker;
+    worker->device = device;
+    worker->queue = q;
+    pthread_mutex_init(&worker->mutex, NULL);
+    pthread_cond_init(&worker->cond, NULL);
+
+    /* 1. Enqueue 12 entries (seq 1..12) into initial 16-slot ring buffer. */
+    for (i = 1; i <= 12; i++)
+    {
+        uint64_t seq = i;
+        memset(&fence_info, 0, sizeof(fence_info));
+        fence_info.vk_semaphore = g_test.sem_q0;
+        fence_info.vk_semaphore_value = seq;
+        fence_info.release_callback = ring_order_callback;
+        memcpy(fence_info.userdata, &seq, sizeof(seq));
+        hr = vkd3d_enqueue_timeline_semaphore(worker, &fence_info, NULL);
+        CHECK(hr == S_OK, "1O ring enqueue %u failed (hr=0x%08x)", i, (unsigned int)hr);
+    }
+    CHECK(worker->enqueued_fences_cap == 16 && worker->enqueued_fences_head == 0 &&
+            worker->enqueued_fence_count == 12,
+            "1O initial ring state mismatch (cap=%u head=%u count=%u)",
+            worker->enqueued_fences_cap, worker->enqueued_fences_head, worker->enqueued_fence_count);
+
+    /* 2. Partial retire of 1..8 advances head in O(1) to 8 with 4 entries left. */
+    g_test.val_q0 = 8;
+    d3d12_device_inline_retire(device);
+    CHECK(g_ring_log.count == 8 && worker->enqueued_fences_head == 8 &&
+            worker->enqueued_fence_count == 4 && worker->enqueued_fences_cap == 16,
+            "1O partial retire state mismatch (retired=%u head=%u count=%u cap=%u)",
+            g_ring_log.count, worker->enqueued_fences_head, worker->enqueued_fence_count,
+            worker->enqueued_fences_cap);
+
+    /* 3. Enqueue 10 more entries (13..22) wrapping around cap=16 into [12..15] and [0..5]. */
+    for (i = 13; i <= 22; i++)
+    {
+        uint64_t seq = i;
+        memset(&fence_info, 0, sizeof(fence_info));
+        fence_info.vk_semaphore = g_test.sem_q0;
+        fence_info.vk_semaphore_value = seq;
+        fence_info.release_callback = ring_order_callback;
+        memcpy(fence_info.userdata, &seq, sizeof(seq));
+        hr = vkd3d_enqueue_timeline_semaphore(worker, &fence_info, NULL);
+        CHECK(hr == S_OK, "1O wrapped ring enqueue %u failed", i);
+    }
+    CHECK(worker->enqueued_fences_cap == 16 && worker->enqueued_fences_head == 8 &&
+            worker->enqueued_fence_count == 14,
+            "1O wrapped ring state mismatch (cap=%u head=%u count=%u)",
+            worker->enqueued_fences_cap, worker->enqueued_fences_head, worker->enqueued_fence_count);
+
+    /* 4. Partial retire across wrap boundary (9..18): [8..15] + [0..1] -> head becomes 2. */
+    g_test.val_q0 = 18;
+    d3d12_device_inline_retire(device);
+    CHECK(g_ring_log.count == 18 && worker->enqueued_fences_head == 2 &&
+            worker->enqueued_fence_count == 4 && worker->enqueued_fences_cap == 16,
+            "1O cross-wrap retire mismatch (retired=%u head=%u count=%u cap=%u)",
+            g_ring_log.count, worker->enqueued_fences_head, worker->enqueued_fence_count,
+            worker->enqueued_fences_cap);
+
+    /* 5. Enqueue 16 more entries (23..38): fills ring to 16 (head=2) then grows 16 -> 32
+     *    and linearizes [2..15] + [0..1] into [0..15] with head=0! */
+    for (i = 23; i <= 38; i++)
+    {
+        uint64_t seq = i;
+        memset(&fence_info, 0, sizeof(fence_info));
+        fence_info.vk_semaphore = g_test.sem_q0;
+        fence_info.vk_semaphore_value = seq;
+        fence_info.release_callback = ring_order_callback;
+        memcpy(fence_info.userdata, &seq, sizeof(seq));
+        hr = vkd3d_enqueue_timeline_semaphore(worker, &fence_info, NULL);
+        CHECK(hr == S_OK, "1O growth ring enqueue %u failed", i);
+    }
+    CHECK(worker->enqueued_fences_cap == 32 && worker->enqueued_fences_head == 0 &&
+            worker->enqueued_fence_count == 20,
+            "1O ring growth across wrap mismatch (cap=%u head=%u count=%u)",
+            worker->enqueued_fences_cap, worker->enqueued_fences_head, worker->enqueued_fence_count);
+
+    /* 6. Drain all remaining entries (19..38) to empty -> head resets to 0, strict FIFO 1..38. */
+    g_test.val_q0 = 38;
+    d3d12_device_inline_retire(device);
+    CHECK(g_ring_log.count == 38 && g_ring_log.all_complete &&
+            worker->enqueued_fence_count == 0 && worker->enqueued_fences_head == 0 &&
+            vkd3d_atomic_uint32_load_explicit(&worker->enqueued_fence_count_atomic,
+                    vkd3d_memory_order_acquire) == 0 &&
+            vkd3d_atomic_uint32_load_explicit(&device->inline_pending_fences,
+                    vkd3d_memory_order_acquire) == 0,
+            "1O full ring drain state mismatch (retired=%u count=%u head=%u)",
+            g_ring_log.count, worker->enqueued_fence_count, worker->enqueued_fences_head);
+    for (i = 0; i < 38; i++)
+    {
+        CHECK(g_ring_log.values[i] == (uint64_t)(i + 1),
+                "1O ring FIFO mismatch at index %u: got %llu, expected %u",
+                i, (unsigned long long)g_ring_log.values[i], i + 1);
+    }
+
+    /* 7. Empty -> 1 -> empty transition preserves head=0 and count=0. */
+    {
+        uint64_t seq = 39;
+        memset(&fence_info, 0, sizeof(fence_info));
+        fence_info.vk_semaphore = g_test.sem_q0;
+        fence_info.vk_semaphore_value = seq;
+        fence_info.release_callback = ring_order_callback;
+        memcpy(fence_info.userdata, &seq, sizeof(seq));
+        CHECK(vkd3d_enqueue_timeline_semaphore(worker, &fence_info, NULL) == S_OK,
+                "1O empty->1 enqueue failed");
+        g_test.val_q0 = 39;
+        d3d12_device_inline_retire(device);
+        CHECK(g_ring_log.count == 39 && g_ring_log.values[38] == 39 &&
+                worker->enqueued_fence_count == 0 && worker->enqueued_fences_head == 0,
+                "1O 1->empty transition failed (count=%u head=%u)",
+                worker->enqueued_fence_count, worker->enqueued_fences_head);
+    }
+
+    vkd3d_free(worker->enqueued_fences);
+    pthread_cond_destroy(&worker->cond);
+    pthread_mutex_destroy(&worker->mutex);
+    pthread_mutex_destroy(&device->memory_transfers.mutex);
+    pthread_mutex_destroy(&device->inline_mutex);
+    free(vq);
+    free(q);
+    free(device);
+
+    /* 8. 1-list inline ExecuteCommandLists fast path + zero-memset VkSubmitInfo2/VkSemaphoreSubmitInfo. */
+    {
+        struct d3d12_device *dev2 = calloc(1, sizeof(*dev2));
+        struct vkd3d_queue *vq2 = calloc(1, sizeof(*vq2));
+        struct vkd3d_queue_family_info fam2;
+        struct d3d12_command_queue *q2 = NULL;
+        struct d3d12_command_allocator *alloc2 = NULL;
+        struct d3d12_command_list *list2 = NULL;
+        ID3D12CommandAllocatorVtbl alloc_vtbl;
+        ID3D12CommandList *iface2;
+        D3D12_COMMAND_QUEUE_DESC qdesc2;
+
+        CHECK(dev2 && vq2, "1O ECL test alloc fixtures");
+        if (dev2 && vq2)
+        {
+            memset(&alloc_vtbl, 0, sizeof(alloc_vtbl));
+            alloc_vtbl.AddRef = fake_allocator_addref;
+            alloc_vtbl.Release = fake_allocator_release;
+
+            memset(&g_test, 0, sizeof(g_test));
+            memset(&g_submit_test, 0, sizeof(g_submit_test));
+            g_test.sem_q0 = (VkSemaphore)(uintptr_t)0x9100;
+            g_test.val_q0 = 0;
+            g_submit_test.submit_result = VK_SUCCESS;
+            g_submit_test.next_handle = 0x20000;
+
+            dev2->refcount = 10;
+            dev2->inline_queues = true;
+            dev2->inline_callbacks.pfn_bind_queue = fake_bind_queue;
+            dev2->inline_callbacks.pfn_unbind_queue = fake_unbind_queue;
+            dev2->vk_procs.vkGetSemaphoreCounterValue = fake_get_semaphore_counter_value;
+            dev2->vk_procs.vkCreateSemaphore = fake_create_semaphore;
+            dev2->vk_procs.vkDestroySemaphore = fake_destroy_semaphore;
+            dev2->vk_procs.vkCreateCommandPool = fake_create_command_pool;
+            dev2->vk_procs.vkDestroyCommandPool = fake_destroy_command_pool;
+            dev2->vk_procs.vkAllocateCommandBuffers = fake_allocate_command_buffers;
+            dev2->vk_procs.vkWaitSemaphores = fake_wait_semaphores;
+            dev2->vk_procs.vkQueueWaitIdle = fake_queue_wait_idle;
+            dev2->vk_procs.vkQueueSubmit2 = fake_queue_submit2_strict;
+            pthread_mutex_init(&dev2->inline_mutex, NULL);
+            pthread_mutex_init(&dev2->global_submission_mutex, NULL);
+            pthread_mutex_init(&dev2->memory_transfers.mutex, NULL);
+            pthread_mutex_init(&dev2->mutex, NULL);
+            vkd3d_private_store_init(&dev2->private_store);
+
+            vq2->vk_queue = (VkQueue)(uintptr_t)0x5100;
+            vq2->device = dev2;
+            vq2->vk_family_index = 0;
+            vq2->vk_queue_index = 0;
+            vq2->vk_queue_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+            vq2->submission_timeline = g_test.sem_q0;
+            vq2->barrier_command_buffer = (VkCommandBuffer)(uintptr_t)0x5200;
+            pthread_mutex_init(&vq2->mutex, NULL);
+            pthread_mutex_init(&vq2->command_queue_mutex, NULL);
+            dev2->memory_transfers.vkd3d_queue = vq2;
+
+            memset(&fam2, 0, sizeof(fam2));
+            fam2.queues = &vq2;
+            fam2.queue_count = 1;
+            fam2.vk_family_index = 0;
+            fam2.vk_queue_flags = vq2->vk_queue_flags;
+            dev2->queue_families[VKD3D_QUEUE_FAMILY_GRAPHICS] = &fam2;
+
+            memset(&qdesc2, 0, sizeof(qdesc2));
+            qdesc2.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            qdesc2.NodeMask = 1;
+            hr = d3d12_command_queue_create_inline(dev2, &qdesc2, (void *)(uintptr_t)0xF102, &q2);
+            CHECK(hr == S_OK && q2 != NULL, "1O create inline queue (hr=0x%08x)", (unsigned int)hr);
+
+            alloc2 = calloc(1, sizeof(*alloc2));
+            if (q2 && alloc2 && SUCCEEDED(d3d12_command_list_create(dev2, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, &list2)))
+            {
+                alloc2->ID3D12CommandAllocator_iface.lpVtbl = &alloc_vtbl;
+                alloc2->refcount = 1;
+                alloc2->internal_refcount = 1;
+                alloc2->device = dev2;
+                list2->is_recording = false;
+                list2->submit_allocator = alloc2;
+                list2->cmd.iterations[0].vk_command_buffer = (VkCommandBuffer)(uintptr_t)0x9200;
+                list2->cmd.iteration_count = 1;
+                iface2 = (ID3D12CommandList *)&list2->ID3D12GraphicsCommandList_iface;
+
+                g_submit_test.last_cmd_count = 0;
+                ID3D12CommandQueue_ExecuteCommandLists(&q2->ID3D12CommandQueue_iface, 1, &iface2);
+                CHECK(g_submit_test.submit_calls == 1 && g_submit_test.last_cmd_count == 2 &&
+                        g_submit_test.last_cmd_buffers[0] == (VkCommandBuffer)(uintptr_t)0x9200 &&
+                        g_submit_test.last_cmd_buffers[1] == vq2->barrier_command_buffer &&
+                        alloc2->internal_refcount == 2,
+                        "1O 1-list inline ECL fast path mismatch (submits=%u cmds=%u iref=%ld)",
+                        g_submit_test.submit_calls, g_submit_test.last_cmd_count,
+                        (long)alloc2->internal_refcount);
+
+                g_test.val_q0 = vq2->submission_timeline_count;
+                d3d12_device_inline_retire(dev2);
+                CHECK(alloc2->internal_refcount == 1,
+                        "1O inline retire must release allocator refcount back to 1 (got %ld)",
+                        (long)alloc2->internal_refcount);
+
+                list2->submit_allocator = NULL;
+                ID3D12GraphicsCommandList10_Release(&list2->ID3D12GraphicsCommandList_iface);
+            }
+            free(alloc2);
+            if (q2)
+                ID3D12CommandQueue_Release(&q2->ID3D12CommandQueue_iface);
+
+            vkd3d_free(dev2->inline_command_queues);
+            vkd3d_private_store_destroy(&dev2->private_store);
+            pthread_mutex_destroy(&vq2->command_queue_mutex);
+            pthread_mutex_destroy(&vq2->mutex);
+            pthread_mutex_destroy(&dev2->mutex);
+            pthread_mutex_destroy(&dev2->memory_transfers.mutex);
+            pthread_mutex_destroy(&dev2->global_submission_mutex);
+            pthread_mutex_destroy(&dev2->inline_mutex);
+        }
+        free(vq2);
+        free(dev2);
+    }
+}
+
 int main(void)
 {
     test_trylock();
@@ -1467,6 +1789,7 @@ int main(void)
     test_inline_retire_fastpaths();
     test_abi16_submission_timeline_and_zero_alloc_ecl();
     test_fast_path_1k_inline_barrier_command_buffer();
+    test_fast_path_1o_ring_buffer_and_inline_ecl();
 
     printf("ddi-inline-retire-fastpath: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

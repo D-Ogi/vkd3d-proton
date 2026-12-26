@@ -7027,6 +7027,28 @@ static HRESULT d3d12_pipeline_state_finish_graphics(struct d3d12_pipeline_state 
             graphics->pipeline &&
             !d3d12_graphics_pipeline_state_has_unknown_dsv_format_with_test(graphics);
 
+    /* amdgpu-wddm fork: precompute immutable fast-bind eligibility so SetPipelineState and
+     * try_fast_draw_churn can replace ~15 immutable PSO checks with a single branch. */
+    graphics->fast_bind_eligible =
+            graphics->pipeline != VK_NULL_HANDLE &&
+            !d3d12_graphics_pipeline_state_has_unknown_dsv_format_with_test(graphics) &&
+            !graphics->multiview.count && !graphics->multiview.dynamic_data &&
+            !graphics->multiview.dynamic_mask && !graphics->multiview.view_mask &&
+            !graphics->xfb_buffer_count &&
+            !(graphics->pipeline_dynamic_states &
+                    (VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS |
+                     VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE)) &&
+            !(graphics->explicit_dynamic_states &
+                    (VKD3D_DYNAMIC_STATE_DEPTH_BIAS |
+                     VKD3D_DYNAMIC_STATE_PARTIAL_RASTER |
+                     VKD3D_DYNAMIC_STATE_PARTIAL_DEPTH |
+                     VKD3D_DYNAMIC_STATE_PARTIAL_LINE |
+                     VKD3D_DYNAMIC_STATE_DEPTH_WRITE_ENABLE |
+                     VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK)) &&
+            !graphics->partial_library_count &&
+            !graphics->fragment_meta_flags &&
+            !graphics->multiple_viewports;
+
     /* If we cannot adjust control points dynamically,
      * we are at risk of having to recompile PSO with different number of control points. */
     if (graphics->primitive_topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH &&
@@ -8948,6 +8970,7 @@ HRESULT d3d12_partial_graphics_pipeline_link(struct d3d12_pipeline_state *state,
     state->graphics.pipeline_dynamic_states = d3d12_graphics_pipeline_state_init_dynamic_state(
             state, &dynamic_info, dynamic_states, NULL);
     state->graphics.pipeline = pipeline;
+    state->graphics.fast_bind_eligible = false;
     return S_OK;
 }
 

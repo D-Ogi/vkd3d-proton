@@ -7194,9 +7194,95 @@ static void STDMETHODCALLTYPE d3d12_device_CopyDescriptors_##variant(d3d12_devic
             descriptor_heap_type); \
 }
 
+/* amdgpu-wddm fork: multi-range CopyDescriptors fast paths for embedded_32_16_planar
+ * (RDNA3+/BC-250 CBV/SRV/UAV = 32B planar). Single-dst gather and 1-to-1 scatter copy
+ * directly with 32B non-temporal stores and a single TLS NT note per call instead of
+ * walking ranges through CopyDescriptorsSimple per descriptor. */
+static void STDMETHODCALLTYPE d3d12_device_CopyDescriptors_embedded_32_16_planar(d3d12_device_iface *iface,
+        UINT dst_descriptor_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *dst_descriptor_range_offsets,
+        const UINT *dst_descriptor_range_sizes,
+        UINT src_descriptor_range_count, const D3D12_CPU_DESCRIPTOR_HANDLE *src_descriptor_range_offsets,
+        const UINT *src_descriptor_range_sizes,
+        D3D12_DESCRIPTOR_HEAP_TYPE descriptor_heap_type)
+{
+    if (VKD3D_EXPECT_TRUE(descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV))
+    {
+        if (dst_descriptor_range_count == 1 && !src_descriptor_range_sizes &&
+                src_descriptor_range_count > 1 &&
+                (dst_descriptor_range_offsets[0].ptr & VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK) == 0)
+        {
+            UINT dst_size = dst_descriptor_range_sizes ? dst_descriptor_range_sizes[0] : 1;
+            UINT n = min(dst_size, src_descriptor_range_count);
+            uint8_t *dst_ptr = (uint8_t *)dst_descriptor_range_offsets[0].ptr;
+            UINT i;
+
+            if (VKD3D_EXPECT_TRUE(n != 0))
+            {
+                for (i = 0; i < n; ++i)
+                {
+                    const void *src_payload = (const void *)(src_descriptor_range_offsets[i].ptr &
+                            ~(uintptr_t)VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK);
+                    vkd3d_memcpy_aligned_32_non_temporal(dst_ptr + (size_t)i * 32u, src_payload);
+                }
+                vkd3d_note_non_temporal_write();
+            }
+            return;
+        }
+
+        if (dst_descriptor_range_count == src_descriptor_range_count &&
+                !dst_descriptor_range_sizes && !src_descriptor_range_sizes &&
+                dst_descriptor_range_count > 1)
+        {
+            bool wrote_nt = false;
+            UINT i;
+
+            for (i = 0; i < dst_descriptor_range_count; ++i)
+            {
+                vkd3d_cpu_descriptor_va_t dst_va = dst_descriptor_range_offsets[i].ptr;
+                vkd3d_cpu_descriptor_va_t src_va = src_descriptor_range_offsets[i].ptr;
+
+                if (VKD3D_EXPECT_TRUE((dst_va & VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK) == 0))
+                {
+                    const void *src_payload = (const void *)(src_va &
+                            ~(uintptr_t)VKD3D_RESOURCE_EMBEDDED_METADATA_OFFSET_LOG2_MASK);
+                    vkd3d_memcpy_aligned_32_non_temporal((void *)dst_va, src_payload);
+                    wrote_nt = true;
+                }
+                else
+                {
+                    d3d12_desc_copy_embedded_resource_slow(dst_va, src_va, 32);
+                }
+            }
+
+            if (VKD3D_EXPECT_TRUE(wrote_nt))
+                vkd3d_note_non_temporal_write();
+            return;
+        }
+
+        d3d12_device_copy_descriptor_runs(iface, impl_from_ID3D12Device(iface),
+                dst_descriptor_range_count, dst_descriptor_range_offsets, dst_descriptor_range_sizes,
+                src_descriptor_range_count, src_descriptor_range_offsets, src_descriptor_range_sizes,
+                descriptor_heap_type, d3d12_device_CopyDescriptorsSimple_embedded_32_16_planar);
+        return;
+    }
+
+    if (descriptor_heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
+    {
+        d3d12_device_copy_descriptor_runs(iface, impl_from_ID3D12Device(iface),
+                dst_descriptor_range_count, dst_descriptor_range_offsets, dst_descriptor_range_sizes,
+                src_descriptor_range_count, src_descriptor_range_offsets, src_descriptor_range_sizes,
+                descriptor_heap_type, d3d12_device_CopyDescriptorsSimple_embedded_32_16_planar);
+        return;
+    }
+
+    d3d12_device_copy_descriptors(impl_from_ID3D12Device(iface),
+            dst_descriptor_range_count, dst_descriptor_range_offsets, dst_descriptor_range_sizes,
+            src_descriptor_range_count, src_descriptor_range_offsets, src_descriptor_range_sizes,
+            descriptor_heap_type);
+}
+
 VKD3D_DECLARE_COPY_DESCRIPTORS_VARIANT(default)
 VKD3D_DECLARE_COPY_DESCRIPTORS_VARIANT(embedded_64_16_packed)
-VKD3D_DECLARE_COPY_DESCRIPTORS_VARIANT(embedded_32_16_planar)
 VKD3D_DECLARE_COPY_DESCRIPTORS_VARIANT(embedded_32_32_planar)
 VKD3D_DECLARE_COPY_DESCRIPTORS_VARIANT(embedded_128_32_planar)
 VKD3D_DECLARE_COPY_DESCRIPTORS_VARIANT(embedded_128_16_planar)

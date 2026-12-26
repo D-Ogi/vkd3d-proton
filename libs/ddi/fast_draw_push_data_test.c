@@ -79,6 +79,8 @@ static struct
     unsigned int end_rendering_calls;
     unsigned int bind_pipeline_calls;
     unsigned int begin_query_calls;
+    unsigned int write_resource_desc_calls;
+    uint32_t last_write_resource_desc_count;
     VkPipeline last_bound_pipeline;
     VkBuffer last_bound_ib;
     VkBuffer last_bound_vb;
@@ -129,6 +131,8 @@ static void mock_reset_counters(void)
     g_mock.end_rendering_calls = 0;
     g_mock.bind_pipeline_calls = 0;
     g_mock.begin_query_calls = 0;
+    g_mock.write_resource_desc_calls = 0;
+    g_mock.last_write_resource_desc_count = 0;
     g_mock.last_bound_pipeline = VK_NULL_HANDLE;
     g_mock.last_bound_ib = VK_NULL_HANDLE;
     g_mock.last_bound_vb = VK_NULL_HANDLE;
@@ -446,6 +450,26 @@ static void VKAPI_CALL mock_vkCmdResetQueryPool(VkCommandBuffer cmd, VkQueryPool
     (void)cmd; (void)queryPool; (void)firstQuery; (void)queryCount;
 }
 
+static VkResult VKAPI_CALL mock_vkWriteResourceDescriptorsEXT(VkDevice device,
+        uint32_t descriptorCount, const VkResourceDescriptorInfoEXT *pDescriptorInfos,
+        const VkHostAddressRangeEXT *pDescriptors)
+{
+    uint32_t i;
+    (void)device;
+    g_mock.write_resource_desc_calls++;
+    g_mock.last_write_resource_desc_count = descriptorCount;
+    for (i = 0; i < descriptorCount; ++i)
+    {
+        CHECK(pDescriptorInfos[i].sType == VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT,
+                "bad VkResourceDescriptorInfoEXT sType");
+        CHECK(pDescriptorInfos[i].pNext == NULL, "bad VkResourceDescriptorInfoEXT pNext");
+        if (pDescriptors[i].address && pDescriptors[i].size)
+            memset(pDescriptors[i].address, (int)(0x40u + (i * 0x11u) + (uint32_t)pDescriptorInfos[i].type),
+                    pDescriptors[i].size);
+    }
+    return VK_SUCCESS;
+}
+
 static struct d3d12_device *create_test_device(enum rs_test_binding_model model)
 {
     struct d3d12_device *device = rs_test_create_device(model);
@@ -504,6 +528,7 @@ static struct d3d12_device *create_test_device(enum rs_test_binding_model model)
     device->vk_procs.vkCmdBeginQuery = mock_vkCmdBeginQuery;
     device->vk_procs.vkCmdEndQuery = mock_vkCmdEndQuery;
     device->vk_procs.vkCmdResetQueryPool = mock_vkCmdResetQueryPool;
+    device->vk_procs.vkWriteResourceDescriptorsEXT = mock_vkWriteResourceDescriptorsEXT;
 
     return device;
 }
@@ -3377,6 +3402,430 @@ out_1n:
     destroy_test_device(device);
 }
 
+static void test_fast_path_1o_vbo_align_fast_bind_inline_vb_ib_and_copy(void)
+{
+    extern CONST_VTBL struct ID3D12Device15Vtbl d3d12_device_vtbl_heap_32_16_planar;
+    struct d3d12_device *device;
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list;
+    d3d12_command_list_iface *iface;
+    struct d3d12_root_signature *rs = NULL;
+    struct d3d12_pipeline_state pso_a, pso_b, pso_c, pso_slow;
+    struct vkd3d_format fake_rt_fmt;
+    struct d3d12_resource fake_rt_res;
+    struct d3d12_rtv_desc fake_rt_view;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv_h;
+    D3D12_ROOT_SIGNATURE_DESC1 rs_desc;
+    D3D12_ROOT_PARAMETER1 rs_params[2];
+    D3D12_DESCRIPTOR_RANGE1 rs_range;
+    D3D12_VIEWPORT vp = { 0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f };
+    D3D12_RECT sc = { 0, 0, 1280, 720 };
+    D3D12_INDEX_BUFFER_VIEW ibv;
+    D3D12_VERTEX_BUFFER_VIEW vbv;
+    _Alignas(64) uint8_t src_region[2048];
+    _Alignas(64) uint8_t dst_region[2048];
+    D3D12_CPU_DESCRIPTOR_HANDLE dst_handles[4], src_handles[4];
+    UINT dst_size;
+    unsigned int i;
+    HRESULT hr;
+
+    mock_reset_all();
+    device = create_test_device(RS_TEST_DESCRIPTOR_HEAP);
+    CHECK(device != NULL, "1O create_test_device failed");
+    if (!device)
+        return;
+
+    device->inline_queues = true;
+    device->device_info.device_address_commands_features.deviceAddressCommands = VK_TRUE;
+    device->ID3D12Device_iface.lpVtbl = &d3d12_device_vtbl_heap_32_16_planar;
+    device->bindless_state.cbv_srv_uav_size = 32;
+    device->bindless_state.cbv_srv_uav_size_log2 = 5;
+    device->bindless_state.sampler_size = 16;
+    device->bindless_state.packed_raw_buffer_offset = 16;
+    device->bindless_state.heap.ubo_size = 16;
+    device->bindless_state.heap.uniform_texel_buffer_size = 16;
+    device->bindless_state.heap.storage_texel_buffer_size = 16;
+    device->device_info.descriptor_heap_properties.bufferDescriptorSize = 16;
+
+    memset(&rs_desc, 0, sizeof(rs_desc));
+    memset(rs_params, 0, sizeof(rs_params));
+    memset(&rs_range, 0, sizeof(rs_range));
+    rs_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rs_params[0].Descriptor.ShaderRegister = 0;
+    rs_params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    rs_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    rs_range.NumDescriptors = 4;
+    rs_range.BaseShaderRegister = 0;
+    rs_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rs_params[1].DescriptorTable.NumDescriptorRanges = 1;
+    rs_params[1].DescriptorTable.pDescriptorRanges = &rs_range;
+    rs_params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rs_desc.NumParameters = 2;
+    rs_desc.pParameters = rs_params;
+
+    hr = rs_test_create_root_signature(device, &rs_desc, &rs);
+    CHECK(SUCCEEDED(hr) && rs && rs->pure_heap_push, "1O rs must be pure_heap_push");
+    if (!rs)
+        goto out_1o;
+
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+    CHECK(list->inline_queues && list->vk_procs == &device->vk_procs,
+            "1O command list must cache inline_queues and vk_procs");
+
+    /* 1. Precomputed fast_bind_eligible PSOs + O(1) unaligned_vbo_offsets_mask guard + inline direct-VA VB/IB. */
+    init_graphics_pso(&pso_a, device, (VkPipeline)(uintptr_t)0xf01u);
+    pso_a.graphics.pipeline_dynamic_states |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE |
+            VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK;
+    pso_a.graphics.ds_desc.front.writeMask = 0xffu;
+    pso_a.graphics.ds_desc.back.writeMask = 0xffu;
+    pso_a.graphics.vertex_buffer_mask = 0x1u;
+    pso_a.graphics.vertex_buffer_stride_align_mask[0] = 3u;
+    pso_a.graphics.vertex_buffer_align_mask_or = 3u;
+    pso_a.graphics.fast_bind_eligible = true;
+
+    init_graphics_pso(&pso_b, device, (VkPipeline)(uintptr_t)0xf02u);
+    pso_b.graphics.pipeline_dynamic_states |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE |
+            VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK;
+    pso_b.graphics.ds_desc.front.writeMask = 0x0fu;
+    pso_b.graphics.ds_desc.back.writeMask = 0x0fu;
+    pso_b.graphics.vertex_buffer_mask = 0x3u;
+    pso_b.graphics.vertex_buffer_stride_align_mask[0] = 3u;
+    pso_b.graphics.vertex_buffer_stride_align_mask[1] = 3u;
+    pso_b.graphics.vertex_buffer_align_mask_or = 3u;
+    pso_b.graphics.fast_bind_eligible = true;
+
+    init_graphics_pso(&pso_c, device, (VkPipeline)(uintptr_t)0xf03u);
+    pso_c.graphics.pipeline_dynamic_states |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE |
+            VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK;
+    pso_c.graphics.ds_desc.front.writeMask = 0x0fu;
+    pso_c.graphics.ds_desc.back.writeMask = 0x0fu;
+    pso_c.graphics.vertex_buffer_mask = 0x2u;
+    pso_c.graphics.vertex_buffer_stride_align_mask[1] = 0u;
+    pso_c.graphics.vertex_buffer_align_mask_or = 0u;
+    pso_c.graphics.fast_bind_eligible = true;
+
+    init_graphics_pso(&pso_slow, device, (VkPipeline)(uintptr_t)0xf04u);
+    pso_slow.graphics.pipeline_dynamic_states |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE |
+            VKD3D_DYNAMIC_STATE_DEPTH_BIAS;
+    pso_slow.graphics.explicit_dynamic_states = VKD3D_DYNAMIC_STATE_DEPTH_BIAS;
+    pso_slow.graphics.rs_desc.depthBiasConstantFactor = 2.0f;
+    pso_slow.graphics.multiple_viewports = true;
+    pso_slow.graphics.vertex_buffer_mask = 0x1u;
+    pso_slow.graphics.fast_bind_eligible = false;
+
+    /* Bind a 1x MSAA RTV so rasterization_samples == VK_SAMPLE_COUNT_1_BIT. */
+    memset(&fake_rt_fmt, 0, sizeof(fake_rt_fmt));
+    fake_rt_fmt.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+    fake_rt_fmt.vk_aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+    memset(&fake_rt_res, 0, sizeof(fake_rt_res));
+    fake_rt_res.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    fake_rt_res.desc.Width = 1280;
+    fake_rt_res.desc.Height = 720;
+    fake_rt_res.desc.DepthOrArraySize = 1;
+    fake_rt_res.desc.MipLevels = 1;
+    fake_rt_res.desc.SampleDesc.Count = 1;
+    fake_rt_res.format = &fake_rt_fmt;
+    fake_rt_res.res.vk_image = (VkImage)(uintptr_t)0x9701u;
+    memset(&fake_rt_view, 0, sizeof(fake_rt_view));
+    fake_rt_view.resource = &fake_rt_res;
+    fake_rt_view.format = &fake_rt_fmt;
+    fake_rt_view.width = 1280;
+    fake_rt_view.height = 720;
+    fake_rt_view.layer_count = 1;
+    fake_rt_view.sample_count = 1;
+    fake_rt_view.view = (struct vkd3d_view *)calloc(1, sizeof(*fake_rt_view.view));
+    CHECK(fake_rt_view.view != NULL, "1O alloc fake_rt_view.view");
+    if (!fake_rt_view.view)
+    {
+        ID3D12GraphicsCommandList10_Release(iface);
+        ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+        goto out_1o;
+    }
+    fake_rt_view.view->vk_image_view = (VkImageView)(uintptr_t)0x9801u;
+    fake_rt_view.view->format = &fake_rt_fmt;
+    fake_rt_view.view->info.texture.layer_count = 1;
+    rtv_h.ptr = (SIZE_T)&fake_rt_view;
+
+    ID3D12GraphicsCommandList10_OMSetRenderTargets(iface, 1, &rtv_h, FALSE, NULL);
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_a.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs->ID3D12RootSignature_iface);
+    CHECK(list->graphics_bindings.pure_heap_push, "1O SetGraphicsRootSignature must cache pure_heap_push");
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc);
+    ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(iface, 0, 0x41000000ull);
+    ID3D12GraphicsCommandList10_SetGraphicsRootDescriptorTable(iface, 1, make_embedded_table_handle(device, 7));
+
+    ibv.BufferLocation = 0x81000000ull;
+    ibv.SizeInBytes = 512;
+    ibv.Format = DXGI_FORMAT_R16_UINT;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+
+    vbv.BufferLocation = 0x82000000ull;
+    vbv.SizeInBytes = 1024;
+    vbv.StrideInBytes = 32;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv);
+    CHECK(list->dynamic_state.unaligned_vbo_offsets_mask == 0,
+            "1O aligned VBO must keep unaligned_vbo_offsets_mask == 0 (got %#x)",
+            list->dynamic_state.unaligned_vbo_offsets_mask);
+
+    /* Cold draw enters render pass; inline_queues skips dead estimated_cost increments. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.draw_indexed_calls == 1 && list->cmd.estimated_cost == 0 &&
+            list->fast_draw_blockers == 0 &&
+            list->dynamic_state.rasterization_samples == VK_SAMPLE_COUNT_1_BIT,
+            "1O inline_queues cold draw mismatch (cost=%u blk=%#x samples=%u)",
+            list->cmd.estimated_cost, list->fast_draw_blockers,
+            (unsigned int)list->dynamic_state.rasterization_samples);
+
+    /* Pure direct-VA IB + 1-slot VB churn handled inline in can_fast_draw(). */
+    ibv.BufferLocation = 0x81000400ull;
+    vbv.BufferLocation = 0x82000800ull;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv);
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 12, 1, 0, 0, 0);
+    CHECK(g_mock.bind_ib3_calls == 1 && g_mock.last_ib3_info.addressRange.address == 0x81000400ull &&
+            g_mock.bind_vb3_calls == 1 && g_mock.last_vb3_first == 0 && g_mock.last_vb3_count == 1 &&
+            g_mock.last_vb3_infos[0].addressRange.address == 0x82000800ull &&
+            g_mock.draw_indexed_calls == 1 && list->fast_draw_blockers == 0 &&
+            list->dynamic_state.dirty_flags == 0 && list->cmd.estimated_cost == 0,
+            "1O inline direct-VA IB+VB churn failed (ib=%u vb=%u draw=%u blk=%#x dirty=%#x)",
+            g_mock.bind_ib3_calls, g_mock.bind_vb3_calls, g_mock.draw_indexed_calls,
+            list->fast_draw_blockers, list->dynamic_state.dirty_flags);
+
+    /* Fast-bind PSO switch (pso_a -> pso_b) with aligned slot 0: skips check_vbo_alignment (0 VB rebinds). */
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_b.ID3D12PipelineState_iface);
+    CHECK((list->dynamic_state.dirty_flags & VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK) != 0,
+            "1O fast_bind_eligible PSO switch must still dirty changed stencil write mask");
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.bind_pipeline_calls == 1 && g_mock.last_bound_pipeline == pso_b.graphics.pipeline &&
+            g_mock.bind_vb3_calls == 0 && g_mock.set_stencil_write_mask_calls == 1 &&
+            g_mock.draw_indexed_calls == 1,
+            "1O fast_bind_eligible PSO switch with aligned VBs must not rebind VBs (pipe=%u vb=%u swm=%u)",
+            g_mock.bind_pipeline_calls, g_mock.bind_vb3_calls, g_mock.set_stencil_write_mask_calls);
+
+    /* Bind unaligned VB on slot 1 with pso_c (byte-aligned slot 1 -> binds unaligned cleanly, leaving bit 1 set). */
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_c.ID3D12PipelineState_iface);
+    vbv.BufferLocation = 0x83000002ull;
+    vbv.SizeInBytes = 256;
+    vbv.StrideInBytes = 16;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 1, 1, &vbv);
+    CHECK(list->dynamic_state.unaligned_vbo_offsets_mask == (1u << 1),
+            "1O unaligned slot 1 VBO must set bit 1 in unaligned_vbo_offsets_mask (got %#x)",
+            list->dynamic_state.unaligned_vbo_offsets_mask);
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.bind_vb3_calls == 1 && g_mock.last_vb3_first == 1 &&
+            g_mock.last_vb3_infos[0].addressRange.address == 0x83000002ull &&
+            list->dynamic_state.dirty_vbos == 0 &&
+            list->dynamic_state.unaligned_vbo_offsets_mask == (1u << 1),
+            "1O byte-aligned pso_c must keep slot 1 unaligned and keep bit 1 latched");
+
+    /* Switch to pso_b (4B-aligned slot 1): unaligned_vbo_offsets_mask triggers check_vbo_alignment & clamps slot 1! */
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_b.ID3D12PipelineState_iface);
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
+    CHECK(g_mock.bind_pipeline_calls == 1 && g_mock.bind_vb3_calls == 1 &&
+            g_mock.last_vb3_first == 1 && g_mock.last_vb3_infos[0].addressRange.address == 0x83000000ull &&
+            list->dynamic_state.unaligned_vbo_offsets_mask == 0,
+            "1O unaligned_vbo_offsets_mask must trigger check_vbo_alignment and clamp slot 1 (vb=%u addr=%#"PRIx64" mask=%#x)",
+            g_mock.bind_vb3_calls, g_mock.last_vb3_infos[0].addressRange.address,
+            list->dynamic_state.unaligned_vbo_offsets_mask);
+
+    /* Non-fast_bind_eligible PSO slow fallback in SetPipelineState (depth bias + multiple_viewports) & recovery. */
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_slow.ID3D12PipelineState_iface);
+    CHECK((list->dynamic_state.dirty_flags & (VKD3D_DYNAMIC_STATE_DEPTH_BIAS |
+            VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR)) ==
+            (VKD3D_DYNAMIC_STATE_DEPTH_BIAS | VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR) &&
+            list->dynamic_state.multiple_viewports,
+            "1O slow PSO fallback must dirty depth_bias and multiple_viewports (dirty=%#x mv=%d)",
+            list->dynamic_state.dirty_flags, list->dynamic_state.multiple_viewports);
+
+    list->dynamic_state.dirty_flags = 0;
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_a.ID3D12PipelineState_iface);
+    CHECK(!list->dynamic_state.multiple_viewports &&
+            (list->dynamic_state.dirty_flags & (VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR)) ==
+            (VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR),
+            "1O leaving multiple_viewports PSO to fast_bind_eligible PSO must clear multiple_viewports and dirty vp/sc");
+
+    /* Slow-path fallback in try_fast_draw_churn: !fast_bind_eligible with SAMPLE_LOCATIONS must bail out. */
+    {
+        struct d3d12_pipeline_state pso_sl;
+        init_graphics_pso(&pso_sl, device, (VkPipeline)(uintptr_t)0xf05u);
+        pso_sl.graphics.pipeline_dynamic_states |= VKD3D_DYNAMIC_STATE_SAMPLE_LOCATIONS;
+        pso_sl.graphics.fast_bind_eligible = false;
+        list->dynamic_state.dirty_flags = 0;
+        ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_sl.ID3D12PipelineState_iface);
+        CHECK(!d3d12_command_list_debug_try_fast_draw_churn(list, VKD3D_PIPELINE_TYPE_GRAPHICS, true),
+                "1O non-fast_bind_eligible PSO with SAMPLE_LOCATIONS must bail out of try_fast_draw_churn");
+    }
+
+    /* Unaligned VBO set right before Reset must be cleared by Reset(). */
+    vbv.BufferLocation = 0x84000001ull;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv);
+    CHECK((list->dynamic_state.unaligned_vbo_offsets_mask & 1u) != 0,
+            "1O unaligned slot 0 must set bit 0 before Reset");
+    hr = ID3D12GraphicsCommandList10_Close(iface);
+    CHECK(SUCCEEDED(hr), "1O Close failed: %#x", (unsigned int)hr);
+    hr = ID3D12GraphicsCommandList10_Reset(iface, &alloc->ID3D12CommandAllocator_iface, NULL);
+    CHECK(SUCCEEDED(hr), "1O Reset failed: %#x", (unsigned int)hr);
+    CHECK(list->dynamic_state.unaligned_vbo_offsets_mask == 0 && !list->graphics_bindings.pure_heap_push,
+            "1O Reset must clear unaligned_vbo_offsets_mask (%#x) and pure_heap_push (%d)",
+            list->dynamic_state.unaligned_vbo_offsets_mask, list->graphics_bindings.pure_heap_push);
+
+    /* 2. Multi-range CopyDescriptors_embedded_32_16_planar: single-dst gather & 1-to-1 scatter. */
+    for (i = 0; i < sizeof(src_region); ++i)
+        src_region[i] = (uint8_t)(0x11u + i * 3u);
+
+    /* 2a. Single-dst gather: 1 GPU dst (size 4), 4 individual srcs (mix of CPU |10 and GPU |0). */
+    dst_handles[0].ptr = (SIZE_T)(uintptr_t)dst_region;
+    dst_size = 4;
+    src_handles[0].ptr = (SIZE_T)((uintptr_t)(src_region + 0 * 32) | 10u);
+    src_handles[1].ptr = (SIZE_T)((uintptr_t)(src_region + 2 * 32));
+    src_handles[2].ptr = (SIZE_T)((uintptr_t)(src_region + 5 * 32) | 10u);
+    src_handles[3].ptr = (SIZE_T)((uintptr_t)(src_region + 7 * 32));
+    memset(dst_region, 0x66u, sizeof(dst_region));
+    vkd3d_tls_has_non_temporal_writes = false;
+    ID3D12Device15_CopyDescriptors(&device->ID3D12Device_iface,
+            1, dst_handles, &dst_size, 4, src_handles, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    CHECK(vkd3d_tls_has_non_temporal_writes, "1O gather GPU-dest must note NT write");
+    vkd3d_flush_non_temporal_writes();
+    CHECK(memcmp(dst_region + 0 * 32, src_region + 0 * 32, 32) == 0 &&
+            memcmp(dst_region + 1 * 32, src_region + 2 * 32, 32) == 0 &&
+            memcmp(dst_region + 2 * 32, src_region + 5 * 32, 32) == 0 &&
+            memcmp(dst_region + 3 * 32, src_region + 7 * 32, 32) == 0 &&
+            dst_region[128] == 0x66u && dst_region[1024] == 0x66u,
+            "1O single-dst gather GPU-dest payload mismatch");
+
+    /* 2b. Single-dst gather count clipping: NULL dst_range_sizes (implies 1), dst_size=2, dst_size=0. */
+    memset(dst_region, 0x66u, sizeof(dst_region));
+    vkd3d_tls_has_non_temporal_writes = false;
+    ID3D12Device15_CopyDescriptors(&device->ID3D12Device_iface,
+            1, dst_handles, NULL, 4, src_handles, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    CHECK(vkd3d_tls_has_non_temporal_writes, "1O gather NULL dst_size (1) must note NT write");
+    vkd3d_flush_non_temporal_writes();
+    CHECK(memcmp(dst_region, src_region, 32) == 0 && dst_region[32] == 0x66u,
+            "1O gather NULL dst_size must clip to 1 descriptor");
+
+    memset(dst_region, 0x66u, sizeof(dst_region));
+    dst_size = 2;
+    ID3D12Device15_CopyDescriptors(&device->ID3D12Device_iface,
+            1, dst_handles, &dst_size, 4, src_handles, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    vkd3d_flush_non_temporal_writes();
+    CHECK(memcmp(dst_region + 0 * 32, src_region + 0 * 32, 32) == 0 &&
+            memcmp(dst_region + 1 * 32, src_region + 2 * 32, 32) == 0 &&
+            dst_region[64] == 0x66u,
+            "1O gather dst_size=2 must clip to 2 descriptors");
+
+    memset(dst_region, 0x66u, sizeof(dst_region));
+    dst_size = 0;
+    vkd3d_tls_has_non_temporal_writes = false;
+    ID3D12Device15_CopyDescriptors(&device->ID3D12Device_iface,
+            1, dst_handles, &dst_size, 4, src_handles, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    CHECK(!vkd3d_tls_has_non_temporal_writes && dst_region[0] == 0x66u,
+            "1O gather dst_size=0 must copy 0 descriptors and not note NT write");
+
+    /* 2c. 1-to-1 scatter: mixed GPU (NT) and CPU (cached + metadata) destinations. */
+    dst_handles[0].ptr = (SIZE_T)(uintptr_t)(dst_region + 0 * 32);
+    dst_handles[1].ptr = (SIZE_T)((uintptr_t)(dst_region + 3 * 32) | 10u);
+    dst_handles[2].ptr = (SIZE_T)(uintptr_t)(dst_region + 6 * 32);
+    dst_handles[3].ptr = (SIZE_T)((uintptr_t)(dst_region + 9 * 32) | 10u);
+    src_handles[0].ptr = (SIZE_T)((uintptr_t)(src_region + 1 * 32) | 10u);
+    src_handles[1].ptr = (SIZE_T)((uintptr_t)(src_region + 3 * 32) | 10u);
+    src_handles[2].ptr = (SIZE_T)((uintptr_t)(src_region + 4 * 32) | 10u);
+    src_handles[3].ptr = (SIZE_T)((uintptr_t)(src_region + 6 * 32) | 10u);
+    memset(dst_region, 0x55u, sizeof(dst_region));
+    vkd3d_tls_has_non_temporal_writes = false;
+    ID3D12Device15_CopyDescriptors(&device->ID3D12Device_iface,
+            4, dst_handles, NULL, 4, src_handles, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    CHECK(vkd3d_tls_has_non_temporal_writes, "1O mixed scatter with GPU dests must note NT write");
+    vkd3d_flush_non_temporal_writes();
+    CHECK(memcmp(dst_region + 0 * 32, src_region + 1 * 32, 32) == 0 && dst_region[1024 + 0 * 32] == 0x55u &&
+            memcmp(dst_region + 3 * 32, src_region + 3 * 32, 32) == 0 &&
+            memcmp(dst_region + 1024 + 3 * 32, src_region + 1024 + 3 * 32, 32) == 0 &&
+            memcmp(dst_region + 6 * 32, src_region + 4 * 32, 32) == 0 && dst_region[1024 + 6 * 32] == 0x55u &&
+            memcmp(dst_region + 9 * 32, src_region + 6 * 32, 32) == 0 &&
+            memcmp(dst_region + 1024 + 9 * 32, src_region + 1024 + 6 * 32, 32) == 0,
+            "1O mixed 1-to-1 scatter payload/metadata mismatch");
+
+    /* 2d. 1-to-1 scatter: all CPU destinations must NOT note NT write. */
+    dst_handles[0].ptr = (SIZE_T)((uintptr_t)(dst_region + 0 * 32) | 10u);
+    dst_handles[1].ptr = (SIZE_T)((uintptr_t)(dst_region + 1 * 32) | 10u);
+    memset(dst_region, 0x55u, sizeof(dst_region));
+    vkd3d_tls_has_non_temporal_writes = false;
+    ID3D12Device15_CopyDescriptors(&device->ID3D12Device_iface,
+            2, dst_handles, NULL, 2, src_handles, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    CHECK(!vkd3d_tls_has_non_temporal_writes &&
+            memcmp(dst_region + 0 * 32, src_region + 1 * 32, 32) == 0 &&
+            memcmp(dst_region + 1024 + 0 * 32, src_region + 1024 + 1 * 32, 32) == 0 &&
+            memcmp(dst_region + 1 * 32, src_region + 3 * 32, 32) == 0 &&
+            memcmp(dst_region + 1024 + 1 * 32, src_region + 1024 + 3 * 32, 32) == 0,
+            "1O all-CPU 1-to-1 scatter must stay cached and copy metadata");
+
+    /* 3. Batched 1x vkWriteResourceDescriptorsEXT for buffer SRV/UAV heap + NT vs cached view writer. */
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+        D3D12_CONSTANT_BUFFER_VIEW_DESC cbv_desc;
+
+        memset(&srv_desc, 0, sizeof(srv_desc));
+        srv_desc.Format = DXGI_FORMAT_UNKNOWN;
+        srv_desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv_desc.Buffer.NumElements = 16;
+        srv_desc.Buffer.StructureByteStride = 16;
+
+        memset(dst_region, 0, 64);
+        mock_reset_counters();
+        vkd3d_tls_has_non_temporal_writes = false;
+        d3d12_desc_create_srv_heap((vkd3d_cpu_descriptor_va_t)(uintptr_t)dst_region, device, NULL, &srv_desc);
+        CHECK(g_mock.write_resource_desc_calls == 1 && g_mock.last_write_resource_desc_count == 2 &&
+                vkd3d_tls_has_non_temporal_writes && dst_region[0] != 0 && dst_region[16] != 0,
+                "1O buffer SRV heap must batch 2 writes into 1 vkWriteResourceDescriptorsEXT + NT store (calls=%u cnt=%u)",
+                g_mock.write_resource_desc_calls, g_mock.last_write_resource_desc_count);
+        vkd3d_flush_non_temporal_writes();
+
+        memset(&uav_desc, 0, sizeof(uav_desc));
+        uav_desc.Format = DXGI_FORMAT_UNKNOWN;
+        uav_desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav_desc.Buffer.NumElements = 16;
+        uav_desc.Buffer.StructureByteStride = 16;
+
+        memset(dst_region, 0, 64);
+        mock_reset_counters();
+        vkd3d_tls_has_non_temporal_writes = false;
+        d3d12_desc_create_uav_heap((vkd3d_cpu_descriptor_va_t)(uintptr_t)dst_region, device, NULL, NULL, &uav_desc);
+        CHECK(g_mock.write_resource_desc_calls == 1 && g_mock.last_write_resource_desc_count == 2 &&
+                vkd3d_tls_has_non_temporal_writes && dst_region[0] != 0 && dst_region[16] != 0,
+                "1O buffer UAV heap must batch 2 writes into 1 vkWriteResourceDescriptorsEXT + NT store (calls=%u cnt=%u)",
+                g_mock.write_resource_desc_calls, g_mock.last_write_resource_desc_count);
+        vkd3d_flush_non_temporal_writes();
+
+        memset(&cbv_desc, 0, sizeof(cbv_desc));
+        cbv_desc.BufferLocation = 0x90000000ull;
+        cbv_desc.SizeInBytes = 256;
+        memset(dst_region, 0, 64);
+        mock_reset_counters();
+        vkd3d_tls_has_non_temporal_writes = false;
+        d3d12_desc_create_cbv_heap((vkd3d_cpu_descriptor_va_t)((uintptr_t)dst_region | 10u), device, &cbv_desc);
+        CHECK(g_mock.write_resource_desc_calls == 1 && !vkd3d_tls_has_non_temporal_writes &&
+                dst_region[16] != 0,
+                "1O CPU-heap CBV must use cached fallback without noting NT write");
+    }
+
+    free(fake_rt_view.view);
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+out_1o:
+    if (rs)
+        rs_test_release_root_signature(rs);
+    destroy_test_device(device);
+}
+
 int main(void)
 {
     test_concert_coalesced_fast_draw();
@@ -3390,6 +3839,7 @@ int main(void)
     test_fast_path_1l_dynamic_churn_topology_and_dispatch();
     test_fast_path_1m_stencil_root_va_and_vb_cache();
     test_fast_path_1n_copy_pure_heap_and_direct_va();
+    test_fast_path_1o_vbo_align_fast_bind_inline_vb_ib_and_copy();
 
     if (failures)
     {
