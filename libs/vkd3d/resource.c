@@ -11850,6 +11850,12 @@ HRESULT d3d12_query_heap_create(struct d3d12_device *device, const D3D12_QUERY_H
     VkResult vr;
     HRESULT hr;
 
+    if (desc->Type == D3D12_QUERY_HEAP_TYPE_SO_STATISTICS && !device->vk_info.EXT_transform_feedback)
+    {
+        WARN("SO_STATISTICS query heap requested without EXT_transform_feedback.\n");
+        return E_NOTIMPL;
+    }
+
     if (!(object = vkd3d_calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 

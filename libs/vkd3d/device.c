@@ -2698,10 +2698,14 @@ static HRESULT vkd3d_init_device_caps(struct d3d12_device *device,
         return E_INVALIDARG;
     }
 
-    if (!physical_device_info->xfb_properties.transformFeedbackQueries)
+    if (!physical_device_info->xfb_features.transformFeedback ||
+            !physical_device_info->xfb_properties.transformFeedbackQueries)
     {
-        ERR("Lacking support for transform feedback.\n");
-        return E_INVALIDARG;
+        WARN("Lacking support for transform feedback queries; disabling EXT_transform_feedback.\n");
+        vulkan_info->EXT_transform_feedback = false;
+        vulkan_info->rasterization_stream = false;
+        physical_device_info->xfb_features.transformFeedback = VK_FALSE;
+        physical_device_info->xfb_features.geometryStreams = VK_FALSE;
     }
 
     single_storage_texel =
@@ -3895,6 +3899,8 @@ static HRESULT d3d12_device_create_query_pool(struct d3d12_device *device, uint3
             break;
 
         case VKD3D_QUERY_TYPE_INDEX_TRANSFORM_FEEDBACK:
+            if (!device->vk_info.EXT_transform_feedback)
+                return E_NOTIMPL;
             pool_info.queryType = VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
             pool_info.queryCount = 128;
             break;

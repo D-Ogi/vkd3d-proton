@@ -326,6 +326,7 @@ static struct d3d12_device *create_mock_device(void)
     device->device_info.properties2.properties.limits.maxFramebufferLayers = 2048;
     device->device_info.properties2.properties.limits.minStorageBufferOffsetAlignment = 16;
     device->vk_info.device_limits = device->device_info.properties2.properties.limits;
+    device->vk_info.EXT_transform_feedback = true;
 
     device->meta_ops.query.vk_gather_pipeline_layout = (VkPipelineLayout)(uintptr_t)0xA001u;
     device->meta_ops.query.vk_gather_occlusion_pipeline = (VkPipeline)(uintptr_t)0xA002u;
