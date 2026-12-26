@@ -57,8 +57,18 @@ static struct
     VkBindVertexBuffer3InfoKHR last_vb3_infos[2];
     unsigned int set_viewport_calls;
     unsigned int set_scissor_calls;
+    unsigned int set_topology_calls;
+    VkPrimitiveTopology last_topology;
+    unsigned int set_blend_constants_calls;
+    float last_blend_constants[4];
     unsigned int set_prim_restart_calls;
     unsigned int set_stencil_ref_calls;
+    unsigned int set_stencil_write_mask_calls;
+    unsigned int set_rasterization_samples_calls;
+    unsigned int begin_cond_render_calls;
+    unsigned int end_cond_render_calls;
+    unsigned int pipeline_barrier2_calls;
+    uint32_t last_dispatch_xyz[3];
     unsigned int bind_resource_heap_calls;
     unsigned int bind_sampler_heap_calls;
     unsigned int begin_rendering_calls;
@@ -93,8 +103,18 @@ static void mock_reset_counters(void)
     memset(g_mock.last_vb3_infos, 0, sizeof(g_mock.last_vb3_infos));
     g_mock.set_viewport_calls = 0;
     g_mock.set_scissor_calls = 0;
+    g_mock.set_topology_calls = 0;
+    g_mock.last_topology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    g_mock.set_blend_constants_calls = 0;
+    memset(g_mock.last_blend_constants, 0, sizeof(g_mock.last_blend_constants));
     g_mock.set_prim_restart_calls = 0;
     g_mock.set_stencil_ref_calls = 0;
+    g_mock.set_stencil_write_mask_calls = 0;
+    g_mock.set_rasterization_samples_calls = 0;
+    g_mock.begin_cond_render_calls = 0;
+    g_mock.end_cond_render_calls = 0;
+    g_mock.pipeline_barrier2_calls = 0;
+    memset(g_mock.last_dispatch_xyz, 0, sizeof(g_mock.last_dispatch_xyz));
     g_mock.bind_resource_heap_calls = 0;
     g_mock.bind_sampler_heap_calls = 0;
     g_mock.begin_rendering_calls = 0;
@@ -197,7 +217,43 @@ static void VKAPI_CALL mock_vkCmdBindSamplerHeapEXT(VkCommandBuffer cmd,
 
 static void VKAPI_CALL mock_vkCmdSetPrimitiveTopology(VkCommandBuffer cmd, VkPrimitiveTopology topo)
 {
-    (void)cmd; (void)topo;
+    (void)cmd;
+    g_mock.set_topology_calls++;
+    g_mock.last_topology = topo;
+}
+
+static void VKAPI_CALL mock_vkCmdSetBlendConstants(VkCommandBuffer cmd, const float blendConstants[4])
+{
+    (void)cmd;
+    g_mock.set_blend_constants_calls++;
+    memcpy(g_mock.last_blend_constants, blendConstants, sizeof(g_mock.last_blend_constants));
+}
+
+static void VKAPI_CALL mock_vkCmdSetStencilWriteMask(VkCommandBuffer cmd,
+        VkStencilFaceFlags faceMask, uint32_t writeMask)
+{
+    (void)cmd; (void)faceMask; (void)writeMask;
+    g_mock.set_stencil_write_mask_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdSetRasterizationSamplesEXT(VkCommandBuffer cmd,
+        VkSampleCountFlagBits samples)
+{
+    (void)cmd; (void)samples;
+    g_mock.set_rasterization_samples_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdBeginConditionalRenderingEXT(VkCommandBuffer cmd,
+        const VkConditionalRenderingBeginInfoEXT *info)
+{
+    (void)cmd; (void)info;
+    g_mock.begin_cond_render_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdEndConditionalRenderingEXT(VkCommandBuffer cmd)
+{
+    (void)cmd;
+    g_mock.end_cond_render_calls++;
 }
 
 static void VKAPI_CALL mock_vkCmdBindIndexBuffer2KHR(VkCommandBuffer cmd,
@@ -268,6 +324,7 @@ static void VKAPI_CALL mock_vkCmdPipelineBarrier2(VkCommandBuffer cmd,
         const VkDependencyInfo *pDependencyInfo)
 {
     (void)cmd; (void)pDependencyInfo;
+    g_mock.pipeline_barrier2_calls++;
 }
 
 static void VKAPI_CALL mock_vkCmdBeginRendering(VkCommandBuffer cmd,
@@ -335,8 +392,11 @@ static void VKAPI_CALL mock_vkCmdDrawIndexed(VkCommandBuffer cmd,
 static void VKAPI_CALL mock_vkCmdDispatch(VkCommandBuffer cmd,
         uint32_t x, uint32_t y, uint32_t z)
 {
-    (void)cmd; (void)x; (void)y; (void)z;
+    (void)cmd;
     g_mock.dispatch_calls++;
+    g_mock.last_dispatch_xyz[0] = x;
+    g_mock.last_dispatch_xyz[1] = y;
+    g_mock.last_dispatch_xyz[2] = z;
 }
 
 static void VKAPI_CALL mock_vkCmdBindDescriptorSets(VkCommandBuffer cmd,
@@ -400,6 +460,11 @@ static struct d3d12_device *create_test_device(enum rs_test_binding_model model)
     device->vk_procs.vkCmdBindResourceHeapEXT = mock_vkCmdBindResourceHeapEXT;
     device->vk_procs.vkCmdBindSamplerHeapEXT = mock_vkCmdBindSamplerHeapEXT;
     device->vk_procs.vkCmdSetPrimitiveTopology = mock_vkCmdSetPrimitiveTopology;
+    device->vk_procs.vkCmdSetBlendConstants = mock_vkCmdSetBlendConstants;
+    device->vk_procs.vkCmdSetStencilWriteMask = mock_vkCmdSetStencilWriteMask;
+    device->vk_procs.vkCmdSetRasterizationSamplesEXT = mock_vkCmdSetRasterizationSamplesEXT;
+    device->vk_procs.vkCmdBeginConditionalRenderingEXT = mock_vkCmdBeginConditionalRenderingEXT;
+    device->vk_procs.vkCmdEndConditionalRenderingEXT = mock_vkCmdEndConditionalRenderingEXT;
     device->vk_procs.vkCmdBindIndexBuffer2KHR = mock_vkCmdBindIndexBuffer2KHR;
     device->vk_procs.vkCmdBindVertexBuffers2 = mock_vkCmdBindVertexBuffers2;
     device->vk_procs.vkCmdBindVertexBuffers3KHR = mock_vkCmdBindVertexBuffers3KHR;
@@ -1825,7 +1890,7 @@ static void test_fast_path_1h_inline_churn_and_dispatch_mesh(void)
     ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
 
-    /* 4. Incompatible PSO (extra dynamic state STENCIL_REFERENCE) must bail cleanly to slow path. */
+    /* 4. PSO switch adding STENCIL_REFERENCE updates active_flags and emits stencil reference. */
     mock_reset_counters();
     ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_incompat.ID3D12PipelineState_iface);
     ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 6, 1, 0, 0, 0);
@@ -1833,7 +1898,7 @@ static void test_fast_path_1h_inline_churn_and_dispatch_mesh(void)
             g_mock.last_bound_pipeline == pso_incompat.graphics.pipeline &&
             list->dynamic_state.active_flags == pso_incompat.graphics.pipeline_dynamic_states &&
             list->fast_draw_blockers == 0,
-            "incompatible dynamic-state PSO switch must fall back and emit new dynamic state (sr=%u flags=%#x)",
+            "dynamic-state PSO switch adding STENCIL_REFERENCE must emit new dynamic state (sr=%u flags=%#x)",
             g_mock.set_stencil_ref_calls, list->dynamic_state.active_flags);
 
     /* 5. DSV write promotion must refuse inline PSO switch inside try_fast_draw_churn
@@ -2394,6 +2459,438 @@ static void test_fast_path_1j_copy_utils_and_vbo_addr1(void)
     destroy_test_device(device);
 }
 
+static void test_fast_path_1l_dynamic_churn_topology_and_dispatch(void)
+{
+    struct d3d12_device *device;
+    struct d3d12_command_allocator *alloc = NULL;
+    struct d3d12_command_list *list;
+    d3d12_command_list_iface *iface;
+    struct d3d12_root_signature *rs_gfx = NULL, *rs_comp = NULL;
+    struct d3d12_pipeline_state pso_dyn, pso_dyn_vb, pso_static_topo, pso_disallowed_dyn, mesh1, mesh2;
+    struct d3d12_pipeline_state comp1, comp2, comp_barrier;
+    struct vkd3d_unique_resource ib1, vb1;
+    struct vkd3d_format fake_rt_fmt;
+    struct d3d12_resource fake_rt_res;
+    struct d3d12_rtv_desc fake_rt_view;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv_h;
+    D3D12_ROOT_PARAMETER1 root_param;
+    D3D12_ROOT_SIGNATURE_DESC1 rs_desc;
+    D3D12_VIEWPORT vp1 = { 0.0f, 0.0f, 800.0f, 600.0f, 0.0f, 1.0f };
+    D3D12_VIEWPORT vp2 = { 10.0f, 20.0f, 640.0f, 480.0f, 0.0f, 1.0f };
+    D3D12_RECT sc1 = { 0, 0, 800, 600 };
+    D3D12_RECT sc2 = { 10, 20, 650, 500 };
+    FLOAT blend1[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+    FLOAT blend2[4] = { 1.0f, 0.0f, 0.5f, 0.25f };
+    D3D12_INDEX_BUFFER_VIEW ibv;
+    D3D12_VERTEX_BUFFER_VIEW vbv;
+    HRESULT hr;
+
+    mock_reset_all();
+    device = create_test_device(RS_TEST_DESCRIPTOR_HEAP);
+    CHECK(device != NULL, "create_test_device failed for 1L test");
+    if (!device)
+        return;
+
+    memset(&root_param, 0, sizeof(root_param));
+    root_param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    root_param.Constants.ShaderRegister = 0;
+    root_param.Constants.Num32BitValues = 4;
+    root_param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    memset(&rs_desc, 0, sizeof(rs_desc));
+    rs_desc.NumParameters = 1;
+    rs_desc.pParameters = &root_param;
+    hr = rs_test_create_root_signature(device, &rs_desc, &rs_gfx);
+    CHECK(SUCCEEDED(hr) && rs_gfx != NULL, "1L rs_gfx create failed");
+    hr = rs_test_create_root_signature(device, &rs_desc, &rs_comp);
+    CHECK(SUCCEEDED(hr) && rs_comp != NULL, "1L rs_comp create failed");
+    if (!rs_gfx || !rs_comp)
+    {
+        if (rs_gfx)
+            rs_test_release_root_signature(rs_gfx);
+        if (rs_comp)
+            rs_test_release_root_signature(rs_comp);
+        destroy_test_device(device);
+        return;
+    }
+
+    list = create_test_list(device, &alloc);
+    iface = &list->ID3D12GraphicsCommandList_iface;
+
+    init_graphics_pso(&pso_dyn, device, (VkPipeline)(uintptr_t)0xc01u);
+    pso_dyn.graphics.pipeline_dynamic_states =
+            VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR |
+            VKD3D_DYNAMIC_STATE_TOPOLOGY | VKD3D_DYNAMIC_STATE_BLEND_CONSTANTS |
+            VKD3D_DYNAMIC_STATE_STENCIL_REFERENCE | VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK |
+            VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART;
+
+    init_graphics_pso(&pso_dyn_vb, device, (VkPipeline)(uintptr_t)0xc02u);
+    pso_dyn_vb.graphics.pipeline_dynamic_states =
+            pso_dyn.graphics.pipeline_dynamic_states | VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+    pso_dyn_vb.graphics.vertex_buffer_mask = 0x1u;
+
+    init_graphics_pso(&pso_static_topo, device, (VkPipeline)(uintptr_t)0xc03u);
+    pso_static_topo.graphics.pipeline_dynamic_states =
+            VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR;
+
+    init_graphics_pso(&pso_disallowed_dyn, device, (VkPipeline)(uintptr_t)0xc04u);
+    pso_disallowed_dyn.graphics.pipeline_dynamic_states =
+            pso_dyn.graphics.pipeline_dynamic_states | VKD3D_DYNAMIC_STATE_RASTERIZATION_SAMPLES;
+
+    init_graphics_pso(&mesh1, device, (VkPipeline)(uintptr_t)0xc11u);
+    mesh1.pipeline_type = VKD3D_PIPELINE_TYPE_MESH_GRAPHICS;
+    mesh1.graphics.stage_flags = VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    mesh1.graphics.pipeline_dynamic_states =
+            VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR |
+            VKD3D_DYNAMIC_STATE_BLEND_CONSTANTS;
+
+    init_graphics_pso(&mesh2, device, (VkPipeline)(uintptr_t)0xc12u);
+    mesh2.pipeline_type = VKD3D_PIPELINE_TYPE_MESH_GRAPHICS;
+    mesh2.graphics.stage_flags = VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    mesh2.graphics.pipeline_dynamic_states =
+            VKD3D_DYNAMIC_STATE_VIEWPORT | VKD3D_DYNAMIC_STATE_SCISSOR |
+            VKD3D_DYNAMIC_STATE_BLEND_CONSTANTS | VKD3D_DYNAMIC_STATE_STENCIL_REFERENCE;
+
+    init_compute_pso(&comp1, device, (VkPipeline)(uintptr_t)0xc21u);
+    init_compute_pso(&comp2, device, (VkPipeline)(uintptr_t)0xc22u);
+    init_compute_pso(&comp_barrier, device, (VkPipeline)(uintptr_t)0xc23u);
+    comp_barrier.compute.code.meta.flags = VKD3D_SHADER_META_FLAG_FORCE_COMPUTE_BARRIER_AFTER_DISPATCH;
+
+    memset(&ib1, 0, sizeof(ib1));
+    ib1.vk_buffer = (VkBuffer)(uintptr_t)0xc300u;
+    ib1.va = 0x97000000ull;
+    ib1.size = 4096;
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &ib1);
+
+    memset(&vb1, 0, sizeof(vb1));
+    vb1.vk_buffer = (VkBuffer)(uintptr_t)0xc301u;
+    vb1.va = 0x98000000ull;
+    vb1.size = 4096;
+    vkd3d_va_map_insert(&device->memory_allocator.va_map, &vb1);
+
+    memset(&fake_rt_fmt, 0, sizeof(fake_rt_fmt));
+    fake_rt_fmt.vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+    fake_rt_fmt.vk_aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
+    memset(&fake_rt_res, 0, sizeof(fake_rt_res));
+    fake_rt_res.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    fake_rt_res.desc.Width = 800;
+    fake_rt_res.desc.Height = 600;
+    fake_rt_res.desc.DepthOrArraySize = 1;
+    fake_rt_res.desc.MipLevels = 1;
+    fake_rt_res.desc.SampleDesc.Count = 1;
+    fake_rt_res.format = &fake_rt_fmt;
+    fake_rt_res.res.vk_image = (VkImage)(uintptr_t)0xc701u;
+    memset(&fake_rt_view, 0, sizeof(fake_rt_view));
+    fake_rt_view.resource = &fake_rt_res;
+    fake_rt_view.format = &fake_rt_fmt;
+    fake_rt_view.width = 800;
+    fake_rt_view.height = 600;
+    fake_rt_view.layer_count = 1;
+    fake_rt_view.sample_count = 1;
+    fake_rt_view.view = (struct vkd3d_view *)calloc(1, sizeof(*fake_rt_view.view));
+    CHECK(fake_rt_view.view != NULL, "1L alloc fake_rt_view.view");
+    if (!fake_rt_view.view)
+        goto out_1l;
+    fake_rt_view.view->vk_image_view = (VkImageView)(uintptr_t)0xc801u;
+    fake_rt_view.view->format = &fake_rt_fmt;
+    fake_rt_view.view->info.texture.layer_count = 1;
+    rtv_h.ptr = (SIZE_T)&fake_rt_view;
+
+    /* Prime graphics render pass + 1x MSAA RTV + IB + steady state. */
+    ID3D12GraphicsCommandList10_OMSetRenderTargets(iface, 1, &rtv_h, FALSE, NULL);
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_dyn.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetGraphicsRootSignature(iface, &rs_gfx->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp1);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc1);
+    ibv.BufferLocation = ib1.va;
+    ibv.SizeInBytes = 256;
+    ibv.Format = DXGI_FORMAT_R16_UINT;
+    ID3D12GraphicsCommandList10_IASetIndexBuffer(iface, &ibv);
+    vbv.BufferLocation = vb1.va;
+    vbv.SizeInBytes = 256;
+    vbv.StrideInBytes = 16;
+    ID3D12GraphicsCommandList10_IASetVertexBuffers(iface, 0, 1, &vbv);
+    ID3D12GraphicsCommandList10_DrawIndexedInstanced(iface, 3, 1, 0, 0, 0);
+    CHECK(list->fast_draw_blockers == 0 && list->dynamic_state.dirty_flags == 0 &&
+            list->dynamic_state.rasterization_samples == VK_SAMPLE_COUNT_1_BIT,
+            "1L prime draw must reach clean fast-draw state (blk=%#x dyn=%#x samples=%u)",
+            list->fast_draw_blockers, list->dynamic_state.dirty_flags,
+            (unsigned int)list->dynamic_state.rasterization_samples);
+
+    /* 1. Dynamic state churn (viewport + scissor + blend factor + stencil ref + stencil write mask)
+     *    explicitly proven to execute inside try_fast_draw_churn (not slow-path fallback). */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp2);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc2);
+    ID3D12GraphicsCommandList10_OMSetBlendFactor(iface, blend1);
+    ID3D12GraphicsCommandList10_OMSetStencilRef(iface, 0x5au);
+    list->dynamic_state.dirty_flags |= VKD3D_DYNAMIC_STATE_STENCIL_WRITE_MASK;
+    CHECK(d3d12_command_list_debug_try_fast_draw_churn(list, VKD3D_PIPELINE_TYPE_GRAPHICS, false),
+            "1L graphics dynamic-state churn must succeed directly inside try_fast_draw_churn");
+    CHECK(g_mock.begin_rendering_calls == 0 && g_mock.bind_pipeline_calls == 0 &&
+            g_mock.set_viewport_calls == 1 && g_mock.set_scissor_calls == 1 &&
+            g_mock.set_blend_constants_calls == 1 &&
+            g_mock.last_blend_constants[0] == 0.25f && g_mock.last_blend_constants[3] == 1.0f &&
+            g_mock.set_stencil_ref_calls == 2 && g_mock.set_stencil_write_mask_calls == 2 &&
+            list->dynamic_state.dirty_flags == 0 && list->fast_draw_blockers == 0,
+            "1L graphics dynamic-state churn failed (vp=%u sc=%u bc=%u sr=%u swm=%u rp=%u blk=%#x)",
+            g_mock.set_viewport_calls, g_mock.set_scissor_calls,
+            g_mock.set_blend_constants_calls, g_mock.set_stencil_ref_calls,
+            g_mock.set_stencil_write_mask_calls, g_mock.begin_rendering_calls, list->fast_draw_blockers);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 6, 1, 0, 0);
+    CHECK(g_mock.draw_calls == 1, "1L post-churn DrawInstanced missing");
+
+    /* 2. Dynamic topology switch (strip_cut DISABLED): keeps current_pipeline valid,
+     *    dirties ONLY TOPOLOGY (not PRIMITIVE_RESTART or PATCH_CONTROL_POINTS). */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+    CHECK(list->current_pipeline == pso_dyn.graphics.pipeline &&
+            (list->fast_draw_blockers & VKD3D_FAST_DRAW_BLOCK_PIPELINE) == 0 &&
+            list->dynamic_state.dirty_flags == VKD3D_DYNAMIC_STATE_TOPOLOGY,
+            "dynamic topology switch must keep pipeline valid and dirty only TOPOLOGY (pipe=0x%llx blk=%#x dyn=%#x)",
+            (unsigned long long)(uintptr_t)list->current_pipeline,
+            list->fast_draw_blockers, list->dynamic_state.dirty_flags);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 4, 1, 0, 0);
+    CHECK(g_mock.draw_calls == 1 && g_mock.bind_pipeline_calls == 0 &&
+            g_mock.set_topology_calls == 1 && g_mock.last_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST &&
+            g_mock.set_prim_restart_calls == 0 && list->dynamic_state.dirty_flags == 0,
+            "dynamic topology draw failed (draw=%u pipe=%u topo=%u last=%u pr=%u)",
+            g_mock.draw_calls, g_mock.bind_pipeline_calls,
+            g_mock.set_topology_calls, (unsigned int)g_mock.last_topology, g_mock.set_prim_restart_calls);
+
+    /* 2b. With strip cut enabled, switching to/from strip topology dirties PRIMITIVE_RESTART,
+     *     while list->list (neither supports restart) dirties only TOPOLOGY. */
+    pso_dyn.graphics.index_buffer_strip_cut_value = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+    list->dynamic_state.index_buffer_strip_cut_value = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF;
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    CHECK(list->current_pipeline == pso_dyn.graphics.pipeline &&
+            list->dynamic_state.dirty_flags == (VKD3D_DYNAMIC_STATE_TOPOLOGY | VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART),
+            "strip-cut switch to TRIANGLESTRIP must dirty TOPOLOGY|PRIMITIVE_RESTART (dyn=%#x)",
+            list->dynamic_state.dirty_flags);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 4, 1, 0, 0);
+    CHECK(g_mock.set_topology_calls == 1 && g_mock.set_prim_restart_calls == 1 && g_mock.bind_pipeline_calls == 0,
+            "strip-cut TRIANGLESTRIP draw failed (topo=%u pr=%u pipe=%u)",
+            g_mock.set_topology_calls, g_mock.set_prim_restart_calls, g_mock.bind_pipeline_calls);
+
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    CHECK(list->dynamic_state.dirty_flags == (VKD3D_DYNAMIC_STATE_TOPOLOGY | VKD3D_DYNAMIC_STATE_PRIMITIVE_RESTART),
+            "strip-cut switch off TRIANGLESTRIP must dirty PRIMITIVE_RESTART (dyn=%#x)",
+            list->dynamic_state.dirty_flags);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.set_topology_calls == 1 && g_mock.set_prim_restart_calls == 1,
+            "strip-cut off draw failed (topo=%u pr=%u)", g_mock.set_topology_calls, g_mock.set_prim_restart_calls);
+
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+    CHECK(list->dynamic_state.dirty_flags == VKD3D_DYNAMIC_STATE_TOPOLOGY,
+            "non-strip to non-strip must not dirty PRIMITIVE_RESTART (dyn=%#x)", list->dynamic_state.dirty_flags);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 2, 1, 0, 0);
+    CHECK(g_mock.set_topology_calls == 1 && g_mock.set_prim_restart_calls == 0,
+            "non-strip to non-strip draw must not emit primitive restart (topo=%u pr=%u)",
+            g_mock.set_topology_calls, g_mock.set_prim_restart_calls);
+    pso_dyn.graphics.index_buffer_strip_cut_value = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+    list->dynamic_state.index_buffer_strip_cut_value = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+
+    /* 2c. Switching to/from PATCH_LIST MUST invalidate current_pipeline and latch PATCH_TOPO. */
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    CHECK(list->current_pipeline == VK_NULL_HANDLE &&
+            (list->fast_draw_blockers & (VKD3D_FAST_DRAW_BLOCK_PIPELINE | VKD3D_FAST_DRAW_BLOCK_PATCH_TOPO)) ==
+                    (VKD3D_FAST_DRAW_BLOCK_PIPELINE | VKD3D_FAST_DRAW_BLOCK_PATCH_TOPO) &&
+            (list->dynamic_state.dirty_flags & VKD3D_DYNAMIC_STATE_PATCH_CONTROL_POINTS) != 0,
+            "PATCH_LIST switch must invalidate pipeline and latch PATCH_TOPO/PATCH_CONTROL_POINTS (blk=%#x dyn=%#x)",
+            list->fast_draw_blockers, list->dynamic_state.dirty_flags);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    CHECK(list->current_pipeline == VK_NULL_HANDLE,
+            "switching off PATCH_LIST must leave pipeline invalidated");
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(list->fast_draw_blockers == 0 && list->current_pipeline == pso_dyn.graphics.pipeline,
+            "post-PATCH recovery draw must restore clean fast-draw state (blk=%#x)", list->fast_draw_blockers);
+
+    /* 3. Switching to PSO that newly enables VERTEX_BUFFER_STRIDE succeeds inside try_fast_draw_churn
+     *    and rebinds VBO inline; switching to PSO adding disallowed RASTERIZATION_SAMPLES MUST bail out. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_dyn_vb.ID3D12PipelineState_iface);
+    CHECK(d3d12_command_list_debug_try_fast_draw_churn(list, VKD3D_PIPELINE_TYPE_GRAPHICS, false),
+            "PSO adding VERTEX_BUFFER_STRIDE must succeed directly inside try_fast_draw_churn");
+    CHECK(g_mock.bind_pipeline_calls == 1 &&
+            g_mock.bind_vb2_calls == 1 && g_mock.last_bound_vb == vb1.vk_buffer &&
+            list->dynamic_state.active_flags == pso_dyn_vb.graphics.pipeline_dynamic_states &&
+            list->fast_draw_blockers == 0 && list->dynamic_state.dirty_flags == 0,
+            "PSO adding VERTEX_BUFFER_STRIDE must rebind VBO inline (pipe=%u vb2=%u blk=%#x)",
+            g_mock.bind_pipeline_calls, g_mock.bind_vb2_calls, list->fast_draw_blockers);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.draw_calls == 1, "post-pso_dyn_vb DrawInstanced missing");
+
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_disallowed_dyn.ID3D12PipelineState_iface);
+    CHECK(!d3d12_command_list_debug_try_fast_draw_churn(list, VKD3D_PIPELINE_TYPE_GRAPHICS, false),
+            "PSO adding disallowed RASTERIZATION_SAMPLES must bail out of try_fast_draw_churn");
+    CHECK(g_mock.bind_pipeline_calls == 0 && g_mock.set_rasterization_samples_calls == 0,
+            "disallowed dynamic-state bailout must emit zero Vulkan commands before returning false");
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(g_mock.bind_pipeline_calls == 1 && g_mock.set_rasterization_samples_calls == 1 &&
+            g_mock.draw_calls == 1 && list->fast_draw_blockers == 0,
+            "disallowed dynamic-state slow fallback failed (pipe=%u rs=%u draw=%u blk=%#x)",
+            g_mock.bind_pipeline_calls, g_mock.set_rasterization_samples_calls,
+            g_mock.draw_calls, list->fast_draw_blockers);
+
+    /* 3b. Static-topology PSO (no VKD3D_DYNAMIC_STATE_TOPOLOGY) MUST still invalidate pipeline on topology change. */
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_static_topo.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
+    CHECK(list->current_pipeline == pso_static_topo.graphics.pipeline &&
+            (list->dynamic_state.active_flags & VKD3D_DYNAMIC_STATE_TOPOLOGY) == 0,
+            "static-topology PSO prime failed (flags=%#x)", list->dynamic_state.active_flags);
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_LINELIST);
+    CHECK(list->current_pipeline == VK_NULL_HANDLE &&
+            (list->fast_draw_blockers & VKD3D_FAST_DRAW_BLOCK_PIPELINE) != 0,
+            "static-topology PSO must invalidate current_pipeline on topology change");
+    ID3D12GraphicsCommandList10_IASetPrimitiveTopology(iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    /* 4. MESH_GRAPHICS dynamic-state churn + mesh PSO switch adding STENCIL_REFERENCE. */
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &mesh1.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_DispatchMesh(iface, 2, 1, 1);
+    CHECK(list->active_pipeline_type == VKD3D_PIPELINE_TYPE_MESH_GRAPHICS &&
+            list->fast_draw_blockers == 0 && list->dynamic_state.dirty_flags == 0,
+            "1L mesh1 prime failed (type=%u blk=%#x dyn=%#x)",
+            list->active_pipeline_type, list->fast_draw_blockers, list->dynamic_state.dirty_flags);
+
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_RSSetViewports(iface, 1, &vp1);
+    ID3D12GraphicsCommandList10_RSSetScissorRects(iface, 1, &sc1);
+    ID3D12GraphicsCommandList10_OMSetBlendFactor(iface, blend2);
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &mesh2.ID3D12PipelineState_iface);
+    CHECK(d3d12_command_list_debug_try_fast_draw_churn(list, VKD3D_PIPELINE_TYPE_MESH_GRAPHICS, false),
+            "1L MESH_GRAPHICS dynamic-state + PSO churn must succeed directly inside try_fast_draw_churn");
+    CHECK(g_mock.begin_rendering_calls == 0 &&
+            g_mock.bind_pipeline_calls == 1 && g_mock.last_bound_pipeline == mesh2.graphics.pipeline &&
+            g_mock.set_viewport_calls == 1 && g_mock.set_scissor_calls == 1 &&
+            g_mock.set_blend_constants_calls == 1 && g_mock.last_blend_constants[0] == 1.0f &&
+            g_mock.set_stencil_ref_calls == 2 &&
+            list->dynamic_state.active_flags == mesh2.graphics.pipeline_dynamic_states &&
+            list->fast_draw_blockers == 0 && list->dynamic_state.dirty_flags == 0,
+            "1L MESH_GRAPHICS dynamic-state + PSO churn failed (pipe=%u vp=%u sc=%u bc=%u sr=%u)",
+            g_mock.bind_pipeline_calls, g_mock.set_viewport_calls,
+            g_mock.set_scissor_calls, g_mock.set_blend_constants_calls, g_mock.set_stencil_ref_calls);
+    ID3D12GraphicsCommandList10_DispatchMesh(iface, 5, 2, 1);
+    CHECK(g_mock.draw_mesh_calls == 1, "1L post-churn DispatchMesh missing");
+
+    /* 5. Steady-state Dispatch fast path, compute PSO churn, forced-barrier bailout, and limit guard. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &comp1.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetComputeRootSignature(iface, &rs_comp->ID3D12RootSignature_iface);
+    ID3D12GraphicsCommandList10_SetComputeRoot32BitConstant(iface, 0, 0x11223344u, 0);
+    ID3D12GraphicsCommandList10_Dispatch(iface, 1, 1, 1);
+    CHECK(g_mock.end_rendering_calls == 1 && g_mock.bind_pipeline_calls == 1 &&
+            g_mock.dispatch_calls == 1 && g_mock.push_data_calls == 1 &&
+            list->current_pipeline == comp1.compute.vk_pipeline,
+            "initial Dispatch after RP must end RP and bind comp1 (end=%u pipe=%u disp=%u)",
+            g_mock.end_rendering_calls, g_mock.bind_pipeline_calls, g_mock.dispatch_calls);
+
+    /* Steady-state Dispatch fast path proven directly inside try_fast_dispatch. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetComputeRoot32BitConstant(iface, 0, 0x55667788u, 1);
+    CHECK(d3d12_command_list_debug_try_fast_dispatch(list, 4, 2, 1),
+            "steady-state Dispatch must succeed directly inside try_fast_dispatch");
+    CHECK(g_mock.dispatch_calls == 1 && g_mock.bind_pipeline_calls == 0 &&
+            g_mock.end_rendering_calls == 0 && g_mock.push_data_calls == 1 &&
+            g_mock.pushes[0].offset == 4 && g_mock.pushes[0].size == 4 &&
+            read_u32(g_mock.gpu_push_data, 4) == 0x55667788u &&
+            g_mock.last_dispatch_xyz[0] == 4 && g_mock.last_dispatch_xyz[1] == 2 &&
+            g_mock.last_dispatch_xyz[2] == 1,
+            "steady-state fast Dispatch failed (disp=%u pipe=%u push=%u xyz=%u,%u,%u)",
+            g_mock.dispatch_calls, g_mock.bind_pipeline_calls, g_mock.push_data_calls,
+            g_mock.last_dispatch_xyz[0], g_mock.last_dispatch_xyz[1], g_mock.last_dispatch_xyz[2]);
+
+    /* Compute PSO switch inline in try_fast_dispatch. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &comp2.ID3D12PipelineState_iface);
+    CHECK(d3d12_command_list_debug_try_fast_dispatch(list, 8, 1, 1),
+            "compute PSO switch must succeed directly inside try_fast_dispatch");
+    CHECK(g_mock.dispatch_calls == 1 && g_mock.bind_pipeline_calls == 1 &&
+            g_mock.last_bound_pipeline == comp2.compute.vk_pipeline &&
+            g_mock.pipeline_barrier2_calls == 0 &&
+            list->current_pipeline == comp2.compute.vk_pipeline,
+            "fast Dispatch compute PSO switch failed (disp=%u pipe=%u bar=%u)",
+            g_mock.dispatch_calls, g_mock.bind_pipeline_calls, g_mock.pipeline_barrier2_calls);
+
+    /* Compute PSO with forced post-dispatch barrier MUST bail out of try_fast_dispatch and emit barrier via slow path. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &comp_barrier.ID3D12PipelineState_iface);
+    CHECK(!d3d12_command_list_debug_try_fast_dispatch(list, 2, 1, 1),
+            "forced-barrier compute PSO must bail out of try_fast_dispatch");
+    ID3D12GraphicsCommandList10_Dispatch(iface, 2, 1, 1);
+    CHECK(g_mock.dispatch_calls == 1 && g_mock.bind_pipeline_calls == 1 &&
+            g_mock.pipeline_barrier2_calls == 1,
+            "forced-barrier compute PSO must bail to slow path and emit barrier (disp=%u pipe=%u bar=%u)",
+            g_mock.dispatch_calls, g_mock.bind_pipeline_calls, g_mock.pipeline_barrier2_calls);
+
+    /* Workgroup count exceeding device limits MUST bail out of try_fast_dispatch and be skipped by slow path. */
+    mock_reset_counters();
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &comp1.ID3D12PipelineState_iface);
+    CHECK(!d3d12_command_list_debug_try_fast_dispatch(list, 1, 70000, 1),
+            "over-limit Dispatch must bail out of try_fast_dispatch");
+    ID3D12GraphicsCommandList10_Dispatch(iface, 1, 70000, 1);
+    CHECK(g_mock.dispatch_calls == 0,
+            "over-limit Dispatch must be skipped by slow path (disp=%u)", g_mock.dispatch_calls);
+
+    /* 5b. Fresh command list (!block_resume): first-action Dispatch MUST bail out of try_fast_dispatch
+     *     so HW conditional rendering (SetPredication) begins and block_resume is latched true. */
+    hr = ID3D12GraphicsCommandList10_Close(iface);
+    CHECK(SUCCEEDED(hr), "1L Close before fresh-list Dispatch failed: %#x", (unsigned int)hr);
+    hr = ID3D12GraphicsCommandList10_Reset(iface, &alloc->ID3D12CommandAllocator_iface, NULL);
+    CHECK(SUCCEEDED(hr), "1L Reset for fresh-list Dispatch failed: %#x", (unsigned int)hr);
+    CHECK(!list->cmd.suspend_resume.block_resume, "fresh Reset list must have block_resume == false");
+
+    device->device_info.conditional_rendering_features.conditionalRendering = VK_TRUE;
+    ID3D12GraphicsCommandList10_SetPipelineState(iface, &comp1.ID3D12PipelineState_iface);
+    ID3D12GraphicsCommandList10_SetComputeRootSignature(iface, &rs_comp->ID3D12RootSignature_iface);
+    list->predication.enabled_on_command_buffer = true;
+    list->predication.vk_buffer = (VkBuffer)(uintptr_t)0xc901u;
+    list->predication.vk_buffer_offset = 0;
+
+    mock_reset_counters();
+    CHECK(!d3d12_command_list_debug_try_fast_dispatch(list, 1, 1, 1),
+            "first-action Dispatch with !block_resume must bail out of try_fast_dispatch");
+    ID3D12GraphicsCommandList10_Dispatch(iface, 1, 1, 1);
+    CHECK(list->cmd.suspend_resume.block_resume && g_mock.begin_cond_render_calls == 1 &&
+            g_mock.dispatch_calls == 1,
+            "first-action Dispatch must start HW conditional rendering and latch block_resume (br=%d cr=%u disp=%u)",
+            list->cmd.suspend_resume.block_resume, g_mock.begin_cond_render_calls, g_mock.dispatch_calls);
+
+    /* Subsequent Dispatch on same list now hits try_fast_dispatch cleanly. */
+    mock_reset_counters();
+    CHECK(d3d12_command_list_debug_try_fast_dispatch(list, 3, 1, 1),
+            "post-block_resume Dispatch must succeed inside try_fast_dispatch");
+    CHECK(g_mock.dispatch_calls == 1 && g_mock.begin_cond_render_calls == 0,
+            "post-block_resume fast Dispatch failed (disp=%u cr=%u)",
+            g_mock.dispatch_calls, g_mock.begin_cond_render_calls);
+
+    /* 5c. Dispatch while inside explicit BeginRenderPass (is_inside_render_pass == true)
+     *     MUST bail out of try_fast_dispatch and invalidate the command list via slow path. */
+    list->is_inside_render_pass = true;
+    mock_reset_counters();
+    CHECK(!d3d12_command_list_debug_try_fast_dispatch(list, 1, 1, 1),
+            "Dispatch inside explicit BeginRenderPass must bail out of try_fast_dispatch");
+    ID3D12GraphicsCommandList10_Dispatch(iface, 1, 1, 1);
+    CHECK(!list->is_valid, "Dispatch inside BeginRenderPass must mark command list invalid");
+    list->is_inside_render_pass = false;
+    list->is_valid = true;
+
+    hr = ID3D12GraphicsCommandList10_Close(iface);
+    CHECK(SUCCEEDED(hr), "1L Close failed: %#x", (unsigned int)hr);
+
+    free(fake_rt_view.view);
+out_1l:
+    ID3D12GraphicsCommandList10_Release(iface);
+    ID3D12CommandAllocator_Release(&alloc->ID3D12CommandAllocator_iface);
+    rs_test_release_root_signature(rs_gfx);
+    rs_test_release_root_signature(rs_comp);
+    destroy_test_device(device);
+}
+
 int main(void)
 {
     test_concert_coalesced_fast_draw();
@@ -2404,6 +2901,7 @@ int main(void)
     test_fast_path_1h_inline_churn_and_dispatch_mesh();
     test_fast_path_1i_mru_va_cache_and_dynamic_stride();
     test_fast_path_1j_copy_utils_and_vbo_addr1();
+    test_fast_path_1l_dynamic_churn_topology_and_dispatch();
 
     if (failures)
     {

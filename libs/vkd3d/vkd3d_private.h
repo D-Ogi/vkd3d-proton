@@ -4419,6 +4419,10 @@ struct d3d12_command_list
 HRESULT d3d12_command_list_create(struct d3d12_device *device,
         UINT node_mask, D3D12_COMMAND_LIST_TYPE type, struct d3d12_command_list **list);
 uint32_t d3d12_command_list_debug_compute_fast_draw_blockers(const struct d3d12_command_list *list);
+bool d3d12_command_list_debug_try_fast_draw_churn(struct d3d12_command_list *list,
+        enum vkd3d_pipeline_type expected_type, bool indexed);
+bool d3d12_command_list_debug_try_fast_dispatch(struct d3d12_command_list *list,
+        UINT x, UINT y, UINT z);
 void d3d12_command_list_execute_bundle_timestamp(d3d12_command_list_iface *iface,
         uint32_t relative_slot, bool top_of_pipe);
 bool d3d12_command_list_reset_query(struct d3d12_command_list *list,
