@@ -75,4 +75,13 @@ static inline VkPipelineStageFlags2 vkd3d_select_pre_rasterization_stages(
     return full_stages;
 }
 
+/* Whether ExecuteCommandLists must prepend a TASK_SHADER_BIT_EXT -> ALL_COMMANDS_BIT
+ * barrier before a command list whose recording-time srcStageMask omitted an enabled
+ * TASK_SHADER_BIT_EXT before any task shader PSO existed on the device. */
+static inline bool vkd3d_needs_task_src_submit_barrier(
+        bool omitted_task_src_stage, bool has_task_shader_pso)
+{
+    return omitted_task_src_stage && has_task_shader_pso;
+}
+
 #endif /* __VKD3D_BARRIER_SYNC_H */

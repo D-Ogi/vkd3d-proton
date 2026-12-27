@@ -4047,6 +4047,7 @@ struct d3d12_command_list_sequence
     unsigned int active_non_inline_running_queries;
     bool observes_indirect_argument_barrier;
     bool has_post_indirect_barrier_work;
+    bool omitted_task_src_stage;
 
     /* A command list can be split into multiple sequences of
      * init -> command -> init -> command.
@@ -4641,6 +4642,8 @@ struct vkd3d_queue
 
     VkCommandPool barrier_pool;
     VkCommandBuffer barrier_command_buffer;
+    VkCommandPool task_src_barrier_pool;
+    VkCommandBuffer task_src_barrier_command_buffer;
     VkSemaphore submission_timeline;
     uint64_t submission_timeline_count;
     /* Hosted ICD emits head WAIT_REG_MEM + tail RELEASE_MEM on this VkQueue,
@@ -7744,8 +7747,8 @@ static inline void d3d12_device_init_pre_rasterization_stages(struct d3d12_devic
             device->pre_rasterization_stages & ~VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
 }
 
-static inline VkPipelineStageFlags2 d3d12_device_pre_rasterization_stages(
-        struct d3d12_device *device, bool is_src)
+static inline VkPipelineStageFlags2 d3d12_device_pre_rasterization_stages_checked(
+        struct d3d12_device *device, bool is_src, bool *omitted_task)
 {
     VkPipelineStageFlags2 full_stages = device->pre_rasterization_stages;
     VkPipelineStageFlags2 no_task_stages = device->pre_rasterization_stages_no_task;
@@ -7764,8 +7767,17 @@ static inline VkPipelineStageFlags2 d3d12_device_pre_rasterization_stages(
     has_task_pso = is_src && vkd3d_atomic_uint32_load_explicit(
             &device->has_task_shader_pso, vkd3d_memory_order_acquire) != 0;
 
+    if (omitted_task)
+        *omitted_task = is_src && !has_task_pso && (full_stages != no_task_stages);
+
     return vkd3d_select_pre_rasterization_stages(full_stages, no_task_stages,
             has_task_pso, is_src);
+}
+
+static inline VkPipelineStageFlags2 d3d12_device_pre_rasterization_stages(
+        struct d3d12_device *device, bool is_src)
+{
+    return d3d12_device_pre_rasterization_stages_checked(device, is_src, NULL);
 }
 
 static inline void d3d12_device_mark_has_task_shader_pso(struct d3d12_device *device)
@@ -7778,10 +7790,9 @@ static inline void d3d12_device_mark_has_task_shader_pso(struct d3d12_device *de
     }
 }
 
-VkPipelineStageFlags2 vk_queue_shader_stages_for_scope(struct d3d12_device *device,
-        VkQueueFlags vk_queue_flags, bool is_src);
 VkPipelineStageFlags2 vk_queue_shader_stages(struct d3d12_device *device, VkQueueFlags vk_queue_flags);
-VkPipelineStageFlags2 vk_queue_shader_stages_src(struct d3d12_device *device, VkQueueFlags vk_queue_flags);
+VkPipelineStageFlags2 d3d12_command_list_queue_shader_stages_src(struct d3d12_command_list *list,
+        VkQueueFlags vk_queue_flags);
 VkPipelineStageFlags2 vkd3d_sanitize_barrier_stages_for_queue(VkPipelineStageFlags2 stages, VkQueueFlags queue_flags);
 VkAccessFlags2 vkd3d_sanitize_barrier_access_for_queue(VkAccessFlags2 access, VkQueueFlags queue_flags);
 

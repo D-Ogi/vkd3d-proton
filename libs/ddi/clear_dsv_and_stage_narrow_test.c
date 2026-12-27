@@ -133,6 +133,16 @@ static void test_task_stage_src_gating(void)
     CHECK((src & VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT) == 0 &&
             (dst & VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT) == 0,
             "device without taskShader must never emit TASK_SHADER_BIT_EXT");
+
+    /* Submit-time TASK_SHADER_BIT_EXT barrier decision across all 4 (omitted, has_task_pso) pairs. */
+    CHECK(!vkd3d_needs_task_src_submit_barrier(false, false),
+            "(omitted=0, has_task=0) must not emit submit barrier");
+    CHECK(!vkd3d_needs_task_src_submit_barrier(true, false),
+            "(omitted=1, has_task=0) must not emit submit barrier on non-task workloads");
+    CHECK(!vkd3d_needs_task_src_submit_barrier(false, true),
+            "(omitted=0, has_task=1) must not emit submit barrier for CLs recorded after first task PSO");
+    CHECK(vkd3d_needs_task_src_submit_barrier(true, true),
+            "(omitted=1, has_task=1) must prepend submit barrier for pre-task-PSO / reused CLs");
 }
 
 static void test_render_area_containment(void)
@@ -156,6 +166,10 @@ static void test_render_area_containment(void)
             "full 1024x1024 DSV inside smaller 512x512 renderArea must fall back");
     CHECK(!vkd3d_clear_rects_i32_within_render_area(&full_512, 0, NULL, &ra_zero),
             "full 512x512 inside zero renderArea must fall back");
+    CHECK(!vkd3d_clear_rects_i32_within_render_area(&full_512, 1, NULL, &ra_512),
+            "rect_count > 0 with NULL rects pointer must return false safely");
+    CHECK(!vkd3d_clear_rects_i32_within_render_area(&full_512, 3, NULL, &ra_1024),
+            "rect_count == 3 with NULL rects pointer must return false safely");
 
     /* 2. Partial rects inside vs overflowing renderArea on each edge. */
     {

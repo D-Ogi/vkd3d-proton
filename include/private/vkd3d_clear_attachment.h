@@ -66,6 +66,9 @@ static inline bool vkd3d_clear_rects_i32_within_render_area(
                 render_area);
     }
 
+    if (!rects)
+        return false;
+
     for (i = 0; i < rect_count; ++i)
     {
         if (!vkd3d_clear_rect_within_render_area(

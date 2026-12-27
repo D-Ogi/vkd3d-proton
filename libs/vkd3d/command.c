@@ -674,11 +674,99 @@ void vkd3d_queue_drain(struct vkd3d_queue *queue, struct d3d12_device *device)
     vkd3d_queue_release(queue);
 }
 
+static HRESULT vkd3d_queue_get_task_src_barrier_command_buffer(struct vkd3d_queue *queue,
+        VkCommandBuffer *out_cb)
+{
+    struct d3d12_device *device = queue->device;
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    VkCommandBufferAllocateInfo allocate_info;
+    VkCommandPoolCreateInfo pool_create_info;
+    VkCommandBufferBeginInfo begin_info;
+    VkMemoryBarrier2 memory_barrier;
+    VkDependencyInfo dep_info;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    HRESULT hr = S_OK;
+    VkResult vr;
+
+    pthread_mutex_lock(&queue->mutex);
+    if (queue->task_src_barrier_command_buffer)
+    {
+        *out_cb = queue->task_src_barrier_command_buffer;
+        pthread_mutex_unlock(&queue->mutex);
+        return S_OK;
+    }
+
+    pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_create_info.pNext = NULL;
+    pool_create_info.flags = 0;
+    pool_create_info.queueFamilyIndex = queue->vk_family_index;
+    if ((vr = VK_CALL(vkCreateCommandPool(device->vk_device, &pool_create_info, NULL, &pool))))
+    {
+        hr = hresult_from_vk_result(vr);
+        goto out_unlock;
+    }
+
+    allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocate_info.pNext = NULL;
+    allocate_info.commandPool = pool;
+    allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocate_info.commandBufferCount = 1;
+    if ((vr = VK_CALL(vkAllocateCommandBuffers(device->vk_device, &allocate_info, &cb))))
+    {
+        hr = hresult_from_vk_result(vr);
+        goto out_destroy_pool;
+    }
+
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.pNext = NULL;
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+    begin_info.pInheritanceInfo = NULL;
+    if ((vr = VK_CALL(vkBeginCommandBuffer(cb, &begin_info))))
+    {
+        hr = hresult_from_vk_result(vr);
+        goto out_destroy_pool;
+    }
+
+    memset(&memory_barrier, 0, sizeof(memory_barrier));
+    memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+    memory_barrier.srcStageMask = VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
+    memory_barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    memory_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+    memset(&dep_info, 0, sizeof(dep_info));
+    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep_info.memoryBarrierCount = 1;
+    dep_info.pMemoryBarriers = &memory_barrier;
+
+    VK_CALL(vkCmdPipelineBarrier2(cb, &dep_info));
+    if ((vr = VK_CALL(vkEndCommandBuffer(cb))))
+    {
+        hr = hresult_from_vk_result(vr);
+        goto out_destroy_pool;
+    }
+
+    queue->task_src_barrier_pool = pool;
+    queue->task_src_barrier_command_buffer = cb;
+    *out_cb = cb;
+    pthread_mutex_unlock(&queue->mutex);
+    return S_OK;
+
+out_destroy_pool:
+    VK_CALL(vkDestroyCommandPool(device->vk_device, pool, NULL));
+out_unlock:
+    pthread_mutex_unlock(&queue->mutex);
+    return hr;
+}
+
 void vkd3d_queue_destroy(struct vkd3d_queue *queue, struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
 
     VK_CALL(vkDestroyCommandPool(device->vk_device, queue->barrier_pool, NULL));
+    if (queue->task_src_barrier_pool)
+        VK_CALL(vkDestroyCommandPool(device->vk_device, queue->task_src_barrier_pool, NULL));
     VK_CALL(vkDestroySemaphore(device->vk_device, queue->submission_timeline, NULL));
 
     pthread_mutex_destroy(&queue->mutex);
@@ -2918,6 +3006,7 @@ static HRESULT d3d12_command_allocator_allocate_command_buffer(struct d3d12_comm
     list->cmd.active_non_inline_running_queries = 0;
     list->cmd.observes_indirect_argument_barrier = false;
     list->cmd.has_post_indirect_barrier_work = false;
+    list->cmd.omitted_task_src_stage = false;
     list->cmd.clear_uav.num_pending_image_clears = 0;
     list->cmd.clear_uav.has_clear_command = false;
     list->cmd.clear_uav.has_shader_command = false;
@@ -4343,6 +4432,9 @@ static bool d3d12_clear_rects_within_render_area(const D3D12_RECT *full_rect,
                 render_area);
     }
 
+    if (!rects)
+        return false;
+
     for (i = 0; i < rect_count; ++i)
     {
         if (!vkd3d_clear_rect_within_render_area(
@@ -5429,14 +5521,29 @@ static void d3d12_command_list_load_attachment(struct d3d12_command_list *list, 
     d3d12_command_list_debug_mark_end_region(list);
 }
 
-VkPipelineStageFlags2 vk_queue_shader_stages_for_scope(struct d3d12_device *device,
-        VkQueueFlags vk_queue_flags, bool is_src)
+static VkPipelineStageFlags2 d3d12_command_list_pre_rasterization_stages(
+        struct d3d12_command_list *list, bool is_src)
+{
+    bool omitted_task = false;
+    VkPipelineStageFlags2 stages;
+
+    stages = d3d12_device_pre_rasterization_stages_checked(list->device, is_src, &omitted_task);
+    if (omitted_task && (list->vk_queue_flags & VK_QUEUE_GRAPHICS_BIT))
+        list->cmd.omitted_task_src_stage = true;
+    return stages;
+}
+
+static VkPipelineStageFlags2 vk_queue_shader_stages_for_scope_checked(struct d3d12_device *device,
+        VkQueueFlags vk_queue_flags, bool is_src, bool *omitted_task)
 {
     VkPipelineStageFlags2 queue_shader_stages = 0;
 
+    if (omitted_task)
+        *omitted_task = false;
+
     if (vk_queue_flags & VK_QUEUE_GRAPHICS_BIT)
     {
-        queue_shader_stages |= d3d12_device_pre_rasterization_stages(device, is_src) |
+        queue_shader_stages |= d3d12_device_pre_rasterization_stages_checked(device, is_src, omitted_task) |
                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     }
 
@@ -5452,12 +5559,19 @@ VkPipelineStageFlags2 vk_queue_shader_stages_for_scope(struct d3d12_device *devi
 
 VkPipelineStageFlags2 vk_queue_shader_stages(struct d3d12_device *device, VkQueueFlags vk_queue_flags)
 {
-    return vk_queue_shader_stages_for_scope(device, vk_queue_flags, false);
+    return vk_queue_shader_stages_for_scope_checked(device, vk_queue_flags, false, NULL);
 }
 
-VkPipelineStageFlags2 vk_queue_shader_stages_src(struct d3d12_device *device, VkQueueFlags vk_queue_flags)
+VkPipelineStageFlags2 d3d12_command_list_queue_shader_stages_src(struct d3d12_command_list *list,
+        VkQueueFlags vk_queue_flags)
 {
-    return vk_queue_shader_stages_for_scope(device, vk_queue_flags, true);
+    bool omitted_task = false;
+    VkPipelineStageFlags2 stages;
+
+    stages = vk_queue_shader_stages_for_scope_checked(list->device, vk_queue_flags, true, &omitted_task);
+    if (omitted_task)
+        list->cmd.omitted_task_src_stage = true;
+    return stages;
 }
 
 static VkQueueFlags d3d12_command_list_effective_queue_flags(const struct d3d12_command_list *list)
@@ -5663,7 +5777,7 @@ static void d3d12_command_list_discard_attachment_barrier(struct d3d12_command_l
     }
     else if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
     {
-        src_stages = vk_queue_shader_stages_src(list->device, list->vk_queue_flags);
+        src_stages = d3d12_command_list_queue_shader_stages_src(list, list->vk_queue_flags);
         dst_stages = vk_queue_shader_stages(list->device, list->vk_queue_flags);
         access = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
         layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -7795,15 +7909,18 @@ void d3d12_command_list_invalidate_descriptor_heap(struct d3d12_command_list *li
     WARN("Invalidating descriptor heap due to meta command which is incompatible with heaps.\n");
 }
 
-static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d12_command_list *list,
+static void vk_access_and_stage_flags_from_d3d12_resource_state(struct d3d12_command_list *list,
         const struct d3d12_resource *resource, uint32_t state_mask, VkQueueFlags vk_queue_flags,
         bool is_src, VkPipelineStageFlags2 *stages, VkAccessFlags2 *access)
 {
     struct d3d12_device *device = list->device;
     VkPipelineStageFlags2 queue_shader_stages;
+    bool used_queue_shader_stages = false;
+    bool omitted_task = false;
     uint32_t unhandled_state = 0;
 
-    queue_shader_stages = vk_queue_shader_stages_for_scope(list->device, vk_queue_flags, is_src);
+    queue_shader_stages = vk_queue_shader_stages_for_scope_checked(list->device,
+            vk_queue_flags, is_src, &omitted_task);
 
     if (state_mask == D3D12_RESOURCE_STATE_COMMON)
     {
@@ -7820,6 +7937,7 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
             case D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
                 *stages |= queue_shader_stages;
                 *access |= VK_ACCESS_2_UNIFORM_READ_BIT;
+                used_queue_shader_stages = true;
 
                 if (device->bindless_state.flags & (VKD3D_BINDLESS_CBV_AS_SSBO | VKD3D_RAW_VA_ROOT_DESCRIPTOR_CBV))
                     *access |= VK_ACCESS_2_SHADER_READ_BIT;
@@ -7849,6 +7967,7 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
             case D3D12_RESOURCE_STATE_UNORDERED_ACCESS:
                 *stages |= queue_shader_stages;
                 *access |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+                used_queue_shader_stages = true;
                 if ((vk_queue_flags & VK_QUEUE_COMPUTE_BIT) &&
                         d3d12_device_supports_ray_tracing_tier_1_0(device))
                 {
@@ -7889,6 +8008,7 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
             case D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:
                 *stages |= queue_shader_stages & ~VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
                 *access |= VK_ACCESS_2_SHADER_READ_BIT;
+                used_queue_shader_stages = true;
                 if ((vk_queue_flags & VK_QUEUE_COMPUTE_BIT) &&
                         d3d12_device_supports_ray_tracing_tier_1_0(device))
                 {
@@ -7977,6 +8097,9 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
 
         state_mask &= ~state;
     }
+
+    if (omitted_task && used_queue_shader_stages)
+        list->cmd.omitted_task_src_stage = true;
 
     if (unhandled_state)
         FIXME("Unhandled resource state %#x.\n", unhandled_state);
@@ -11505,12 +11628,12 @@ static void d3d12_command_list_emit_workaround_graphics_barrier(struct d3d12_com
 
 static bool d3d12_command_list_render_pass_suspend_resume_avoids_fixup(
         struct d3d12_command_list *first, struct d3d12_command_list *second,
-        bool hazard_queries, bool hoistable_post_indirect)
+        bool hazard_queries, bool hoistable_post_indirect, bool second_needs_task_src_barrier)
 {
     const struct d3d12_command_list_render_pass_suspend_resume_compat *suspend;
     const struct d3d12_command_list_render_pass_suspend_resume_compat *resume;
 
-    if (!first || !second)
+    if (!first || !second || second_needs_task_src_barrier)
         return false;
 
     suspend = &first->cmd.suspend_resume.suspend;
@@ -12681,7 +12804,7 @@ static void d3d12_command_list_check_pre_compute_barrier(
         }
         else if (list->current_meta_flags & VKD3D_SHADER_META_FLAG_FORCE_PRE_RASTERIZATION_BEFORE_DISPATCH)
         {
-            vk_barrier.srcStageMask = d3d12_device_pre_rasterization_stages(list->device, true);
+            vk_barrier.srcStageMask = d3d12_command_list_pre_rasterization_stages(list, true);
             vk_barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
             vk_barrier.dstStageMask = vk_dst_stage;
             vk_barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
@@ -22192,7 +22315,8 @@ static void d3d12_command_list_clear_uav_with_copy(struct d3d12_command_list *li
     /* Ensure that we get WAW ordering with other clears. */
     memset(&barrier, 0, sizeof(barrier));
     barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-    barrier.srcStageMask = vk_queue_shader_stages_src(list->device, list->vk_queue_flags) | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    barrier.srcStageMask = d3d12_command_list_queue_shader_stages_src(list, list->vk_queue_flags) |
+            VK_PIPELINE_STAGE_2_CLEAR_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
     barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT;
@@ -28837,7 +28961,7 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
     if (sync & D3D12_BARRIER_SYNC_VERTEX_SHADING)
     {
         stages |= VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
-                d3d12_device_pre_rasterization_stages(list->device, is_src);
+                d3d12_command_list_pre_rasterization_stages(list, is_src);
         if (access == D3D12_BARRIER_ACCESS_COMMON || (access & D3D12_BARRIER_ACCESS_STREAM_OUTPUT))
             stages |= VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
     }
@@ -28984,7 +29108,10 @@ static VkPipelineStageFlags2 vk_sanitize_stage_flags_for_access(struct d3d12_com
     } while (0)
 
     VkQueueFlags queue_flags = d3d12_command_list_effective_queue_flags(list);
-    VkPipelineStageFlags2 queue_shader_stages = vk_queue_shader_stages_for_scope(list->device, queue_flags, is_src);
+    bool omitted_task = false;
+    VkPipelineStageFlags2 orig_stages = stages;
+    VkPipelineStageFlags2 queue_shader_stages = vk_queue_shader_stages_for_scope_checked(
+            list->device, queue_flags, is_src, &omitted_task);
     VkPipelineStageFlags2 transfer_stages = VK_PIPELINE_STAGE_2_COPY_BIT |
             ((queue_flags & VK_QUEUE_COMPUTE_BIT) ? VK_PIPELINE_STAGE_2_CLEAR_BIT : 0) |
             ((queue_flags & VK_QUEUE_GRAPHICS_BIT) ?
@@ -29082,6 +29209,9 @@ static VkPipelineStageFlags2 vk_sanitize_stage_flags_for_access(struct d3d12_com
 
     HANDLE_ACCESS(VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR,
             VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR);
+
+    if (omitted_task && ((stages ^ orig_stages) & queue_shader_stages))
+        list->cmd.omitted_task_src_stage = true;
 
     if (access)
         FIXME("Unhandled access flags %#"PRIx64".\n", access);
@@ -30616,12 +30746,15 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
     unsigned int cmd_submit_count;
     unsigned int unique_allocators = 0;
     bool inline_queues = command_queue->device->inline_queues;
+    bool can_emit_task_src_barrier;
     bool can_fast_ecl;
+    bool any_task_src_barrier = false;
     bool any_query_resets = false;
     bool any_post_indirect = false;
     bool any_cleanup = false;
     bool hazard_query_resets = false;
     bool cmd_on_stack = false;
+    VkCommandBuffer task_src_barrier_cb = VK_NULL_HANDLE;
     uint32_t *cmd_cost = NULL;
     unsigned int iter;
     unsigned int i;
@@ -30649,6 +30782,10 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
         return;
     }
 
+    can_emit_task_src_barrier = (command_queue->vkd3d_queue->vk_queue_flags & VK_QUEUE_GRAPHICS_BIT) &&
+            vkd3d_atomic_uint32_load_explicit(&command_queue->device->has_task_shader_pso,
+                    vkd3d_memory_order_acquire) != 0;
+
     /* amdgpu-wddm fork: direct 1-list inline fast path. Skips the 3 multi-list passes,
      * allocator dedup scan, and memset(&sub) / memset(stack_buffers) when submitting a
      * single clean closed command list on an inline queue. */
@@ -30669,6 +30806,8 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
                 !cmd_list->cmd.suspend_resume.resume.vk_fixup_cmd_buffer &&
                 !cmd_list->cmd.suspend_resume.suspend.vk_fixup_cmd_buffer &&
                 !cmd_list->cmd.iterations[0].vk_post_indirect_barrier_commands &&
+                !vkd3d_needs_task_src_submit_barrier(cmd_list->cmd.omitted_task_src_stage,
+                        can_emit_task_src_barrier) &&
                 !cmd_list->debug_capture))
         {
             VkCommandBuffer barrier_cb = command_queue->vkd3d_queue->barrier_command_buffer;
@@ -30750,6 +30889,12 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
 
         if (cmd_list->cmd.observes_indirect_argument_barrier)
             indirect_barrier_hoist_index = i + 1;
+        if (VKD3D_EXPECT_FALSE(vkd3d_needs_task_src_submit_barrier(
+                cmd_list->cmd.omitted_task_src_stage, can_emit_task_src_barrier)))
+        {
+            any_task_src_barrier = true;
+            indirect_barrier_hoist_index = i + 1;
+        }
         if (cmd_list->query_ranges.count)
             active_query_range_lists++;
         if (cmd_list->cmd.vk_query_reset_commands)
@@ -30758,12 +30903,29 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
             any_cleanup = true;
     }
 
+    if (VKD3D_EXPECT_FALSE(any_task_src_barrier))
+    {
+        if (FAILED(hr = vkd3d_queue_get_task_src_barrier_command_buffer(
+                command_queue->vkd3d_queue, &task_src_barrier_cb)))
+        {
+            d3d12_device_mark_as_removed(command_queue->device, hr,
+                    "Failed to create task shader synchronization barrier command buffer.\n");
+            d3d12_command_queue_set_inline_submit_hr(command_queue, hr);
+            vkd3d_free(markers_owned_buf);
+            return;
+        }
+    }
+
     if (VKD3D_EXPECT_FALSE(active_query_range_lists > 1))
         hazard_query_resets = vkd3d_submission_has_query_reset_hazard(command_list_count, command_lists);
 
     for (i = 0; i < command_list_count; ++i)
     {
+        bool need_task_src_barrier;
+
         cmd_list = unsafe_impl_from_ID3D12CommandList(command_lists[i]);
+        need_task_src_barrier = vkd3d_needs_task_src_submit_barrier(
+                cmd_list->cmd.omitted_task_src_stage, can_emit_task_src_barrier);
 
 #ifdef VKD3D_ENABLE_PROFILING
         vkd3d_timestamp_profiler_submit_command_list(command_queue->device->timestamp_profiler, cmd_list);
@@ -30773,11 +30935,13 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
             num_command_buffers++;
         if (cmd_list->cmd.vk_cleanup_commands)
             num_command_buffers++;
+        if (VKD3D_EXPECT_FALSE(need_task_src_barrier))
+            num_command_buffers++;
 
         if (cmd_list->cmd.suspend_resume.resume.vk_fixup_cmd_buffer && (i == 0 ||
                 !d3d12_command_list_render_pass_suspend_resume_avoids_fixup(
                         unsafe_impl_from_ID3D12CommandList(command_lists[i - 1]), cmd_list, hazard_query_resets,
-                        i - 1 >= indirect_barrier_hoist_index)))
+                        i - 1 >= indirect_barrier_hoist_index, need_task_src_barrier)))
             num_command_buffers++;
 
         for (iter = 0; iter < cmd_list->cmd.iteration_count; iter++)
@@ -30794,7 +30958,10 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
         if (cmd_list->cmd.suspend_resume.suspend.vk_fixup_cmd_buffer && (i + 1 == command_list_count ||
                 !d3d12_command_list_render_pass_suspend_resume_avoids_fixup(
                         cmd_list, unsafe_impl_from_ID3D12CommandList(command_lists[i + 1]), hazard_query_resets,
-                        i >= indirect_barrier_hoist_index)))
+                        i >= indirect_barrier_hoist_index,
+                        vkd3d_needs_task_src_submit_barrier(
+                                unsafe_impl_from_ID3D12CommandList(command_lists[i + 1])->cmd.omitted_task_src_stage,
+                                can_emit_task_src_barrier))))
             num_command_buffers++;
     }
 
@@ -30867,6 +31034,7 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
 
     for (i = 0; i < command_list_count; ++i)
     {
+        bool need_task_src_barrier;
         bool need_suspend_fixup;
 
         if (VKD3D_EXPECT_FALSE(any_post_indirect && i == indirect_barrier_hoist_index))
@@ -30991,6 +31159,17 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
             buffer->commandBuffer = cmd_list->cmd.vk_query_reset_commands;
         }
 
+        need_task_src_barrier = vkd3d_needs_task_src_submit_barrier(
+                cmd_list->cmd.omitted_task_src_stage, can_emit_task_src_barrier);
+        if (VKD3D_EXPECT_FALSE(need_task_src_barrier))
+        {
+            if (cmd_cost)
+                cmd_cost[cmd_submit_count] = 0;
+            buffer = &buffers[cmd_submit_count++];
+            buffer->sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            buffer->commandBuffer = task_src_barrier_cb;
+        }
+
         for (iter = 0; iter < cmd_list->cmd.iteration_count; iter++)
         {
             if (VKD3D_EXPECT_FALSE(any_cleanup && iter == 1 && fixup_sink_begin_index != UINT32_MAX))
@@ -31040,7 +31219,7 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
             if (VKD3D_EXPECT_FALSE(iter == 0 && cmd_list->cmd.suspend_resume.resume.vk_fixup_cmd_buffer && (i == 0 ||
                     !d3d12_command_list_render_pass_suspend_resume_avoids_fixup(
                             unsafe_impl_from_ID3D12CommandList(command_lists[i - 1]), cmd_list, hazard_query_resets,
-                            i - 1 >= indirect_barrier_hoist_index))))
+                            i - 1 >= indirect_barrier_hoist_index, need_task_src_barrier))))
             {
                 if (cmd_cost)
                     cmd_cost[cmd_submit_count] = 0;
@@ -31062,7 +31241,10 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
         need_suspend_fixup = cmd_list->cmd.suspend_resume.suspend.vk_fixup_cmd_buffer && (i + 1 == command_list_count ||
                 !d3d12_command_list_render_pass_suspend_resume_avoids_fixup(
                         cmd_list, unsafe_impl_from_ID3D12CommandList(command_lists[i + 1]), hazard_query_resets,
-                        i >= indirect_barrier_hoist_index));
+                        i >= indirect_barrier_hoist_index,
+                        vkd3d_needs_task_src_submit_barrier(
+                                unsafe_impl_from_ID3D12CommandList(command_lists[i + 1])->cmd.omitted_task_src_stage,
+                                can_emit_task_src_barrier)));
 
         /* Suspending fixup if we cannot fuse with next pass. */
         if (VKD3D_EXPECT_FALSE(need_suspend_fixup))
