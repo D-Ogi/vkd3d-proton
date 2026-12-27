@@ -46,6 +46,8 @@ static struct
 
     unsigned int begin_rendering_calls;
     unsigned int end_rendering_calls;
+    unsigned int begin_cond_render_calls;
+    unsigned int end_cond_render_calls;
     unsigned int bind_pipeline_calls;
     VkPipeline last_bound_pipeline;
 
@@ -91,6 +93,8 @@ static void mock_reset_counters(void)
 
     g_mock.begin_rendering_calls = 0;
     g_mock.end_rendering_calls = 0;
+    g_mock.begin_cond_render_calls = 0;
+    g_mock.end_cond_render_calls = 0;
     g_mock.bind_pipeline_calls = 0;
     g_mock.last_bound_pipeline = VK_NULL_HANDLE;
 
@@ -196,6 +200,19 @@ static void VKAPI_CALL mock_vkCmdEndRendering(VkCommandBuffer cmd)
 {
     (void)cmd;
     g_mock.end_rendering_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdBeginConditionalRenderingEXT(VkCommandBuffer cmd,
+        const VkConditionalRenderingBeginInfoEXT *info)
+{
+    (void)cmd; (void)info;
+    g_mock.begin_cond_render_calls++;
+}
+
+static void VKAPI_CALL mock_vkCmdEndConditionalRenderingEXT(VkCommandBuffer cmd)
+{
+    (void)cmd;
+    g_mock.end_cond_render_calls++;
 }
 
 static void VKAPI_CALL mock_vkCmdBindPipeline(VkCommandBuffer cmd,
@@ -472,6 +489,8 @@ static struct d3d12_device *create_test_device(enum rs_test_binding_model model)
     device->vk_procs.vkCmdPipelineBarrier2 = mock_vkCmdPipelineBarrier2;
     device->vk_procs.vkCmdBeginRendering = mock_vkCmdBeginRendering;
     device->vk_procs.vkCmdEndRendering = mock_vkCmdEndRendering;
+    device->vk_procs.vkCmdBeginConditionalRenderingEXT = mock_vkCmdBeginConditionalRenderingEXT;
+    device->vk_procs.vkCmdEndConditionalRenderingEXT = mock_vkCmdEndConditionalRenderingEXT;
     device->vk_procs.vkCmdBindPipeline = mock_vkCmdBindPipeline;
     device->vk_procs.vkCmdSetViewportWithCount = mock_vkCmdSetViewportWithCount;
     device->vk_procs.vkCmdSetScissorWithCount = mock_vkCmdSetScissorWithCount;
@@ -791,10 +810,10 @@ static void test_barrier_batch_inline_overflow_flush_and_oom(void)
 
     /* OOM fallback on fresh list: 35 unique transitions flush in 16 + 16 + 3 without crash or loss. */
     oom_list = create_test_list(device, &oom_alloc);
-    d3d12_command_list_debug_set_barrier_batch_force_oom(true);
+    d3d12_command_list_debug_set_barrier_batch_force_oom(oom_list, true);
     mock_reset_counters();
     ID3D12GraphicsCommandList10_ResourceBarrier(&oom_list->ID3D12GraphicsCommandList_iface, 35, barriers);
-    d3d12_command_list_debug_set_barrier_batch_force_oom(false);
+    d3d12_command_list_debug_set_barrier_batch_force_oom(oom_list, false);
 
     CHECK(oom_list->barrier_batch_overflow == NULL,
             "1A OOM: barrier_batch_overflow must remain NULL when allocation fails");
@@ -1223,6 +1242,65 @@ static void test_execute_indirect_fast_path(void)
             "1C-2 neg: requires_state_template must bypass fast path and queue DGC draw (mesh=%u dgc=%zu blockers=%#x)",
             g_mock.draw_mesh_indirect_calls, list->dgc_batch.draws_count, list->fast_draw_blockers);
     list->dgc_batch.draws_count = 0;
+
+    /* 7. H1 regression: DrawInstanced leaves block_resume == false; deferred SetPredication + ExecuteIndirect
+     * must take slow path to latch conditional rendering and set block_resume = true, then 2nd hits fast path. */
+    {
+        struct d3d12_command_allocator *pred_alloc = NULL;
+        struct d3d12_command_list *pred_list = create_test_list(device, &pred_alloc);
+        d3d12_command_list_iface *pred_iface = &pred_list->ID3D12GraphicsCommandList_iface;
+
+        ID3D12GraphicsCommandList10_SetGraphicsRootSignature(pred_iface, &rs->ID3D12RootSignature_iface);
+        ID3D12GraphicsCommandList10_SetGraphicsRootConstantBufferView(pred_iface, 0, 0x50000000ull);
+        ID3D12GraphicsCommandList10_RSSetViewports(pred_iface, 1, &vp);
+        ID3D12GraphicsCommandList10_RSSetScissorRects(pred_iface, 1, &sc);
+        ID3D12GraphicsCommandList10_IASetPrimitiveTopology(pred_iface, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        pred_list->dynamic_state.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+        ID3D12GraphicsCommandList10_SetPipelineState(pred_iface, &pso_vs.ID3D12PipelineState_iface);
+        ID3D12GraphicsCommandList10_DrawInstanced(pred_iface, 3, 1, 0, 0);
+
+        CHECK(!pred_list->cmd.suspend_resume.block_resume && pred_list->fast_draw_blockers == 0,
+                "1C-2 H1: DrawInstanced warmup must leave block_resume == false and blockers == 0 (br=%u blockers=%#x)",
+                (unsigned int)pred_list->cmd.suspend_resume.block_resume, pred_list->fast_draw_blockers);
+
+        pred_list->predication.vk_buffer = (VkBuffer)(uintptr_t)0x7777u;
+        pred_list->predication.vk_buffer_offset = 0x20u;
+        pred_list->predication.enabled_on_command_buffer = true;
+        pred_list->predication.current_enabled = false;
+        pred_list->predication.fallback_enabled = false;
+
+        mock_reset_counters();
+        ID3D12GraphicsCommandList10_ExecuteIndirect(pred_iface, &sig_draw->ID3D12CommandSignature_iface,
+                2, &arg_buf.ID3D12Resource_iface, 0x10u, NULL, 0);
+        CHECK(g_mock.begin_cond_render_calls == 1 &&
+                pred_list->predication.current_enabled &&
+                pred_list->cmd.suspend_resume.block_resume &&
+                g_mock.draw_indirect_calls == 1 &&
+                pred_list->fast_draw_blockers == 0,
+                "1C-2 H1: ExecuteIndirect with !block_resume must take slow path and begin conditional rendering (cond=%u cur=%u br=%u draw=%u blockers=%#x)",
+                g_mock.begin_cond_render_calls, (unsigned int)pred_list->predication.current_enabled,
+                (unsigned int)pred_list->cmd.suspend_resume.block_resume,
+                g_mock.draw_indirect_calls, pred_list->fast_draw_blockers);
+
+        /* 2nd ExecuteIndirect now has block_resume == true and fast_draw_blockers == 0 -> hits fast path. */
+        mock_reset_counters();
+        pred_list->inline_queues = false;
+        cost_before = pred_list->cmd.estimated_cost;
+        ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstants(pred_iface, 1, 2, cvals, 0);
+        ID3D12GraphicsCommandList10_ExecuteIndirect(pred_iface, &sig_draw->ID3D12CommandSignature_iface,
+                4, &arg_buf.ID3D12Resource_iface, 0x30u, NULL, 0);
+        CHECK(g_mock.begin_cond_render_calls == 0 && g_mock.begin_rendering_calls == 0 &&
+                g_mock.push_data_calls == 1 && g_mock.draw_indirect_calls == 1 &&
+                g_mock.last_indirect_offset == 0x130u &&
+                g_mock.last_indirect_draw_count == 4 &&
+                pred_list->cmd.estimated_cost == cost_before + VKD3D_COMMAND_COST_HIGH * 4u,
+                "1C-2 H1: 2nd ExecuteIndirect after block_resume latched must hit fast path (cond=%u rp=%u push=%u draw=%u)",
+                g_mock.begin_cond_render_calls, g_mock.begin_rendering_calls,
+                g_mock.push_data_calls, g_mock.draw_indirect_calls);
+
+        ID3D12GraphicsCommandList10_Release(pred_iface);
+        ID3D12CommandAllocator_Release(&pred_alloc->ID3D12CommandAllocator_iface);
+    }
 
     ID3D12CommandSignature_Release(&sig_draw->ID3D12CommandSignature_iface);
     ID3D12CommandSignature_Release(&sig_draw_indexed->ID3D12CommandSignature_iface);

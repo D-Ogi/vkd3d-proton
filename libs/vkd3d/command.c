@@ -18221,16 +18221,14 @@ static bool vk_image_barrier_overlaps_subresource(const VkImageMemoryBarrier2 *n
                 existing_barrier->subresourceRange.baseArrayLayer, existing_barrier->subresourceRange.layerCount);
 }
 
-static bool d3d12_barrier_batch_force_oom_for_test;
-
 size_t d3d12_command_list_debug_barrier_batch_sizeof(void)
 {
     return sizeof(struct d3d12_command_list_barrier_batch);
 }
 
-void d3d12_command_list_debug_set_barrier_batch_force_oom(bool force_oom)
+void d3d12_command_list_debug_set_barrier_batch_force_oom(struct d3d12_command_list *list, bool force_oom)
 {
-    d3d12_barrier_batch_force_oom_for_test = force_oom;
+    list->debug_barrier_batch_force_oom = force_oom;
 }
 
 static VKD3D_NOINLINE bool d3d12_command_list_barrier_batch_grow(
@@ -18239,7 +18237,7 @@ static VKD3D_NOINLINE bool d3d12_command_list_barrier_batch_grow(
 {
     if (!list->barrier_batch_overflow)
     {
-        if (VKD3D_EXPECT_FALSE(d3d12_barrier_batch_force_oom_for_test))
+        if (VKD3D_EXPECT_FALSE(list->debug_barrier_batch_force_oom))
             return false;
         list->barrier_batch_overflow = vkd3d_malloc(MAX_BATCHED_IMAGE_BARRIERS * sizeof(VkImageMemoryBarrier2));
         if (!list->barrier_batch_overflow)
@@ -25259,6 +25257,7 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
     struct d3d12_command_list *list = impl_from_ID3D12GraphicsCommandList(iface);
 
     if (VKD3D_EXPECT_TRUE(max_command_count &&
+            list->cmd.suspend_resume.block_resume &&
             !sig_impl->requires_state_template &&
             !sig_impl->argument_buffer_offset_for_command &&
             (!count_buffer || list->device->device_info.vulkan_1_2_features.drawIndirectCount)))
@@ -25349,7 +25348,6 @@ static void STDMETHODCALLTYPE d3d12_command_list_ExecuteIndirect(d3d12_command_l
                 }
             }
 
-            list->cmd.suspend_resume.block_resume = true;
             return;
         }
     }

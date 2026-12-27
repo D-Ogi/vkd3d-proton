@@ -4385,6 +4385,7 @@ struct d3d12_command_list
     size_t dsv_resource_tracking_size;
 
     VkImageMemoryBarrier2 *barrier_batch_overflow;
+    bool debug_barrier_batch_force_oom;
 
     struct d3d12_dsv_sample_locations_tracking *dsv_sample_locations;
     size_t dsv_sample_locations_count;
@@ -4450,7 +4451,7 @@ bool d3d12_command_list_debug_try_fast_draw_churn(struct d3d12_command_list *lis
 bool d3d12_command_list_debug_try_fast_dispatch(struct d3d12_command_list *list,
         UINT x, UINT y, UINT z);
 size_t d3d12_command_list_debug_barrier_batch_sizeof(void);
-void d3d12_command_list_debug_set_barrier_batch_force_oom(bool force_oom);
+void d3d12_command_list_debug_set_barrier_batch_force_oom(struct d3d12_command_list *list, bool force_oom);
 void d3d12_command_list_execute_bundle_timestamp(d3d12_command_list_iface *iface,
         uint32_t relative_slot, bool top_of_pipe);
 bool d3d12_command_list_reset_query(struct d3d12_command_list *list,
