@@ -50,6 +50,8 @@
 #include "vkd3d_string.h"
 #include "vkd3d_file_utils.h"
 #include "vkd3d_native_sync_handle.h"
+#include "vkd3d_barrier_sync.h"
+#include "vkd3d_clear_attachment.h"
 #include "config_flags.h"
 #include "copy_utils.h"
 #include <assert.h>
@@ -7546,6 +7548,14 @@ struct d3d12_device
     uint64_t shader_interface_key;
     uint32_t device_has_dgc_templates;
 
+    /* Precomputed explicit pre-rasterization pipeline stages for graphics barriers.
+     * has_task_shader_pso latches monotonically from 0 to 1 when any graphics PSO
+     * with VK_SHADER_STAGE_TASK_BIT_EXT is created; until then, srcStageMask omits
+     * VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT while dstStageMask keeps full stages. */
+    VkPipelineStageFlags2 pre_rasterization_stages;
+    VkPipelineStageFlags2 pre_rasterization_stages_no_task;
+    uint32_t has_task_shader_pso;
+
     struct vkd3d_device_swapchain_info swapchain_info;
     struct vkd3d_device_frame_markers frame_markers;
 
@@ -7723,7 +7733,55 @@ bool vkd3d_adapter_caps_answers(D3D12_FEATURE feature);
 uint64_t d3d12_device_get_descriptor_heap_gpu_va(struct d3d12_device *device, D3D12_DESCRIPTOR_HEAP_TYPE type);
 void d3d12_device_return_descriptor_heap_gpu_va(struct d3d12_device *device, uint64_t va);
 
+static inline void d3d12_device_init_pre_rasterization_stages(struct d3d12_device *device)
+{
+    device->pre_rasterization_stages = vkd3d_compute_pre_rasterization_stages(
+            device->device_info.features2.features.tessellationShader,
+            device->device_info.features2.features.geometryShader,
+            device->device_info.mesh_shader_features.meshShader,
+            device->device_info.mesh_shader_features.taskShader);
+    device->pre_rasterization_stages_no_task =
+            device->pre_rasterization_stages & ~VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
+}
+
+static inline VkPipelineStageFlags2 d3d12_device_pre_rasterization_stages(
+        struct d3d12_device *device, bool is_src)
+{
+    VkPipelineStageFlags2 full_stages = device->pre_rasterization_stages;
+    VkPipelineStageFlags2 no_task_stages = device->pre_rasterization_stages_no_task;
+    bool has_task_pso;
+
+    if (VKD3D_EXPECT_FALSE(!full_stages))
+    {
+        full_stages = vkd3d_compute_pre_rasterization_stages(
+                device->device_info.features2.features.tessellationShader,
+                device->device_info.features2.features.geometryShader,
+                device->device_info.mesh_shader_features.meshShader,
+                device->device_info.mesh_shader_features.taskShader);
+        no_task_stages = full_stages & ~VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
+    }
+
+    has_task_pso = is_src && vkd3d_atomic_uint32_load_explicit(
+            &device->has_task_shader_pso, vkd3d_memory_order_acquire) != 0;
+
+    return vkd3d_select_pre_rasterization_stages(full_stages, no_task_stages,
+            has_task_pso, is_src);
+}
+
+static inline void d3d12_device_mark_has_task_shader_pso(struct d3d12_device *device)
+{
+    if (!vkd3d_atomic_uint32_load_explicit(&device->has_task_shader_pso,
+            vkd3d_memory_order_acquire))
+    {
+        vkd3d_atomic_uint32_store_explicit(&device->has_task_shader_pso, 1,
+                vkd3d_memory_order_release);
+    }
+}
+
+VkPipelineStageFlags2 vk_queue_shader_stages_for_scope(struct d3d12_device *device,
+        VkQueueFlags vk_queue_flags, bool is_src);
 VkPipelineStageFlags2 vk_queue_shader_stages(struct d3d12_device *device, VkQueueFlags vk_queue_flags);
+VkPipelineStageFlags2 vk_queue_shader_stages_src(struct d3d12_device *device, VkQueueFlags vk_queue_flags);
 VkPipelineStageFlags2 vkd3d_sanitize_barrier_stages_for_queue(VkPipelineStageFlags2 stages, VkQueueFlags queue_flags);
 VkAccessFlags2 vkd3d_sanitize_barrier_access_for_queue(VkAccessFlags2 access, VkQueueFlags queue_flags);
 

@@ -3609,6 +3609,7 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
     device->vk_info.extension_names = extensions;
 
     d3d12_device_init_workarounds(device);
+    d3d12_device_init_pre_rasterization_stages(device);
     d3d12_device_init_vendor_hacks(device);
 
     TRACE("Created Vulkan device %p.\n", vk_device);
@@ -11586,6 +11587,8 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
     vkd3d_atomic_uint64_store_explicit(
             &device->vendor_hacks.global_ray_tracing_pipeline_create_flags, 0,
             vkd3d_memory_order_relaxed);
+    vkd3d_atomic_uint32_store_explicit(&device->has_task_shader_pso, 0,
+            vkd3d_memory_order_relaxed);
 
     device->vk_device = VK_NULL_HANDLE;
 
@@ -12609,6 +12612,7 @@ static HRESULT d3d12_device_init_caps_only(struct d3d12_device *device, struct v
         goto out_free_instance;
     vkd3d_vk_device_plan_cleanup(&plan);
     d3d12_device_init_workarounds(device);
+    d3d12_device_init_pre_rasterization_stages(device);
 
     if (FAILED(hr = vkd3d_init_format_info(device)))
         goto out_free_instance;

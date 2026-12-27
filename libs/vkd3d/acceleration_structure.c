@@ -478,7 +478,7 @@ static void vkd3d_acceleration_structure_begin_query_barrier(struct d3d12_comman
     /* If we're doing the query outside an RTAS build, we don't know which shader stage we might depend on
      * and a UAV barrier would not have synchronized with COPY stage. */
     if (uav_incoming)
-        barrier.srcStageMask |= vk_queue_shader_stages(list->device, list->vk_queue_flags);
+        barrier.srcStageMask |= vk_queue_shader_stages_src(list->device, list->vk_queue_flags);
 
     memset(&dep_info, 0, sizeof(dep_info));
     dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;

@@ -258,3 +258,11 @@ amdgpu_wddm_vkd3d_queue_pipeline_sync_test = executable('amdgpu_wddm_vkd3d_queue
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-queue-pipeline-sync', amdgpu_wddm_vkd3d_queue_pipeline_sync_test, timeout : 30)
+
+# GPU-Bound Perf #5a: Inline clear renderArea/stencil-only guards and explicit pre-rasterization stage
+# expansion with srcStageMask-only TASK_SHADER_BIT_EXT gating; no GPU, no device.
+amdgpu_wddm_vkd3d_clear_dsv_and_stage_narrow_test = executable('amdgpu_wddm_vkd3d_clear_dsv_and_stage_narrow_test',
+  'clear_dsv_and_stage_narrow_test.c',
+  include_directories : vkd3d_private_includes,
+  install             : false)
+test('ddi-clear-dsv-and-stage-narrow', amdgpu_wddm_vkd3d_clear_dsv_and_stage_narrow_test, timeout : 30)

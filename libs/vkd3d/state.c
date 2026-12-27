@@ -2830,6 +2830,9 @@ HRESULT d3d12_pipeline_state_create_shader_module(struct d3d12_device *device,
         return hresult_from_vk_result(vr);
     }
 
+    if (stage == VK_SHADER_STAGE_TASK_BIT_EXT)
+        d3d12_device_mark_has_task_shader_pso(device);
+
     if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
     {
         /* Helpful for tooling like RenderDoc. */
@@ -7089,6 +7092,9 @@ static HRESULT d3d12_pipeline_state_finish_graphics(struct d3d12_pipeline_state 
     list_init(&graphics->compiled_fallback_pipelines);
     if (FAILED(hr = vkd3d_private_store_init(&state->private_store)))
         return hr;
+
+    if (graphics->stage_flags & VK_SHADER_STAGE_TASK_BIT_EXT)
+        d3d12_device_mark_has_task_shader_pso(state->device);
 
     d3d_destruction_notifier_init(&state->destruction_notifier, (IUnknown*)&state->ID3D12PipelineState_iface);
     d3d12_device_add_ref(state->device);

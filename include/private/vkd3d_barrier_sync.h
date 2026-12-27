@@ -17,6 +17,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <vulkan/vulkan_core.h>
 
 #define VKD3D_BARRIER_SYNC_COMPUTE_SHADING 0x80u
 #define VKD3D_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW 0x8000u
@@ -35,6 +36,43 @@ static inline bool vkd3d_barrier_sync_covers_compute(uint32_t sync)
 {
     return !!(sync & (VKD3D_BARRIER_SYNC_COMPUTE_SHADING | VKD3D_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW |
             VKD3D_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX));
+}
+
+/* Expand VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT into the explicit enabled
+ * pre-rasterization stages for a device so barriers never carry disabled-feature stage
+ * bits and srcStageMask can omit TASK_SHADER_BIT_EXT before any task PSO exists. */
+static inline VkPipelineStageFlags2 vkd3d_compute_pre_rasterization_stages(
+        bool tessellation_shader, bool geometry_shader,
+        bool mesh_shader, bool task_shader)
+{
+    VkPipelineStageFlags2 stages = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+
+    if (tessellation_shader)
+    {
+        stages |= VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT;
+    }
+    if (geometry_shader)
+        stages |= VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT;
+    if (mesh_shader)
+        stages |= VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+    if (task_shader)
+        stages |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT;
+
+    return stages;
+}
+
+/* Select pre-rasterization stages for srcStageMask (is_src == true) or dstStageMask
+ * (is_src == false). Only srcStageMask may omit VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT
+ * while has_task_shader_pso is false; dstStageMask always keeps the full enabled mask
+ * so concurrent command list recording, bundles, and cross-CL task barriers stay valid. */
+static inline VkPipelineStageFlags2 vkd3d_select_pre_rasterization_stages(
+        VkPipelineStageFlags2 full_stages, VkPipelineStageFlags2 no_task_stages,
+        bool has_task_shader_pso, bool is_src)
+{
+    if (is_src && !has_task_shader_pso)
+        return no_task_stages;
+    return full_stages;
 }
 
 #endif /* __VKD3D_BARRIER_SYNC_H */
