@@ -3588,6 +3588,16 @@ static HRESULT vkd3d_create_vk_device(struct d3d12_device *device,
 
     device->vk_device = vk_device;
 
+    device->supports_queue_pipeline_sync = vkd3d_bc250_pipeline_sync_query_procs(
+            device->vkd3d_instance->vk_global_procs.vkGetInstanceProcAddr,
+            device->vkd3d_instance->vk_instance,
+            vk_procs->vkGetDeviceProcAddr,
+            vk_device,
+            physical_device,
+            &device->bc250_set_queue_pipeline_sync);
+    if (device->supports_queue_pipeline_sync)
+        INFO("Hosted ICD supports per-queue inter-submit pipeline sync.\n");
+
     if (FAILED(hr = d3d12_device_create_vkd3d_queues(device, device_queue_info)))
     {
         ERR("Failed to create queues, hr %#x.\n", (int)hr);

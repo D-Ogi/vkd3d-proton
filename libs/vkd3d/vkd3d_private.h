@@ -37,6 +37,7 @@
 #include "vkd3d_pgp_view.h"
 #include "vkd3d_pgp_so.h"
 #include "vkd3d_bc250_surface.h"
+#include "vkd3d_bc250_pipeline_sync.h"
 #include "vkd3d_cooperative_matrix.h"
 #include "vkd3d_pipeline_query_suspend.h"
 #include "vkd3d_compile_admission.h"
@@ -4640,6 +4641,12 @@ struct vkd3d_queue
     VkCommandBuffer barrier_command_buffer;
     VkSemaphore submission_timeline;
     uint64_t submission_timeline_count;
+    /* Hosted ICD emits head WAIT_REG_MEM + tail RELEASE_MEM on this VkQueue,
+     * eliding barrier_command_buffer and serializing_semaphore. */
+    bool driver_pipeline_sync;
+    /* Protected by mutex: true when the most recent successful submission on this
+     * logical queue ran on the fallback queue (a different VkQueue). */
+    bool last_submit_was_fallback;
 
     uint32_t vk_family_index;
     uint32_t vk_queue_index;
@@ -7435,6 +7442,8 @@ struct d3d12_device
     PFN_bc250_cmd_set_pgp_view bc250_cmd_set_pgp_view;
     bool bc250_pgp_so_supported;
     bool bc250_predicated_transfers_supported;
+    bool supports_queue_pipeline_sync;
+    PFN_bc250_set_queue_pipeline_sync bc250_set_queue_pipeline_sync;
     /* V16 1.12/1.14: the hosted ICD's bc250GetImageSurface and bc250GetImagePlaneSurface, or NULL. */
     PFN_bc250_get_image_surface bc250_get_image_surface;
     PFN_bc250_get_image_plane_surface bc250_get_image_plane_surface;

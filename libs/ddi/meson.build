@@ -249,3 +249,12 @@ amdgpu_wddm_vkd3d_fast_draw_push_data_test = executable('amdgpu_wddm_vkd3d_fast_
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-fast-draw-push-data', amdgpu_wddm_vkd3d_fast_draw_push_data_test, timeout : 30)
+
+# Design B Part 2: Per-VkQueue inter-submit pipeline sync opt-in, barrier_command_buffer elision,
+# fallback copy-queue cross-queue serialization, and cross-queue Wait/Signal preservation; no GPU.
+amdgpu_wddm_vkd3d_queue_pipeline_sync_test = executable('amdgpu_wddm_vkd3d_queue_pipeline_sync_test',
+  'queue_pipeline_sync_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-queue-pipeline-sync', amdgpu_wddm_vkd3d_queue_pipeline_sync_test, timeout : 30)

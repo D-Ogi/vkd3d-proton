@@ -436,6 +436,7 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
     VkDependencyInfo dep_info;
     bool implicit_host_sync;
     bool supports_barrier;
+    bool is_gfx_or_compute;
     VkResult vr;
     HRESULT hr;
     int rc;
@@ -481,8 +482,32 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
             device->device_info.vulkan_1_2_properties.driverID);
     supports_barrier = (properties->queueFlags &
             (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) != 0;
+    is_gfx_or_compute = (properties->queueFlags &
+            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0;
 
-    if (!implicit_host_sync || (device->inline_queues && supports_barrier))
+    /* Hosted ICD per-VkQueue inter-submit pipeline sync: opt in GFX and COMPUTE queues
+     * (never transfer-only SDMA, sparse-only, or video queues) so the ICD serializes
+     * consecutive submissions on this VkQueue via head WAIT_REG_MEM + tail RELEASE_MEM,
+     * eliding barrier_command_buffer and serializing_semaphore. */
+    if (device->supports_queue_pipeline_sync && device->bc250_set_queue_pipeline_sync &&
+            implicit_host_sync && is_gfx_or_compute)
+    {
+        vr = device->bc250_set_queue_pipeline_sync(object->vk_queue, VK_TRUE);
+        if (vr == VK_SUCCESS)
+        {
+            object->driver_pipeline_sync = true;
+            TRACE("Enabled driver-level inter-submit pipeline sync on queue %p (family %u, index %u).\n",
+                    object, family_index, queue_index);
+        }
+        else
+        {
+            WARN("bc250SetQueuePipelineSync failed for queue %p (family %u, index %u), vr %d; falling back.\n",
+                    object, family_index, queue_index, vr);
+        }
+    }
+
+    if (!object->driver_pipeline_sync &&
+            (!implicit_host_sync || (device->inline_queues && supports_barrier)))
     {
         /* Create a reusable full barrier command buffer. This is used in submissions
          * to guarantee serialized behavior of Vulkan queues. */
@@ -575,6 +600,8 @@ void vkd3d_set_queue_out_of_band(struct d3d12_device *device, struct vkd3d_queue
     VK_CALL(vkQueueNotifyOutOfBandNV(queue->vk_queue, &queue_info));
 }
 
+static void vkd3d_queue_add_wait_locked(struct vkd3d_queue *queue, VkSemaphore semaphore, uint64_t value);
+
 void vkd3d_queue_drain(struct vkd3d_queue *queue, struct d3d12_device *device)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
@@ -598,6 +625,9 @@ void vkd3d_queue_drain(struct vkd3d_queue *queue, struct d3d12_device *device)
         return;
     }
 
+    if (queue->last_submit_was_fallback && queue->submission_timeline_count)
+        vkd3d_queue_add_wait_locked(queue, queue->submission_timeline, queue->submission_timeline_count);
+
     /* Inline queue mode: vkQueueWaitIdle has no bound. Signal the timeline after everything submitted
      * so far (and the pending waits), then wait for that value within the budget of V7. */
     if (device->inline_queues || queue->wait_count)
@@ -617,6 +647,8 @@ void vkd3d_queue_drain(struct vkd3d_queue *queue, struct d3d12_device *device)
 
         if ((vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit_desc, VK_NULL_HANDLE))) < 0)
             ERR("Failed to submit queue(s), vr %d.\n", vr);
+        else
+            queue->last_submit_was_fallback = false;
     }
 
     if (device->inline_queues)
@@ -31583,6 +31615,7 @@ static void d3d12_command_queue_eliminate_completed_waits(struct d3d12_command_q
 static void d3d12_command_queue_gather_wait_semaphores_locked(struct d3d12_command_queue *command_queue, VkSubmitInfo2 *submit_info, uint32_t wait_flags)
 {
     struct VkSemaphoreSubmitInfo serializing_semaphore;
+    struct VkSemaphoreSubmitInfo fallback_wait_semaphore;
 
     d3d12_command_queue_add_wait_semaphores(command_queue,
             submit_info->waitSemaphoreInfoCount,
@@ -31607,6 +31640,22 @@ static void d3d12_command_queue_gather_wait_semaphores_locked(struct d3d12_comma
         serializing_semaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
         d3d12_command_queue_add_wait_semaphores(command_queue, 1, &serializing_semaphore);
+    }
+
+    /* When the previous submission ended on the fallback queue (a different VkQueue with
+     * its own GPU progress fence), serialize the next primary-queue submission against
+     * submission_timeline before executing commands or advancing the timeline. */
+    if (command_queue->vkd3d_queue->last_submit_was_fallback &&
+            command_queue->vkd3d_queue->submission_timeline_count &&
+            ((wait_flags & VKD3D_WAIT_SEMAPHORES_SERIALIZING) || command_queue->wait_semaphore_count))
+    {
+        memset(&fallback_wait_semaphore, 0, sizeof(fallback_wait_semaphore));
+        fallback_wait_semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        fallback_wait_semaphore.semaphore = command_queue->vkd3d_queue->submission_timeline;
+        fallback_wait_semaphore.value = command_queue->vkd3d_queue->submission_timeline_count;
+        fallback_wait_semaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+        d3d12_command_queue_add_wait_semaphores(command_queue, 1, &fallback_wait_semaphore);
     }
 
     d3d12_command_queue_eliminate_completed_waits(command_queue);
@@ -31668,6 +31717,7 @@ static void d3d12_command_queue_flush_waiters(struct d3d12_command_queue *comman
         {
             command_queue->vkd3d_queue->submission_timeline_count = next_timeline_value;
             command_queue->last_submission_timeline_value = next_timeline_value;
+            command_queue->vkd3d_queue->last_submit_was_fallback = false;
             if (wait_flags & VKD3D_WAIT_SEMAPHORES_SERIALIZING)
                 command_queue->serializing_semaphore_signaled = false;
         }
@@ -31675,6 +31725,19 @@ static void d3d12_command_queue_flush_waiters(struct d3d12_command_queue *comman
         {
             HRESULT wait_hr = hresult_from_vk_result(vr);
             command_queue->inline_last_submit_hr = FAILED(wait_hr) ? wait_hr : E_FAIL;
+        }
+    }
+    else if ((wait_flags & VKD3D_WAIT_SEMAPHORES_SERIALIZING) &&
+            command_queue->vkd3d_queue->last_submit_was_fallback)
+    {
+        uint64_t current_value = 0;
+
+        if (!command_queue->vkd3d_queue->submission_timeline_count ||
+                (VK_CALL(vkGetSemaphoreCounterValue(command_queue->device->vk_device,
+                        command_queue->vkd3d_queue->submission_timeline, &current_value)) == VK_SUCCESS &&
+                current_value >= command_queue->vkd3d_queue->submission_timeline_count))
+        {
+            command_queue->vkd3d_queue->last_submit_was_fallback = false;
         }
     }
 
@@ -31867,6 +31930,7 @@ static void d3d12_command_queue_signal_shared(struct d3d12_command_queue *comman
     struct vkd3d_waiting_fence_release_info *release_info;
     const struct vkd3d_vk_device_procs *vk_procs;
     VkSemaphoreSubmitInfo signal_semaphore_info;
+    VkSemaphoreSubmitInfo wait_semaphore_info;
     struct vkd3d_fence_wait_info fence_info;
     struct vkd3d_queue *vkd3d_queue;
     struct d3d12_device *device;
@@ -31895,6 +31959,16 @@ static void d3d12_command_queue_signal_shared(struct d3d12_command_queue *comman
 
     memset(&submit_info, 0, sizeof(submit_info));
     submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    if (vkd3d_queue->last_submit_was_fallback && vkd3d_queue->submission_timeline_count)
+    {
+        memset(&wait_semaphore_info, 0, sizeof(wait_semaphore_info));
+        wait_semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        wait_semaphore_info.semaphore = vkd3d_queue->submission_timeline;
+        wait_semaphore_info.value = vkd3d_queue->submission_timeline_count;
+        wait_semaphore_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        submit_info.waitSemaphoreInfoCount = 1;
+        submit_info.pWaitSemaphoreInfos = &wait_semaphore_info;
+    }
     submit_info.signalSemaphoreInfoCount = 1;
     submit_info.pSignalSemaphoreInfos = &signal_semaphore_info;
 
@@ -31902,9 +31976,12 @@ static void d3d12_command_queue_signal_shared(struct d3d12_command_queue *comman
 
     if (vr == VK_SUCCESS)
     {
+        vkd3d_queue->last_submit_was_fallback = false;
         /* Track shared semaphore signals through the submission timeline to avoid problems with rewinding */
         vkd3d_queue->submission_timeline_count++;
 
+        submit_info.waitSemaphoreInfoCount = 0;
+        submit_info.pWaitSemaphoreInfos = NULL;
         signal_semaphore_info.value = vkd3d_queue->submission_timeline_count;
         signal_semaphore_info.semaphore = vkd3d_queue->submission_timeline;
 
@@ -32682,9 +32759,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
             binary_semaphore_info->deviceIndex = 0;
         }
 
-        /* If we don't use serializing semaphore, we have to ensure that the last command buffer
-         * in a submit is not a fallback submit. */
-        assert(!is_last || command_queue->serializing_semaphore || !fallback);
+        /* When neither serializing_semaphore nor driver_pipeline_sync is used, the trailing
+         * barrier_command_buffer guarantees the last submission runs on the primary queue.
+         * Under driver_pipeline_sync, last_submit_was_fallback serializes the next primary
+         * submission via submission_timeline. */
+        assert(!is_last || command_queue->serializing_semaphore || vkd3d_queue->driver_pipeline_sync || !fallback);
 
         if (fallback)
         {
@@ -32719,10 +32798,12 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
         /* Commit the queue's monotonic timeline counter only after the GPU submission succeeded. */
         vkd3d_queue->submission_timeline_count = next_timeline_value;
 
-        /* If serializing binary semaphore is not used, the serializing command buffer is always executed on the expected
-         * queue at the end. If it is used, the last fallback queue submission signals the binary semaphore,
-         * so it will serialize with next queue submission that is on the proper queue. */
+        /* If serializing binary semaphore is not used, either the trailing barrier command buffer
+         * ran on the primary queue or last_submit_was_fallback serializes the next primary-queue
+         * submission against submission_timeline. If serializing binary semaphore is used, the
+         * last fallback submission signals it to serialize the next primary-queue submission. */
         command_queue->serializing_semaphore_signaled = command_queue->serializing_semaphore && is_last;
+        vkd3d_queue->last_submit_was_fallback = fallback;
         need_fallback_wait_semaphore = fallback;
 
         if (!is_last)
@@ -34057,7 +34138,7 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
     if (desc->Flags)
         FIXME("Ignoring flags %#x.\n", desc->Flags);
 
-    if (!queue->vkd3d_queue->barrier_command_buffer)
+    if (!queue->vkd3d_queue->barrier_command_buffer && !queue->vkd3d_queue->driver_pipeline_sync)
     {
         if (FAILED(hr = vkd3d_create_binary_semaphore(device, &queue->serializing_semaphore)))
             goto fail_create_semaphore;
