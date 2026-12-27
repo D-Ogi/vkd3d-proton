@@ -598,9 +598,29 @@ static void test_opt_in_direct_compute_and_skip_copy(void)
     D3D12_COMMAND_QUEUE_DESC qdesc;
     HRESULT hr;
 
-    /* Verify resolution via vkGetDeviceProcAddr fallback too. */
+    /* Loader safety: exposing bc250QueryPipelineSyncSupport only via non-NULL vk_instance
+     * or vk_device (with VK_NULL_HANDLE returning NULL, as under vulkan-1.dll) must NOT
+     * resolve or call the VkPhysicalDevice query. */
     mock_reset();
+    g_mock.expose_query_on_null_instance = false;
+    g_mock.expose_query_on_instance = true;
     g_mock.expose_query_on_device = true;
+    g_mock.expose_set_on_null_instance = true;
+    g_mock.expose_set_on_instance = true;
+    g_mock.expose_set_on_device = true;
+    g_mock.query_support_value = 1;
+    {
+        PFN_bc250_set_queue_pipeline_sync set_fn = (PFN_bc250_set_queue_pipeline_sync)(uintptr_t)0xdead;
+        bool ok = vkd3d_bc250_pipeline_sync_query_procs(fake_get_instance_proc_addr, inst,
+                fake_get_device_proc_addr, vk_dev, phys, &set_fn);
+        CHECK(!ok && set_fn == NULL && g_mock.query_support_calls == 0,
+                "T3: non-NULL instance/device-only query_support rejected without calling query");
+    }
+
+    /* Once query_support resolves via VK_NULL_HANDLE (direct ICD hosting), set_queue_sync
+     * may still resolve via vkGetDeviceProcAddr fallback. */
+    mock_reset();
+    g_mock.expose_query_on_null_instance = true;
     g_mock.expose_set_on_device = true;
     g_mock.query_support_value = 1;
     {
@@ -608,7 +628,7 @@ static void test_opt_in_direct_compute_and_skip_copy(void)
         bool ok = vkd3d_bc250_pipeline_sync_query_procs(fake_get_instance_proc_addr, inst,
                 fake_get_device_proc_addr, vk_dev, phys, &set_fn);
         CHECK(ok && set_fn == fake_set_queue_pipeline_sync && g_mock.query_support_calls == 1,
-                "T3: vkGetDeviceProcAddr fallback resolution succeeds");
+                "T3: direct query_support + vkGetDeviceProcAddr set_queue_sync fallback succeeds");
     }
 
     /* Main check via standard vkGetInstanceProcAddr(VK_NULL_HANDLE, ...). */
@@ -996,22 +1016,34 @@ static void test_fallback_queue_cross_queue_serialization(void)
                     "T5: steady-state primary ECL has 0 wait semaphores (w=%u)",
                     g_mock.submits[3].wait_count);
 
-            /* Submit #4: another fallback-ending ECL followed by vkd3d_queue_drain(). */
+            /* Submit #4: another fallback-ending ECL followed by failed and then successful vkd3d_queue_drain(). */
             ID3D12CommandQueue_ExecuteCommandLists(&q->ID3D12CommandQueue_iface, 1, &iface_fb);
             CHECK(vq_primary->last_submit_was_fallback == true &&
                     vq_primary->submission_timeline_count == 6,
                     "T5: second fallback ECL set last_submit_was_fallback=true at timeline=6");
 
+            /* Failed drain must NOT advance submission_timeline_count or clear last_submit_was_fallback. */
+            g_mock.submit_result = VK_ERROR_OUT_OF_HOST_MEMORY;
             vkd3d_queue_drain(vq_primary, device);
             CHECK(g_mock.submit_count == 7 &&
-                    g_mock.submits[6].vk_queue == vq_primary->vk_queue &&
-                    g_mock.submits[6].wait_count == 1 &&
-                    g_mock.submits[6].waits[0].semaphore == vq_primary->submission_timeline &&
-                    g_mock.submits[6].waits[0].value == 6 &&
-                    g_mock.submits[6].signal_count == 1 &&
-                    g_mock.submits[6].signals[0].value == 7 &&
+                    vq_primary->submission_timeline_count == 6 &&
+                    vq_primary->last_submit_was_fallback == true,
+                    "T5: failed vkd3d_queue_drain preserved timeline=6 and last_submit_was_fallback=true (tl=%llu fb=%d)",
+                    (unsigned long long)vq_primary->submission_timeline_count,
+                    (int)vq_primary->last_submit_was_fallback);
+
+            g_mock.submit_result = VK_SUCCESS;
+            vkd3d_queue_drain(vq_primary, device);
+            CHECK(g_mock.submit_count == 8 &&
+                    g_mock.submits[7].vk_queue == vq_primary->vk_queue &&
+                    g_mock.submits[7].wait_count == 1 &&
+                    g_mock.submits[7].waits[0].semaphore == vq_primary->submission_timeline &&
+                    g_mock.submits[7].waits[0].value == 6 &&
+                    g_mock.submits[7].signal_count == 1 &&
+                    g_mock.submits[7].signals[0].value == 7 &&
+                    vq_primary->submission_timeline_count == 7 &&
                     vq_primary->last_submit_was_fallback == false,
-                    "T5: vkd3d_queue_drain waited on fallback timeline=6 and cleared last_submit_was_fallback");
+                    "T5: vkd3d_queue_drain waited on fallback timeline=6, committed timeline=7, and cleared last_submit_was_fallback");
 
             CHECK(!g_mock.saw_null_cmd_buffer, "T5: never submitted VK_NULL_HANDLE command buffer");
 

@@ -632,10 +632,12 @@ void vkd3d_queue_drain(struct vkd3d_queue *queue, struct d3d12_device *device)
      * so far (and the pending waits), then wait for that value within the budget of V7. */
     if (device->inline_queues || queue->wait_count)
     {
+        uint64_t next_timeline_value = queue->submission_timeline_count + 1;
+
         memset(&signal_semaphore, 0, sizeof(signal_semaphore));
         signal_semaphore.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
         signal_semaphore.semaphore = queue->submission_timeline;
-        signal_semaphore.value = ++queue->submission_timeline_count;
+        signal_semaphore.value = next_timeline_value;
         signal_semaphore.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
         memset(&submit_desc, 0, sizeof(submit_desc));
@@ -646,9 +648,14 @@ void vkd3d_queue_drain(struct vkd3d_queue *queue, struct d3d12_device *device)
         submit_desc.pSignalSemaphoreInfos = &signal_semaphore;
 
         if ((vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit_desc, VK_NULL_HANDLE))) < 0)
+        {
             ERR("Failed to submit queue(s), vr %d.\n", vr);
+        }
         else
+        {
+            queue->submission_timeline_count = next_timeline_value;
             queue->last_submit_was_fallback = false;
+        }
     }
 
     if (device->inline_queues)
