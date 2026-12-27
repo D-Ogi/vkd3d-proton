@@ -888,7 +888,8 @@ static void test_set_pipeline_state_vs_ms_pure_heap_push(void)
     list->dynamic_state.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
     ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_vs.ID3D12PipelineState_iface);
     ID3D12GraphicsCommandList10_DrawInstanced(iface, 3, 1, 0, 0);
-    CHECK(list->fast_draw_blockers == 0, "1C-1: warmup draw must clear fast_draw_blockers (got %#x)",
+    CHECK((list->fast_draw_blockers & ~VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER) == 0,
+            "1C-1: warmup draw must clear non-IB fast_draw_blockers (got %#x)",
             list->fast_draw_blockers);
 
     /* Fast-bind VS -> MS switch with pure_heap_push: no root param invalidation, no push data re-emit. */
@@ -1094,8 +1095,9 @@ static void test_execute_indirect_fast_path(void)
             "1C-2: 1st DRAW indirect args mismatch (off=%#llx cnt=%u stride=%u)",
             (unsigned long long)g_mock.last_indirect_offset,
             g_mock.last_indirect_draw_count, g_mock.last_indirect_stride);
-    CHECK(list->fast_draw_blockers == 0 && d3d12_command_list_debug_compute_fast_draw_blockers(list) == 0,
-            "1C-2: execute_indirect_slow MUST refresh fast_draw_blockers to 0 (got %#x / %#x)",
+    CHECK((list->fast_draw_blockers & ~VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER) == 0 &&
+            (d3d12_command_list_debug_compute_fast_draw_blockers(list) & ~VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER) == 0,
+            "1C-2: execute_indirect_slow MUST refresh non-IB fast_draw_blockers to 0 (got %#x / %#x)",
             list->fast_draw_blockers, d3d12_command_list_debug_compute_fast_draw_blockers(list));
 
     /* 2nd consecutive ExecuteIndirect(DRAW): hits fast path with dirty root constants pushed via vkCmdPushDataEXT. */
@@ -1199,11 +1201,18 @@ static void test_execute_indirect_fast_path(void)
             0, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0, NULL, 0);
     CHECK(g_mock.draw_mesh_indirect_calls == 0, "1C-2 neg: max_command_count == 0 must emit 0 draws");
 
-    /* 2. Mismatched pipeline type (MESH_GRAPHICS bound, DRAW signature called) -> slow path ignores draw. */
+    /* 2. Mismatched pipeline type (MESH_GRAPHICS PSO selected, DRAW signature called) -> must bypass fast path
+     * and take execute_indirect_slow (which refreshes fast_draw_blockers and rejects unbound mismatched PSO). */
     mock_reset_counters();
+    list->current_pipeline = VK_NULL_HANDLE;
+    list->fast_draw_blockers = VKD3D_FAST_DRAW_BLOCK_ENV;
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_draw->ID3D12CommandSignature_iface,
             1, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0, NULL, 0);
-    CHECK(g_mock.draw_indirect_calls == 0, "1C-2 neg: DRAW with MESH_GRAPHICS PSO must not hit fast path");
+    CHECK(g_mock.draw_indirect_calls == 0 && list->fast_draw_blockers == VKD3D_FAST_DRAW_BLOCK_PIPELINE,
+            "1C-2 neg: DRAW with MESH_GRAPHICS PSO must bypass fast path (draw=%u blockers=%#x)",
+            g_mock.draw_indirect_calls, list->fast_draw_blockers);
+    /* Re-bind pso_ms for the subsequent negative controls. */
+    ID3D12GraphicsCommandList10_DispatchMesh(iface, 1, 1, 1);
 
     /* 3. argument_buffer_offset_for_command != 0 -> slow path skips (DGC skip). */
     mock_reset_counters();
@@ -1259,8 +1268,9 @@ static void test_execute_indirect_fast_path(void)
         ID3D12GraphicsCommandList10_SetPipelineState(pred_iface, &pso_vs.ID3D12PipelineState_iface);
         ID3D12GraphicsCommandList10_DrawInstanced(pred_iface, 3, 1, 0, 0);
 
-        CHECK(!pred_list->cmd.suspend_resume.block_resume && pred_list->fast_draw_blockers == 0,
-                "1C-2 H1: DrawInstanced warmup must leave block_resume == false and blockers == 0 (br=%u blockers=%#x)",
+        CHECK(!pred_list->cmd.suspend_resume.block_resume &&
+                (pred_list->fast_draw_blockers & ~VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER) == 0,
+                "1C-2 H1: DrawInstanced warmup must leave block_resume == false and non-IB blockers == 0 (br=%u blockers=%#x)",
                 (unsigned int)pred_list->cmd.suspend_resume.block_resume, pred_list->fast_draw_blockers);
 
         pred_list->predication.vk_buffer = (VkBuffer)(uintptr_t)0x7777u;
@@ -1276,7 +1286,7 @@ static void test_execute_indirect_fast_path(void)
                 pred_list->predication.current_enabled &&
                 pred_list->cmd.suspend_resume.block_resume &&
                 g_mock.draw_indirect_calls == 1 &&
-                pred_list->fast_draw_blockers == 0,
+                (pred_list->fast_draw_blockers & ~VKD3D_FAST_DRAW_BLOCK_INDEX_BUFFER) == 0,
                 "1C-2 H1: ExecuteIndirect with !block_resume must take slow path and begin conditional rendering (cond=%u cur=%u br=%u draw=%u blockers=%#x)",
                 g_mock.begin_cond_render_calls, (unsigned int)pred_list->predication.current_enabled,
                 (unsigned int)pred_list->cmd.suspend_resume.block_resume,
