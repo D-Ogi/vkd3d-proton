@@ -729,7 +729,7 @@ static void test_barrier_batch_inline_overflow_flush_and_oom(void)
     {
         memset(&barriers[i], 0, sizeof(barriers[i]));
         barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barriers[i].Transition.pResource = &textures[i].ID3D12Resource_iface;
+        barriers[i].Transition.pResource = (ID3D12Resource *)&textures[i].ID3D12Resource_iface;
         barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -749,7 +749,7 @@ static void test_barrier_batch_inline_overflow_flush_and_oom(void)
     {
         memset(&barriers[i], 0, sizeof(barriers[i]));
         barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barriers[i].Transition.pResource = &textures[i].ID3D12Resource_iface;
+        barriers[i].Transition.pResource = (ID3D12Resource *)&textures[i].ID3D12Resource_iface;
         barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -773,7 +773,7 @@ static void test_barrier_batch_inline_overflow_flush_and_oom(void)
     {
         memset(&barriers[i], 0, sizeof(barriers[i]));
         barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barriers[i].Transition.pResource = &textures[i].ID3D12Resource_iface;
+        barriers[i].Transition.pResource = (ID3D12Resource *)&textures[i].ID3D12Resource_iface;
         barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -792,7 +792,7 @@ static void test_barrier_batch_inline_overflow_flush_and_oom(void)
     {
         memset(&barriers[i], 0, sizeof(barriers[i]));
         barriers[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barriers[i].Transition.pResource = &textures[i].ID3D12Resource_iface;
+        barriers[i].Transition.pResource = (ID3D12Resource *)&textures[i].ID3D12Resource_iface;
         barriers[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         barriers[i].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
         barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -969,7 +969,7 @@ static void test_set_pipeline_state_vs_ms_pure_heap_push(void)
             list->graphics_bindings.push_data_dirty_min, list->graphics_bindings.push_data_dirty_max);
 
     /* pure_heap_push == false (legacy descriptor sets): VS -> MS MUST still invalidate root parameters! */
-    legacy_device = create_test_device(RS_TEST_LEGACY_SETS);
+    legacy_device = create_test_device(RS_TEST_LEGACY);
     CHECK(legacy_device != NULL, "1C-1: legacy device creation failed");
     if (legacy_device)
     {
@@ -1083,7 +1083,7 @@ static void test_execute_indirect_fast_path(void)
     /* 1st ExecuteIndirect(DRAW): cold RP takes slow path, starts RP, and MUST refresh fast_draw_blockers to 0. */
     mock_reset_counters();
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_draw->ID3D12CommandSignature_iface,
-            4, &arg_buf.ID3D12Resource_iface, 0x20u, NULL, 0);
+            4, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x20u, NULL, 0);
     CHECK(g_mock.begin_rendering_calls == 1 && g_mock.draw_indirect_calls == 1,
             "1C-2: 1st DRAW indirect expected slow RP + 1 vkCmdDrawIndirect (rp=%u draw=%u)",
             g_mock.begin_rendering_calls, g_mock.draw_indirect_calls);
@@ -1104,7 +1104,7 @@ static void test_execute_indirect_fast_path(void)
     cost_before = list->cmd.estimated_cost;
     ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstants(iface, 1, 2, cvals, 0);
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_draw->ID3D12CommandSignature_iface,
-            8, &arg_buf.ID3D12Resource_iface, 0x80u, NULL, 0);
+            8, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x80u, NULL, 0);
     CHECK(g_mock.begin_rendering_calls == 0 && g_mock.bind_pipeline_calls == 0 &&
             g_mock.push_data_calls == 1 && g_mock.draw_indirect_calls == 1,
             "1C-2: 2nd DRAW indirect must take fast path (rp=%u pipe=%u push=%u draw=%u)",
@@ -1120,7 +1120,7 @@ static void test_execute_indirect_fast_path(void)
     /* 3rd ExecuteIndirect(DRAW) with count_buffer: hits fast path vkCmdDrawIndirectCount. */
     mock_reset_counters();
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_draw->ID3D12CommandSignature_iface,
-            6, &arg_buf.ID3D12Resource_iface, 0x40u, &count_buf.ID3D12Resource_iface, 0x10u);
+            6, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x40u, (ID3D12Resource *)&count_buf.ID3D12Resource_iface, 0x10u);
     CHECK(g_mock.begin_rendering_calls == 0 && g_mock.draw_indirect_count_calls == 1 &&
             g_mock.last_indirect_buf == arg_buf.res.vk_buffer &&
             g_mock.last_indirect_offset == 0x140u &&
@@ -1141,7 +1141,7 @@ static void test_execute_indirect_fast_path(void)
 
     mock_reset_counters();
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_draw_indexed->ID3D12CommandSignature_iface,
-            3, &arg_buf.ID3D12Resource_iface, 0x60u, NULL, 0);
+            3, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x60u, NULL, 0);
     CHECK(g_mock.begin_rendering_calls == 0 && g_mock.bind_ib3_calls == 1 &&
             g_mock.draw_indexed_indirect_calls == 1 &&
             g_mock.last_indirect_offset == 0x160u &&
@@ -1154,7 +1154,7 @@ static void test_execute_indirect_fast_path(void)
 
     mock_reset_counters();
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_draw_indexed->ID3D12CommandSignature_iface,
-            5, &arg_buf.ID3D12Resource_iface, 0x70u, &count_buf.ID3D12Resource_iface, 0x18u);
+            5, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x70u, (ID3D12Resource *)&count_buf.ID3D12Resource_iface, 0x18u);
     CHECK(g_mock.begin_rendering_calls == 0 && g_mock.bind_ib3_calls == 0 &&
             g_mock.draw_indexed_indirect_count_calls == 1 &&
             g_mock.last_indirect_offset == 0x170u &&
@@ -1168,7 +1168,7 @@ static void test_execute_indirect_fast_path(void)
     mock_reset_counters();
     ID3D12GraphicsCommandList10_SetPipelineState(iface, &pso_ms.ID3D12PipelineState_iface);
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_dispatch_mesh->ID3D12CommandSignature_iface,
-            2, &arg_buf.ID3D12Resource_iface, 0x30u, NULL, 0);
+            2, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x30u, NULL, 0);
     CHECK(g_mock.begin_rendering_calls == 0 && g_mock.push_data_calls == 0 &&
             g_mock.bind_pipeline_calls == 1 && g_mock.last_bound_pipeline == pso_ms.graphics.pipeline &&
             g_mock.draw_mesh_indirect_calls == 1 &&
@@ -1182,7 +1182,7 @@ static void test_execute_indirect_fast_path(void)
 
     mock_reset_counters();
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_dispatch_mesh->ID3D12CommandSignature_iface,
-            7, &arg_buf.ID3D12Resource_iface, 0x50u, &count_buf.ID3D12Resource_iface, 0x20u);
+            7, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x50u, (ID3D12Resource *)&count_buf.ID3D12Resource_iface, 0x20u);
     CHECK(g_mock.begin_rendering_calls == 0 && g_mock.bind_pipeline_calls == 0 &&
             g_mock.draw_mesh_indirect_count_calls == 1 &&
             g_mock.last_indirect_offset == 0x150u &&
@@ -1196,20 +1196,20 @@ static void test_execute_indirect_fast_path(void)
     /* 1. max_command_count == 0 -> no draw emitted. */
     mock_reset_counters();
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_dispatch_mesh->ID3D12CommandSignature_iface,
-            0, &arg_buf.ID3D12Resource_iface, 0, NULL, 0);
+            0, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0, NULL, 0);
     CHECK(g_mock.draw_mesh_indirect_calls == 0, "1C-2 neg: max_command_count == 0 must emit 0 draws");
 
     /* 2. Mismatched pipeline type (MESH_GRAPHICS bound, DRAW signature called) -> slow path ignores draw. */
     mock_reset_counters();
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_draw->ID3D12CommandSignature_iface,
-            1, &arg_buf.ID3D12Resource_iface, 0, NULL, 0);
+            1, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0, NULL, 0);
     CHECK(g_mock.draw_indirect_calls == 0, "1C-2 neg: DRAW with MESH_GRAPHICS PSO must not hit fast path");
 
     /* 3. argument_buffer_offset_for_command != 0 -> slow path skips (DGC skip). */
     mock_reset_counters();
     sig_dispatch_mesh->argument_buffer_offset_for_command = 4;
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_dispatch_mesh->ID3D12CommandSignature_iface,
-            1, &arg_buf.ID3D12Resource_iface, 0, NULL, 0);
+            1, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0, NULL, 0);
     sig_dispatch_mesh->argument_buffer_offset_for_command = 0;
     CHECK(g_mock.draw_mesh_indirect_calls == 0,
             "1C-2 neg: non-zero argument_buffer_offset_for_command must take slow path");
@@ -1218,7 +1218,7 @@ static void test_execute_indirect_fast_path(void)
     mock_reset_counters();
     device->device_info.vulkan_1_2_features.drawIndirectCount = VK_FALSE;
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_dispatch_mesh->ID3D12CommandSignature_iface,
-            1, &arg_buf.ID3D12Resource_iface, 0, &count_buf.ID3D12Resource_iface, 0);
+            1, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0, (ID3D12Resource *)&count_buf.ID3D12Resource_iface, 0);
     device->device_info.vulkan_1_2_features.drawIndirectCount = VK_TRUE;
     CHECK(g_mock.draw_mesh_indirect_count_calls == 0,
             "1C-2 neg: count_buffer without drawIndirectCount must take slow path and skip draw");
@@ -1227,7 +1227,7 @@ static void test_execute_indirect_fast_path(void)
     mock_reset_counters();
     list->fast_draw_blockers |= VKD3D_FAST_DRAW_BLOCK_ENV;
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_dispatch_mesh->ID3D12CommandSignature_iface,
-            1, &arg_buf.ID3D12Resource_iface, 0x10u, NULL, 0);
+            1, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x10u, NULL, 0);
     CHECK(g_mock.draw_mesh_indirect_calls == 1 && list->fast_draw_blockers == 0,
             "1C-2 neg: transient blocker must fall to slow path, emit draw, and refresh fast_draw_blockers");
 
@@ -1235,7 +1235,7 @@ static void test_execute_indirect_fast_path(void)
     mock_reset_counters();
     sig_dispatch_mesh->requires_state_template = true;
     ID3D12GraphicsCommandList10_ExecuteIndirect(iface, &sig_dispatch_mesh->ID3D12CommandSignature_iface,
-            1, &arg_buf.ID3D12Resource_iface, 0x10u, NULL, 0);
+            1, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x10u, NULL, 0);
     sig_dispatch_mesh->requires_state_template = false;
     CHECK(g_mock.draw_mesh_indirect_calls == 0 && list->dgc_batch.draws_count == 1 &&
             (list->fast_draw_blockers & VKD3D_FAST_DRAW_BLOCK_DGC) != 0,
@@ -1271,7 +1271,7 @@ static void test_execute_indirect_fast_path(void)
 
         mock_reset_counters();
         ID3D12GraphicsCommandList10_ExecuteIndirect(pred_iface, &sig_draw->ID3D12CommandSignature_iface,
-                2, &arg_buf.ID3D12Resource_iface, 0x10u, NULL, 0);
+                2, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x10u, NULL, 0);
         CHECK(g_mock.begin_cond_render_calls == 1 &&
                 pred_list->predication.current_enabled &&
                 pred_list->cmd.suspend_resume.block_resume &&
@@ -1288,7 +1288,7 @@ static void test_execute_indirect_fast_path(void)
         cost_before = pred_list->cmd.estimated_cost;
         ID3D12GraphicsCommandList10_SetGraphicsRoot32BitConstants(pred_iface, 1, 2, cvals, 0);
         ID3D12GraphicsCommandList10_ExecuteIndirect(pred_iface, &sig_draw->ID3D12CommandSignature_iface,
-                4, &arg_buf.ID3D12Resource_iface, 0x30u, NULL, 0);
+                4, (ID3D12Resource *)&arg_buf.ID3D12Resource_iface, 0x30u, NULL, 0);
         CHECK(g_mock.begin_cond_render_calls == 0 && g_mock.begin_rendering_calls == 0 &&
                 g_mock.push_data_calls == 1 && g_mock.draw_indirect_calls == 1 &&
                 g_mock.last_indirect_offset == 0x130u &&
