@@ -179,8 +179,21 @@ This can be somewhat hard to determine depending on the opcode used.
 Clamped QueryLOD gives us an accurate view of accessed LOD. If tri-linear is used, it can be fractional.
 If tri-linear is not used the reported LOD will be rounded accordingly.
 
-For filter extent, we don't know if the filtering mode is POINT, LINEAR or ANISOTROPIC.
-We will be conservative and assume that 16x aniso is used.
+For static root samplers whose min and mag filters are both `POINT`, which are not anisotropic
+(`D3D12_DECODE_MIN_FILTER == POINT && D3D12_DECODE_MAG_FILTER == POINT && !ANISOTROPIC`), and
+whose `AddressU` and `AddressV` are each `WRAP` or `CLAMP`, the filter and per-axis address mode
+are known at root signature creation time and passed to `dxil-spirv` via
+`DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SAMPLER_POINT_{WRAP,CLAMP}_{WRAP,CLAMP}`. In that case,
+`WriteSamplerFeedback*` skips the bilinear/anisotropic neighbor footprint and marks only the
+single containing mip region (`SELF`) per LOD with exact per-axis `WRAP`/`CLAMP` coordinate
+handling while preserving `OpImageQueryLod` and trilinear iteration (so
+`MIN_MAG_POINT_MIP_LINEAR` stays accurate).
+
+For all other samplers - static `LINEAR`, mixed (`MIN_LINEAR_MAG_POINT`, `MIN_POINT_MAG_LINEAR`),
+`ANISOTROPIC`, static `POINT` with `MIRROR`/`BORDER`/`MIRROR_ONCE`, and all dynamic sampler-heap
+samplers (descriptor tables and SM 6.6 `SamplerDescriptorHeap`) - we retain the same conservative
+feedback lowering as before (assuming up to 16x anisotropy and wrap-heuristic coordinates without
+a sampler-heap metadata sideband).
 
 Based on the UV gradient, we can compute the maximum filter extent.
 

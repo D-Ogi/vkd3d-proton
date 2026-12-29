@@ -1714,6 +1714,32 @@ void d3d12_setup_static_sampler_info(struct d3d12_device *device,
         const D3D12_STATIC_SAMPLER_DESC1 *desc,
         struct d3d12_root_signature_static_sampler_vk_desc *vk_desc);
 
+static inline bool d3d12_static_sampler_address_is_wrap_or_clamp(D3D12_TEXTURE_ADDRESS_MODE mode)
+{
+    return mode == D3D12_TEXTURE_ADDRESS_MODE_WRAP || mode == D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+}
+
+static inline unsigned int d3d12_static_sampler_point_binding_flags(const D3D12_STATIC_SAMPLER_DESC1 *desc)
+{
+    unsigned int flags;
+
+    if (D3D12_DECODE_MIN_FILTER(desc->Filter) != D3D12_FILTER_TYPE_POINT ||
+            D3D12_DECODE_MAG_FILTER(desc->Filter) != D3D12_FILTER_TYPE_POINT ||
+            D3D12_DECODE_IS_ANISOTROPIC_FILTER(desc->Filter))
+        return 0;
+
+    if (!d3d12_static_sampler_address_is_wrap_or_clamp(desc->AddressU) ||
+            !d3d12_static_sampler_address_is_wrap_or_clamp(desc->AddressV))
+        return 0;
+
+    flags = VKD3D_SHADER_BINDING_FLAG_SAMPLER_POINT_XY;
+    if (desc->AddressU == D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
+        flags |= VKD3D_SHADER_BINDING_FLAG_SAMPLER_POINT_U_CLAMP;
+    if (desc->AddressV == D3D12_TEXTURE_ADDRESS_MODE_CLAMP)
+        flags |= VKD3D_SHADER_BINDING_FLAG_SAMPLER_POINT_V_CLAMP;
+    return flags;
+}
+
 #define D3D12_DESC_ALIGNMENT 32
 struct d3d12_rtv_desc
 {

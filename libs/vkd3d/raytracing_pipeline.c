@@ -3046,7 +3046,8 @@ static void d3d12_state_object_append_local_static_samplers(
         local_bindings[i].descriptor_table = 0; /* ignored */
         local_bindings[i].descriptor_offset = 0; /* ignored */
         local_bindings[i].shader_visibility = vkd3d_shader_visibility_from_d3d12(sampler_desc[i].ShaderVisibility);
-        local_bindings[i].flags = VKD3D_SHADER_BINDING_FLAG_IMAGE;
+        local_bindings[i].flags = VKD3D_SHADER_BINDING_FLAG_IMAGE |
+                d3d12_static_sampler_point_binding_flags(&sampler_desc[i]);
         local_bindings[i].binding.binding = j;
         local_bindings[i].binding.set = variant->local_static_sampler.set_index;
     }

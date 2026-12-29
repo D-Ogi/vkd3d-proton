@@ -179,7 +179,11 @@ static dxil_spv_bool dxil_remap_inner(
     for (i = 0; i < remap->binding_count; i++)
     {
         const struct vkd3d_shader_resource_binding *binding = &remap->bindings[i];
-        const uint32_t mask = ~(VKD3D_SHADER_BINDING_FLAG_BINDLESS | VKD3D_SHADER_BINDING_FLAG_RAW_VA);
+        const uint32_t mask = ~(VKD3D_SHADER_BINDING_FLAG_BINDLESS |
+                VKD3D_SHADER_BINDING_FLAG_RAW_VA |
+                VKD3D_SHADER_BINDING_FLAG_SAMPLER_POINT_XY |
+                VKD3D_SHADER_BINDING_FLAG_SAMPLER_POINT_U_CLAMP |
+                VKD3D_SHADER_BINDING_FLAG_SAMPLER_POINT_V_CLAMP);
         uint32_t match_flags = binding->flags & mask;
 
         if (binding->type == descriptor_type &&
@@ -299,6 +303,23 @@ static dxil_spv_bool dxil_remap_inner(
             {
                 vk_binding->set = binding->binding.set;
                 vk_binding->binding = binding->binding.binding + d3d_binding->register_index - binding->register_index;
+
+                if (descriptor_type == VKD3D_SHADER_DESCRIPTOR_TYPE_SAMPLER &&
+                    (binding->flags & VKD3D_SHADER_BINDING_FLAG_SAMPLER_POINT_XY))
+                {
+                    bool u_clamp = !!(binding->flags & VKD3D_SHADER_BINDING_FLAG_SAMPLER_POINT_U_CLAMP);
+                    bool v_clamp = !!(binding->flags & VKD3D_SHADER_BINDING_FLAG_SAMPLER_POINT_V_CLAMP);
+
+                    assert(vk_binding->descriptor_type == DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY);
+                    if (u_clamp && v_clamp)
+                        vk_binding->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SAMPLER_POINT_CLAMP_CLAMP;
+                    else if (u_clamp)
+                        vk_binding->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SAMPLER_POINT_CLAMP_WRAP;
+                    else if (v_clamp)
+                        vk_binding->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SAMPLER_POINT_WRAP_CLAMP;
+                    else
+                        vk_binding->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SAMPLER_POINT_WRAP_WRAP;
+                }
             }
 
             return DXIL_SPV_TRUE;

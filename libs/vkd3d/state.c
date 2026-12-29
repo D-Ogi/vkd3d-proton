@@ -1498,7 +1498,8 @@ static HRESULT d3d12_root_signature_init_local_static_samplers(struct d3d12_root
             binding->descriptor_table = 0;  /* ignored */
             binding->descriptor_offset = 0; /* ignored */
             binding->shader_visibility = vkd3d_shader_visibility_from_d3d12(s->ShaderVisibility);
-            binding->flags = VKD3D_SHADER_BINDING_FLAG_IMAGE;
+            binding->flags = VKD3D_SHADER_BINDING_FLAG_IMAGE |
+                    d3d12_static_sampler_point_binding_flags(s);
             binding->binding.binding = context->vk_binding;
             binding->binding.set = context->vk_set;
 
@@ -1595,7 +1596,8 @@ static HRESULT d3d12_root_signature_init_static_samplers(struct d3d12_root_signa
         binding->descriptor_table = 0;  /* ignored */
         binding->descriptor_offset = 0; /* ignored */
         binding->shader_visibility = vkd3d_shader_visibility_from_d3d12(s->ShaderVisibility);
-        binding->flags = VKD3D_SHADER_BINDING_FLAG_IMAGE;
+        binding->flags = VKD3D_SHADER_BINDING_FLAG_IMAGE |
+                d3d12_static_sampler_point_binding_flags(s);
         binding->binding.binding = context->vk_binding;
         binding->binding.set = context->vk_set;
 
