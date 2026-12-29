@@ -551,6 +551,7 @@ typedef struct BC250_VKD3D_VIEW_INSTANCING_CONTRACT
 #define BC250_VKD3D_VRS_CONTRACT_REVISION 2u
 #define BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER1 (1u << 0)
 #define BC250_VKD3D_VRS_FLAG_NOOP_STUB      (1u << 1)
+#define BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER2 (1u << 2)
 
 typedef struct BC250_VKD3D_VRS_CONTRACT
 {
@@ -558,8 +559,8 @@ typedef struct BC250_VKD3D_VRS_CONTRACT
     UINT32 NativePipelineShadingRate;   /* 1 iff native HW VK_KHR_fragment_shading_rate && pipelineFragmentShadingRate */
     UINT32 NativePrimitiveShadingRate;  /* 1 iff native HW VK_KHR_fragment_shading_rate && primitiveFragmentShadingRate */
     UINT32 NativeAttachmentShadingRate; /* 1 iff native HW VK_KHR_fragment_shading_rate && attachmentFragmentShadingRate */
-    UINT32 NonTrivialCombinerOps;       /* 1 iff native HW fragmentShadingRateNonTrivialCombinerOps */
-    UINT32 ShadingRateImageTileSize;    /* 8, 16, or 32 from native attachment texel extent; 0 if none/invalid */
+    UINT32 NonTrivialCombinerOps;       /* 1 iff native HW or verified SOFTWARE_TIER2 fragmentShadingRateNonTrivialCombinerOps */
+    UINT32 ShadingRateImageTileSize;    /* 8, 16, or 32 from native HW or verified SOFTWARE_TIER2 attachment texel extent; 0 if none/invalid */
     UINT32 EmulatedVrs;                 /* 1 iff engine VRS tier came from noop stub or env override */
     UINT32 ProvenanceFlags;             /* BC250_VKD3D_VRS_FLAG_* bitmask */
 } BC250_VKD3D_VRS_CONTRACT;

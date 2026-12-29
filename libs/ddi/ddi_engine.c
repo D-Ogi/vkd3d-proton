@@ -611,6 +611,11 @@ static HRESULT bc250_surface_equations(struct vkd3d_adapter_caps *caps, const BC
     return count > data->Capacity ? S_FALSE : S_OK;
 }
 
+BC250_VKD3D_STATIC_ASSERT(vrs_provenance_flags_match,
+        VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER1 == BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER1 &&
+        VKD3D_VRS_PROVENANCE_FLAG_NOOP_STUB == BC250_VKD3D_VRS_FLAG_NOOP_STUB &&
+        VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER2 == BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER2);
+
 /* 1.13, V17: BC250_VKD3D_FEATURE_VRS_CONTRACT (M922 native VRS provenance guard). */
 static HRESULT bc250_vrs_contract(struct vkd3d_adapter_caps *caps, const BC250_VKD3D_FEATURE_QUERY *query)
 {

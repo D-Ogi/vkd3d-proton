@@ -181,6 +181,7 @@ HRESULT vkd3d_adapter_caps_get_surface_equations(struct vkd3d_adapter_caps *caps
  * and the optional ICD bc250QueryVrsProvenance query before any VKD3D_FEATURE_LEVEL override. */
 #define VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER1 (1u << 0)
 #define VKD3D_VRS_PROVENANCE_FLAG_NOOP_STUB      (1u << 1)
+#define VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER2 (1u << 2)
 
 struct vkd3d_vrs_contract
 {

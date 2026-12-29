@@ -8141,6 +8141,8 @@ static inline bool d3d12_device_use_ssbo_root_descriptors(struct d3d12_device *d
 
 bool d3d12_device_supports_variable_shading_rate_tier_1(struct d3d12_device *device);
 bool d3d12_device_supports_variable_shading_rate_tier_2(struct d3d12_device *device);
+uint32_t vkd3d_query_bc250_vrs_mode(PFN_vkGetInstanceProcAddr get_instance_proc_addr,
+        VkPhysicalDevice physical_device, bool has_pipeline_vrs);
 D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER d3d12_device_determine_programmable_sample_positions_tier(
         const struct d3d12_device *device);
 bool d3d12_device_supports_ray_tracing_tier_1_0(const struct d3d12_device *device);

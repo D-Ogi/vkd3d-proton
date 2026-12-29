@@ -1313,8 +1313,33 @@ static void test_copy_tiles_hardening(void)
 }
 
 /* --------------------------------------------------------------------------
- * 5. SW VRS Tier 1 Contract Plumbing (brief-SW_VRS_DESIGN.md Layer B)
+ * 5. SW VRS Tier 1 & Tier 2 Contract Plumbing
  * -------------------------------------------------------------------------- */
+static enum bc250_vrs_mode g_mock_vrs_provenance_mode = BC250_VRS_MODE_NONE;
+static uint32_t g_mock_vrs_provenance_calls = 0;
+
+static enum bc250_vrs_mode VKAPI_CALL mock_query_vrs_provenance(VkPhysicalDevice physical_device)
+{
+    (void)physical_device;
+    g_mock_vrs_provenance_calls++;
+    return g_mock_vrs_provenance_mode;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL mock_get_instance_proc_addr_vrs(VkInstance instance, const char *name)
+{
+    (void)instance;
+    if (name && strcmp(name, BC250_VRS_PROVENANCE_QUERY_NAME) == 0)
+        return (PFN_vkVoidFunction)mock_query_vrs_provenance;
+    return NULL;
+}
+
+static PFN_vkVoidFunction VKAPI_CALL mock_get_instance_proc_addr_generic(VkInstance instance, const char *name)
+{
+    (void)instance;
+    (void)name;
+    return NULL;
+}
+
 static void test_sw_vrs_contract_plumbing(void)
 {
     struct d3d12_device *device;
@@ -1331,13 +1356,38 @@ static void test_sw_vrs_contract_plumbing(void)
     uint32_t dyn_flags;
     HRESULT hr;
 
-    /* ABI layout invariants. */
+    /* ABI layout and provenance flag invariants. */
     CHECK(sizeof(BC250_VKD3D_VRS_CONTRACT) == 32 &&
             offsetof(BC250_VKD3D_VRS_CONTRACT, ProvenanceFlags) == 28 &&
             BC250_VKD3D_VRS_CONTRACT_REVISION == 2u &&
             BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER1 == (1u << 0) &&
-            BC250_VKD3D_VRS_FLAG_NOOP_STUB == (1u << 1),
+            BC250_VKD3D_VRS_FLAG_NOOP_STUB == (1u << 1) &&
+            BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER2 == (1u << 2) &&
+            VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER1 == BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER1 &&
+            VKD3D_VRS_PROVENANCE_FLAG_NOOP_STUB == BC250_VKD3D_VRS_FLAG_NOOP_STUB &&
+            VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER2 == BC250_VKD3D_VRS_FLAG_SOFTWARE_TIER2,
             "BC250_VKD3D_VRS_CONTRACT rev 2 layout/flags invariant");
+
+    /* Provenance query admission: SOFTWARE_TIER2 (4) accepted, unknown mode (99) fail-closed. */
+    g_mock_vrs_provenance_calls = 0;
+    g_mock_vrs_provenance_mode = BC250_VRS_MODE_SOFTWARE_TIER2;
+    CHECK(vkd3d_query_bc250_vrs_mode(mock_get_instance_proc_addr_vrs, VK_NULL_HANDLE, true) ==
+            BC250_VRS_MODE_SOFTWARE_TIER2 && g_mock_vrs_provenance_calls == 1u,
+            "vkd3d_query_bc250_vrs_mode must accept SOFTWARE_TIER2 (4)");
+
+    g_mock_vrs_provenance_mode = (enum bc250_vrs_mode)99;
+    CHECK(vkd3d_query_bc250_vrs_mode(mock_get_instance_proc_addr_vrs, VK_NULL_HANDLE, true) ==
+            BC250_VRS_MODE_NONE && g_mock_vrs_provenance_calls == 2u,
+            "vkd3d_query_bc250_vrs_mode must fail-close unknown mode (99) to NONE");
+
+    CHECK(vkd3d_query_bc250_vrs_mode(mock_get_instance_proc_addr_generic, VK_NULL_HANDLE, true) ==
+            BC250_VRS_MODE_NATIVE_HW,
+            "vkd3d_query_bc250_vrs_mode without query proc must default to NATIVE_HW");
+
+    g_mock_vrs_provenance_mode = BC250_VRS_MODE_SOFTWARE_TIER2;
+    CHECK(vkd3d_query_bc250_vrs_mode(mock_get_instance_proc_addr_vrs, VK_NULL_HANDLE, false) ==
+            BC250_VRS_MODE_NONE && g_mock_vrs_provenance_calls == 2u,
+            "vkd3d_query_bc250_vrs_mode without pipelineFragmentShadingRate must return NONE");
 
     mock_reset();
     device = create_mock_device();
@@ -1380,6 +1430,87 @@ static void test_sw_vrs_contract_plumbing(void)
             raw.emulated_vrs == 1u &&
             raw.provenance_flags == VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER1,
             "SOFTWARE_TIER1 + Tier 2 override must set emulated_vrs=1");
+
+    /* (c2) SOFTWARE_TIER2 mode: full BC-250 Tier 2 profile (tile 8x8, non-trivial combiners) */
+    device->vk_info.KHR_fragment_shading_rate = true;
+    device->device_info.fragment_shading_rate_features.pipelineFragmentShadingRate = VK_TRUE;
+    device->device_info.fragment_shading_rate_features.primitiveFragmentShadingRate = VK_TRUE;
+    device->device_info.fragment_shading_rate_features.attachmentFragmentShadingRate = VK_TRUE;
+    device->device_info.fragment_shading_rate_properties.minFragmentShadingRateAttachmentTexelSize.width = 8;
+    device->device_info.fragment_shading_rate_properties.minFragmentShadingRateAttachmentTexelSize.height = 8;
+    device->device_info.fragment_shading_rate_properties.maxFragmentShadingRateAttachmentTexelSize.width = 8;
+    device->device_info.fragment_shading_rate_properties.maxFragmentShadingRateAttachmentTexelSize.height = 8;
+    device->device_info.fragment_shading_rate_properties.fragmentShadingRateNonTrivialCombinerOps = VK_TRUE;
+    device->device_info.fragment_shading_rate_properties.fragmentShadingRateStrictMultiplyCombiner = VK_TRUE;
+    device->device_info.fragment_shading_rate_properties.fragmentShadingRateWithShaderSampleMask = VK_TRUE;
+    device->device_info.fragment_shading_rate_properties.primitiveFragmentShadingRateWithMultipleViewports = VK_TRUE;
+    device->device_info.bc250_vrs_mode = BC250_VRS_MODE_SOFTWARE_TIER2;
+    device->d3d12_caps.options6.VariableShadingRateTier = D3D12_VARIABLE_SHADING_RATE_TIER_2;
+    device->d3d12_caps.options6.AdditionalShadingRatesSupported = FALSE;
+    device->d3d12_caps.options7.MeshShaderTier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+    hr = vkd3d_adapter_caps_get_vrs_contract(&caps, &raw);
+    CHECK(SUCCEEDED(hr) && raw.native_pipeline_shading_rate == 0u &&
+            raw.native_primitive_shading_rate == 0u &&
+            raw.native_attachment_shading_rate == 0u &&
+            raw.non_trivial_combiner_ops == 1u &&
+            raw.shading_rate_image_tile_size == 8u &&
+            raw.emulated_vrs == 0u &&
+            raw.provenance_flags == VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER2,
+            "SOFTWARE_TIER2 full profile VRS contract mismatch");
+
+    /* (c3) SOFTWARE_TIER2 missing Tier 2 (attachment=FALSE) + options6==TIER_2 -> emulated_vrs=1 */
+    device->device_info.fragment_shading_rate_features.attachmentFragmentShadingRate = VK_FALSE;
+    device->d3d12_caps.options6.VariableShadingRateTier = D3D12_VARIABLE_SHADING_RATE_TIER_2;
+    hr = vkd3d_adapter_caps_get_vrs_contract(&caps, &raw);
+    CHECK(SUCCEEDED(hr) && raw.native_pipeline_shading_rate == 0u &&
+            raw.native_primitive_shading_rate == 0u &&
+            raw.native_attachment_shading_rate == 0u &&
+            raw.non_trivial_combiner_ops == 0u &&
+            raw.shading_rate_image_tile_size == 0u &&
+            raw.emulated_vrs == 1u &&
+            raw.provenance_flags == VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER2,
+            "SOFTWARE_TIER2 missing attachment + TIER_2 must set emulated_vrs=1");
+
+    /* (c4) SOFTWARE_TIER2 missing Tier 2 (tile {0,0}) + options6==TIER_2 -> emulated_vrs=1 */
+    device->device_info.fragment_shading_rate_features.attachmentFragmentShadingRate = VK_TRUE;
+    device->device_info.fragment_shading_rate_properties.minFragmentShadingRateAttachmentTexelSize.width = 0;
+    device->device_info.fragment_shading_rate_properties.minFragmentShadingRateAttachmentTexelSize.height = 0;
+    device->device_info.fragment_shading_rate_properties.maxFragmentShadingRateAttachmentTexelSize.width = 0;
+    device->device_info.fragment_shading_rate_properties.maxFragmentShadingRateAttachmentTexelSize.height = 0;
+    device->d3d12_caps.options6.VariableShadingRateTier = D3D12_VARIABLE_SHADING_RATE_TIER_2;
+    hr = vkd3d_adapter_caps_get_vrs_contract(&caps, &raw);
+    CHECK(SUCCEEDED(hr) && raw.non_trivial_combiner_ops == 0u &&
+            raw.shading_rate_image_tile_size == 0u &&
+            raw.emulated_vrs == 1u &&
+            raw.provenance_flags == VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER2,
+            "SOFTWARE_TIER2 tile {0,0} + TIER_2 must set emulated_vrs=1");
+
+    /* (c5) SOFTWARE_TIER2 missing Tier 2 + options6==TIER_1 -> clean degrade (emulated_vrs=0) */
+    device->device_info.fragment_shading_rate_features.attachmentFragmentShadingRate = VK_FALSE;
+    device->d3d12_caps.options6.VariableShadingRateTier = D3D12_VARIABLE_SHADING_RATE_TIER_1;
+    hr = vkd3d_adapter_caps_get_vrs_contract(&caps, &raw);
+    CHECK(SUCCEEDED(hr) && raw.non_trivial_combiner_ops == 0u &&
+            raw.shading_rate_image_tile_size == 0u &&
+            raw.emulated_vrs == 0u &&
+            raw.provenance_flags == VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER2,
+            "SOFTWARE_TIER2 missing Tier 2 + TIER_1 must degrade cleanly with emulated_vrs=0");
+
+    /* (c6) SOFTWARE_TIER2 missing both Tier 1 & Tier 2 (KHR_fragment_shading_rate=false) + TIER_1 -> emulated_vrs=1 */
+    device->vk_info.KHR_fragment_shading_rate = false;
+    device->d3d12_caps.options6.VariableShadingRateTier = D3D12_VARIABLE_SHADING_RATE_TIER_1;
+    hr = vkd3d_adapter_caps_get_vrs_contract(&caps, &raw);
+    CHECK(SUCCEEDED(hr) && raw.non_trivial_combiner_ops == 0u &&
+            raw.shading_rate_image_tile_size == 0u &&
+            raw.emulated_vrs == 1u &&
+            raw.provenance_flags == VKD3D_VRS_PROVENANCE_FLAG_SOFTWARE_TIER2,
+            "SOFTWARE_TIER2 without KHR_fragment_shading_rate + TIER_1 must set emulated_vrs=1");
+
+    /* Restore Tier 1 baseline for remaining tests. */
+    device->vk_info.KHR_fragment_shading_rate = true;
+    device->device_info.fragment_shading_rate_features.pipelineFragmentShadingRate = VK_TRUE;
+    device->device_info.fragment_shading_rate_features.primitiveFragmentShadingRate = VK_FALSE;
+    device->device_info.fragment_shading_rate_features.attachmentFragmentShadingRate = VK_FALSE;
+    device->device_info.fragment_shading_rate_properties.fragmentShadingRateNonTrivialCombinerOps = VK_FALSE;
 
     /* (d) NOOP_STUB mode */
     device->device_info.bc250_vrs_mode = BC250_VRS_MODE_NOOP_STUB;
