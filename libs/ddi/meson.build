@@ -11,9 +11,24 @@ if vkd3d_compiler.get_argument_syntax() == 'msvc'
   endif
 endif
 
+vkd3d_dll_entry_link_with = []
+vkd3d_dll_entry_link_args = []
+if vkd3d_compiler.get_argument_syntax() == 'msvc'
+  vkd3d_dll_entry_lib = static_library('vkd3d_wddm2_dll_entry', 'vkd3d_dll_entry.c',
+    install : false)
+  vkd3d_dll_entry_link_with = [ vkd3d_dll_entry_lib ]
+  if host_machine.cpu_family() == 'x86'
+    vkd3d_dll_entry_link_args = [ '/ENTRY:vkd3d_wddm2_dll_entry@12' ]
+  else
+    vkd3d_dll_entry_link_args = [ '/ENTRY:vkd3d_wddm2_dll_entry' ]
+  endif
+endif
+
 amdgpu_wddm_vkd3d_lib = shared_library('amdgpu_wddm_vkd3d', 'ddi_engine.c',
   name_prefix         : '',
   dependencies        : [ vkd3d_dep ],
+  link_with           : vkd3d_dll_entry_link_with,
+  link_args           : vkd3d_dll_entry_link_args,
   include_directories : vkd3d_private_includes,
   install             : true,
   vs_module_defs      : 'amdgpu_wddm_vkd3d.def')
@@ -291,3 +306,26 @@ amdgpu_wddm_vkd3d_static_sampler_feedback_cache_test = executable(
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-static-sampler-feedback-cache', amdgpu_wddm_vkd3d_static_sampler_feedback_cache_test, timeout : 30)
+
+# Process-termination DLL_PROCESS_DETACH entry wrapper RED->GREEN deadlock test,
+# shipped engine DLL smoke, and two-process shader disk cache durability test; no GPU.
+if vkd3d_compiler.get_argument_syntax() == 'msvc'
+  vkd3d_dll_detach_helper_unpatched = shared_library('vkd3d_dll_detach_helper_unpatched',
+    'dll_detach_test_helper.c',
+    name_prefix : '',
+    install     : false)
+  vkd3d_dll_detach_helper_patched = shared_library('vkd3d_dll_detach_helper_patched',
+    'dll_detach_test_helper.c',
+    name_prefix : '',
+    link_with   : vkd3d_dll_entry_link_with,
+    link_args   : vkd3d_dll_entry_link_args,
+    install     : false)
+  amdgpu_wddm_vkd3d_dll_detach_test = executable('amdgpu_wddm_vkd3d_dll_detach_test',
+    'dll_detach_test.c', vkd3d_build, vkd3d_version,
+    include_directories : vkd3d_private_includes,
+    dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+    install             : false)
+  test('ddi-dll-detach', amdgpu_wddm_vkd3d_dll_detach_test,
+    args    : [ amdgpu_wddm_vkd3d_lib, vkd3d_dll_detach_helper_patched, vkd3d_dll_detach_helper_unpatched ],
+    timeout : 30)
+endif
