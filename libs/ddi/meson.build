@@ -282,3 +282,12 @@ amdgpu_wddm_vkd3d_uav_primary_barrier_test = executable('amdgpu_wddm_vkd3d_uav_p
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
 test('ddi-uav-primary-barrier', amdgpu_wddm_vkd3d_uav_primary_barrier_test, timeout : 30)
+
+# Static POINT sampler feedback SPIR-V specialization and PSO cache isolation; no GPU.
+amdgpu_wddm_vkd3d_static_sampler_feedback_cache_test = executable(
+  'amdgpu_wddm_vkd3d_static_sampler_feedback_cache_test',
+  'static_sampler_feedback_cache_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-static-sampler-feedback-cache', amdgpu_wddm_vkd3d_static_sampler_feedback_cache_test, timeout : 30)
