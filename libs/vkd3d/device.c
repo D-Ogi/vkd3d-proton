@@ -11225,6 +11225,12 @@ static void vkd3d_init_shader_extensions(struct d3d12_device *device)
                 VKD3D_SHADER_TARGET_EXTENSION_MIXED_FLOAT_DOT_PRODUCT;
     }
 
+    if (device->device_info.shader_mixed_float_dot_product_features.shaderMixedFloatDotProductFloat16AccFloat16)
+    {
+        device->vk_info.shader_extensions[device->vk_info.shader_extension_count++] =
+                VKD3D_SHADER_TARGET_EXTENSION_MIXED_FLOAT_DOT_PRODUCT_FP16_ACC;
+    }
+
     if (vkd3d_driver_id_wraps_ssbo_32bit_before_robustness(device->device_info.vulkan_1_2_properties.driverID))
     {
         device->vk_info.shader_extensions[device->vk_info.shader_extension_count++] =

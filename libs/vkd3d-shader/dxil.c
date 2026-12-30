@@ -879,6 +879,8 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
      * extensions accumulate into it and it is added once, as float8 above is. */
     dxil_spv_option_cooperative_matrix_maintenance1_support coopmat_maintenance1 =
             {{ DXIL_SPV_OPTION_COOPERATIVE_MATRIX_MAINTENANCE_1_SUPPORT }};
+    dxil_spv_option_mixed_float_dot_product mixed_float_dot =
+            {{ DXIL_SPV_OPTION_MIXED_FLOAT_DOT_PRODUCT }};
     bool linear_algebra_requested = false;
     bool bfloat16_requested = false;
     unsigned int i, j, max_tess_factor;
@@ -1340,14 +1342,11 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
             }
             else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_MIXED_FLOAT_DOT_PRODUCT)
             {
-                static const dxil_spv_option_mixed_float_dot_product mixed = {
-                    { DXIL_SPV_OPTION_MIXED_FLOAT_DOT_PRODUCT }, DXIL_SPV_TRUE };
-
-                if (dxil_spv_converter_add_option(converter, &mixed.base) != DXIL_SPV_SUCCESS)
-                {
-                    ERR("dxil-spirv does not support MIXED_FLOAT_DOT_PRODUCT.\n");
-                    return VKD3D_ERROR_NOT_IMPLEMENTED;
-                }
+                mixed_float_dot.fp16_fp16_fp32 = DXIL_SPV_TRUE;
+            }
+            else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_MIXED_FLOAT_DOT_PRODUCT_FP16_ACC)
+            {
+                mixed_float_dot.fp16_fp16_fp16 = DXIL_SPV_TRUE;
             }
             else if (compiler_args->target_extensions[i] == VKD3D_SHADER_TARGET_EXTENSION_COMPUTE_SHADER_DERIVATIVES_QUAD)
             {
@@ -1601,6 +1600,13 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
     if (dxil_spv_converter_add_option(converter, &float8.base) != DXIL_SPV_SUCCESS)
     {
         ERR("dxil-spirv does not support FLOAT8_SUPPORT.\n");
+        return VKD3D_ERROR_NOT_IMPLEMENTED;
+    }
+
+    if ((mixed_float_dot.fp16_fp16_fp32 || mixed_float_dot.fp16_fp16_fp16) &&
+            dxil_spv_converter_add_option(converter, &mixed_float_dot.base) != DXIL_SPV_SUCCESS)
+    {
+        ERR("dxil-spirv does not support MIXED_FLOAT_DOT_PRODUCT.\n");
         return VKD3D_ERROR_NOT_IMPLEMENTED;
     }
 
