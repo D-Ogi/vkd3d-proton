@@ -8456,9 +8456,17 @@ out_pso:
 /* A ThreadLaunch entry coalesces 32 records per group. A split dispatch
  * starts after 32768 groups, at CPU input record 1048577. Run each size on
  * the release path and separately on the lab-only forced-divider path. */
-static void workgraph_run_thread_boundary(uint32_t count, bool force_divider)
+enum workgraph_boundary_mode
+{
+    WORKGRAPH_BOUNDARY_DEFAULT,
+    WORKGRAPH_BOUNDARY_PUBLIC_DIVIDER,
+    WORKGRAPH_BOUNDARY_ENGINE_DIVIDER,
+};
+
+static void workgraph_run_thread_boundary(uint32_t count, enum workgraph_boundary_mode mode)
 {
 #include "shaders/workgraph/headers/cpu_dispatch_offset.h"
+    const bool force_divider = mode != WORKGRAPH_BOUNDARY_DEFAULT;
     static const D3D12_NODE_ID entry_ids[] =
     {
         { u"ThreadEmpty", 0 },
@@ -8493,6 +8501,17 @@ static void workgraph_run_thread_boundary(uint32_t count, bool force_divider)
         return;
     }
 
+    /* The public test needs the process route and the engine log as independent evidence. */
+    if (mode == WORKGRAPH_BOUNDARY_PUBLIC_DIVIDER)
+    {
+        const char *route = getenv("VKD3D_TEST_ENGINE_ROUTE");
+        if (!route || strcmp(route, "1"))
+        {
+            ok(false, "The public divider test requires VKD3D_TEST_ENGINE_ROUTE=1.\n");
+            return;
+        }
+    }
+
     /* Only the lab DLL reads the override during device creation. */
     if (force_divider)
         workgraph_set_divider("1");
@@ -8505,12 +8524,18 @@ static void workgraph_run_thread_boundary(uint32_t count, bool force_divider)
         return;
     }
 
+    if (mode == WORKGRAPH_BOUNDARY_PUBLIC_DIVIDER && workgraph_is_vkd3d_proton(context.device))
+    {
+        ok(false, "The public divider test received a direct engine device.\n");
+        goto done;
+    }
+
     hr = try_create_workgraph_pso(&context, cpu_dispatch_offset_dxil, NULL, &pso);
     ok(hr == S_OK && pso, "Failed to create state object, hr %#x.\n", (int)hr);
     if (!pso)
         goto done;
 
-    if (force_divider)
+    if (mode == WORKGRAPH_BOUNDARY_ENGINE_DIVIDER)
     {
         /* A missing lab reply or a zero divider would make this arm
          * inconclusive, so reject either before submitting work. */
@@ -8558,7 +8583,14 @@ static void workgraph_run_thread_boundary(uint32_t count, bool force_divider)
     ok(values[0] == count, "Expected %u invocations, got %u.\n", count, values[0]);
     ok(values[1] == expected_sum, "Expected sum %u, got %u.\n", expected_sum, values[1]);
 
-    if (force_divider)
+    /* The public runtime owns its own private data store. Only the engine
+     * object can answer the slot and lost-record queries. */
+    if (mode == WORKGRAPH_BOUNDARY_PUBLIC_DIVIDER)
+    {
+        printf("V1 public readback records=%u invocations=%u sum=%u\n", count, values[0], values[1]);
+        fflush(stdout);
+    }
+    else if (mode == WORKGRAPH_BOUNDARY_ENGINE_DIVIDER)
     {
         memset(&lost, 0, sizeof(lost));
         size = sizeof(lost);
@@ -8584,32 +8616,47 @@ done:
 
 void test_workgraph_thread_boundary_1048575(void)
 {
-    workgraph_run_thread_boundary(1048575u, false);
+    workgraph_run_thread_boundary(1048575u, WORKGRAPH_BOUNDARY_DEFAULT);
 }
 
 void test_workgraph_thread_boundary_1048576(void)
 {
-    workgraph_run_thread_boundary(1048576u, false);
+    workgraph_run_thread_boundary(1048576u, WORKGRAPH_BOUNDARY_DEFAULT);
 }
 
 void test_workgraph_thread_boundary_1048577(void)
 {
-    workgraph_run_thread_boundary(1048577u, false);
+    workgraph_run_thread_boundary(1048577u, WORKGRAPH_BOUNDARY_DEFAULT);
 }
 
 void test_workgraph_thread_divider_1048575(void)
 {
-    workgraph_run_thread_boundary(1048575u, true);
+    workgraph_run_thread_boundary(1048575u, WORKGRAPH_BOUNDARY_ENGINE_DIVIDER);
 }
 
 void test_workgraph_thread_divider_1048576(void)
 {
-    workgraph_run_thread_boundary(1048576u, true);
+    workgraph_run_thread_boundary(1048576u, WORKGRAPH_BOUNDARY_ENGINE_DIVIDER);
 }
 
 void test_workgraph_thread_divider_1048577(void)
 {
-    workgraph_run_thread_boundary(1048577u, true);
+    workgraph_run_thread_boundary(1048577u, WORKGRAPH_BOUNDARY_ENGINE_DIVIDER);
+}
+
+void test_workgraph_thread_public_divider_1048575(void)
+{
+    workgraph_run_thread_boundary(1048575u, WORKGRAPH_BOUNDARY_PUBLIC_DIVIDER);
+}
+
+void test_workgraph_thread_public_divider_1048576(void)
+{
+    workgraph_run_thread_boundary(1048576u, WORKGRAPH_BOUNDARY_PUBLIC_DIVIDER);
+}
+
+void test_workgraph_thread_public_divider_1048577(void)
+{
+    workgraph_run_thread_boundary(1048577u, WORKGRAPH_BOUNDARY_PUBLIC_DIVIDER);
 }
 
 void test_workgraph_broadcast_grid_override(void)
