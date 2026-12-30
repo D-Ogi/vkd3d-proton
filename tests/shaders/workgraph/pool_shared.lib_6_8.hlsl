@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 RWStructuredBuffer<uint> RWBuf : register(u0);
 
-// Shared output budgets for test_workgraph_drain_layout, which does not dispatch the graph. Wide (64-byte records)
+// Shared output budgets for Work Graph tests. Wide (64-byte records)
 // shares the budget of 16 records of Tiny (4-byte records). Big (160-byte records) shares the budget of 32 records
 // of Empty, an empty node, which has no payload.
 struct TinyRecord
