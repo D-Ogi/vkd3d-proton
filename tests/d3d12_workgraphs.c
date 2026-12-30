@@ -8397,6 +8397,59 @@ void test_workgraph_cross_group_sharing_counter(void)
         ID3D12StateObject_Release(pso);
     }
 
+    /* A fixed grid can be resolved through the DDI even when the record has
+     * SV_DispatchGrid. Check an explicit API override as well as the default
+     * ProducerField case above. */
+    {
+        static const UINT grid[3] = { 4, 1, 1 };
+        D3D12_BROADCASTING_LAUNCH_OVERRIDES grid_override;
+        D3D12_NODE_ID entry_id = { u"ProducerField", 0 };
+        D3D12_GLOBAL_ROOT_SIGNATURE grs_desc;
+        D3D12_STATE_SUBOBJECT subobjects[3];
+        D3D12_DXIL_LIBRARY_DESC dxil_desc;
+        D3D12_WORK_GRAPH_DESC wg_desc;
+        D3D12_STATE_OBJECT_DESC pso_desc;
+        D3D12_NODE override_node;
+        ID3D12StateObject *pso = NULL;
+        HRESULT hr;
+
+        memset(&grid_override, 0, sizeof(grid_override));
+        memset(&override_node, 0, sizeof(override_node));
+        memset(&wg_desc, 0, sizeof(wg_desc));
+        memset(&dxil_desc, 0, sizeof(dxil_desc));
+        memset(subobjects, 0, sizeof(subobjects));
+        memset(&pso_desc, 0, sizeof(pso_desc));
+        grid_override.pDispatchGrid = grid;
+        override_node.NodeType = D3D12_NODE_TYPE_SHADER;
+        override_node.Shader.Shader = u"LaunchField";
+        override_node.Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+        override_node.Shader.pBroadcastingLaunchOverrides = &grid_override;
+        wg_desc.ProgramName = u"StaticRecordGridOverride";
+        wg_desc.Flags = D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES;
+        wg_desc.NumEntrypoints = 1;
+        wg_desc.pEntrypoints = &entry_id;
+        wg_desc.NumExplicitlyDefinedNodes = 1;
+        wg_desc.pExplicitlyDefinedNodes = &override_node;
+        dxil_desc.DXILLibrary = cross_group_sharing_counter_dxil;
+        grs_desc.pGlobalRootSignature = context.default_root_uav_rs;
+        subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subobjects[0].pDesc = &dxil_desc;
+        subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+        subobjects[1].pDesc = &wg_desc;
+        subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        subobjects[2].pDesc = &grs_desc;
+        pso_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+        pso_desc.NumSubobjects = ARRAY_SIZE(subobjects);
+        pso_desc.pSubobjects = subobjects;
+
+        vkd3d_test_set_context("fixed SV_DispatchGrid with API override");
+        hr = ID3D12Device5_CreateStateObject(context.device, &pso_desc,
+                &IID_ID3D12StateObject, (void **)&pso);
+        ok(hr == S_OK && pso, "Failed to create fixed-grid state object with record grid, hr %#x.\n", (int)hr);
+        if (pso)
+            ID3D12StateObject_Release(pso);
+    }
+
     vkd3d_test_set_context(NULL);
     destroy_workgraph_test_context(&context);
 }
