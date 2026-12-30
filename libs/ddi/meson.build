@@ -309,6 +309,15 @@ amdgpu_wddm_vkd3d_static_sampler_feedback_cache_test = executable(
   install             : false)
 test('ddi-static-sampler-feedback-cache', amdgpu_wddm_vkd3d_static_sampler_feedback_cache_test, timeout : 30)
 
+# Work Graphs input sharing validation for read-only, plain RW, and RW-tracked node inputs; no GPU.
+amdgpu_wddm_vkd3d_wg_share_input_test = executable(
+  'amdgpu_wddm_vkd3d_wg_share_input_test',
+  'wg_share_input_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-wg-share-input', amdgpu_wddm_vkd3d_wg_share_input_test, timeout : 30)
+
 # Process-termination DLL_PROCESS_DETACH entry wrapper RED->GREEN deadlock test,
 # shipped engine DLL smoke, and two-process shader disk cache durability test; no GPU.
 if vkd3d_compiler.get_argument_syntax() == 'msvc'

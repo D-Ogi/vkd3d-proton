@@ -1194,6 +1194,8 @@ struct vkd3d_shader_node_input_data
     bool dispatch_grid_is_upper_bound; /* [NodeMaxDispatchGrid] if true. */
     bool node_track_rw_input_sharing; /* Payload is tagged with [NodeTrackRWInputSharing]. */
     bool is_program_entry; /* [NodeIsProgramEntry] */
+    /* amdgpu-wddm fork: true when the input record is declared read-write (RW*NodeInputRecord). */
+    bool node_input_is_rw;
     /* amdgpu-wddm fork: the application record size. payload_stride also holds the internal word of
      * [NodeTrackRWInputSharing]. */
     uint32_t record_size;

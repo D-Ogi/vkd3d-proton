@@ -8535,6 +8535,11 @@ static inline struct d3d12_wg_state_object *wg_impl_from_ID3D12StateObject(ID3D1
     return CONTAINING_RECORD(iface, struct d3d12_wg_state_object, ID3D12StateObject_iface);
 }
 
+struct d3d12_wg_state_object_data;
+HRESULT d3d12_wg_state_object_parse_and_prepare(struct d3d12_device *device,
+        const D3D12_STATE_OBJECT_DESC *desc, struct d3d12_wg_state_object_data **out_data);
+void d3d12_wg_state_object_destroy_parsed_data(struct d3d12_wg_state_object_data *data,
+        struct d3d12_device *device);
 HRESULT d3d12_wg_state_object_create(struct d3d12_device *device, const D3D12_STATE_OBJECT_DESC *desc,
         struct d3d12_wg_state_object **object);
 

@@ -2110,9 +2110,11 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
         }
 
         owner_input = data->entry_points[node_index].node_input;
-        if (node_input->node_track_rw_input_sharing || owner_input->node_track_rw_input_sharing)
+        /* Read-write input records (with or without [NodeTrackRWInputSharing]) cannot be shared across nodes. */
+        if (node_input->node_input_is_rw || owner_input->node_input_is_rw ||
+                node_input->node_track_rw_input_sharing || owner_input->node_track_rw_input_sharing)
         {
-            WARN("Node %s[%u] cannot share RW-tracked input with %s[%u].\n",
+            WARN("Node %s[%u] cannot share read-write input with %s[%u].\n",
                     node_input->node_id, node_input->node_array_index,
                     owner_input->node_id, owner_input->node_array_index);
             hr = E_INVALIDARG;
@@ -3709,8 +3711,13 @@ static bool d3d12_wg_add_u64(uint64_t *sum, uint64_t value)
  * target also adds MaxRecords unrolled offsets. A recursive output writes into the slot of the next depth, and adds nothing if the
  * slot is at the last depth. Use the final program-local budgets. When DXIL alone supplies MaxRecordsSharedWith,
  * reflection omits its owner, so charge the largest final budget of the slot's outputs. Each declaration of a
- * shared set is counted on its own, which gives a larger W, never a smaller one. Returns false if a sum does not fit in
- * 64 bits. */
+ * shared set is counted on its own, which gives a larger W, never a smaller one.
+ *
+ * Boundary note: this helper computes the physical scratch-pool budget per producer item; shared-input readers reuse
+ * the owner's record slot via share_mapping, so this pool budget does not multiply by the shared-input reader count.
+ * The D3D12 Work Graphs node-output definition limit (which multiplies a producer's MaxRecords and MaxOutputSize cost
+ * by the number of nodes sharing its target input) is not enforced here and must be audited separately.
+ * Returns false if a sum does not fit in 64 bits. */
 static bool d3d12_wg_state_object_program_item_w(const struct d3d12_wg_state_object_program *program,
         const struct d3d12_wg_state_object_data *data, unsigned int slot, uint64_t *w)
 {
@@ -4739,6 +4746,61 @@ static HRESULT d3d12_wg_state_object_allocate_lost_records(struct d3d12_wg_state
     return S_OK;
 }
 
+void d3d12_wg_state_object_destroy_parsed_data(struct d3d12_wg_state_object_data *data,
+        struct d3d12_device *device)
+{
+    if (!data)
+        return;
+    d3d12_wg_state_object_cleanup_data(data, device);
+    vkd3d_free(data);
+}
+
+HRESULT d3d12_wg_state_object_parse_and_prepare(struct d3d12_device *device,
+        const D3D12_STATE_OBJECT_DESC *desc, struct d3d12_wg_state_object_data **out_data)
+{
+    struct d3d12_wg_state_object_data *data;
+    HRESULT hr;
+    size_t i;
+
+    *out_data = NULL;
+    if (!(data = vkd3d_calloc(1, sizeof(*data))))
+        return E_OUTOFMEMORY;
+
+    if (FAILED(hr = d3d12_wg_state_object_parse_subobjects(data, device, desc)))
+        goto fail;
+
+    /* Build up a tree of executions. Level 0 are entry points which may receive work.
+     * First we run all nodes in level 0, then we figure out how to distribute work, run every node in level 1,
+     * etc, etc. */
+    if (FAILED(hr = d3d12_wg_state_object_rearrange_entry_points(data)))
+        goto fail;
+
+    for (i = 0; i < data->programs_count; i++)
+    {
+        struct d3d12_wg_state_object_program *program = &data->programs[i];
+
+        /* Output links, entry status, and broadcast grid overrides are program-local.
+         * Local root overrides are still stored on the shared entry point. */
+        if (FAILED(hr = d3d12_wg_state_object_program_init_slots(program, data)))
+            goto fail;
+        if (FAILED(hr = d3d12_wg_init_links(data, program)))
+            goto fail;
+        if (FAILED(hr = d3d12_wg_state_object_apply_node_overrides(data, program)))
+            goto fail;
+        if (FAILED(hr = d3d12_wg_state_object_populate_program(data, program)))
+            goto fail;
+        if (FAILED(hr = d3d12_wg_state_object_assign_local_root_table_indices(data, program)))
+            goto fail;
+    }
+
+    *out_data = data;
+    return S_OK;
+
+fail:
+    d3d12_wg_state_object_destroy_parsed_data(data, device);
+    return hr;
+}
+
 static HRESULT d3d12_wg_state_object_compile_programs(
         struct d3d12_wg_state_object *object, struct d3d12_wg_state_object_data *data)
 {
@@ -4749,33 +4811,6 @@ static HRESULT d3d12_wg_state_object_compile_programs(
     object->programs_count = data->programs_count;
     data->programs = NULL;
     data->programs_count = 0;
-
-    /* Build up a tree of executions. Level 0 are entry points which may receive work.
-     * First we run all nodes in level 0, then we figure out how to distribute work, run every node in level 1,
-     * etc, etc. */
-
-    if (FAILED(hr = d3d12_wg_state_object_rearrange_entry_points(data)))
-        return hr;
-
-    for (i = 0; i < object->programs_count; i++)
-    {
-        struct d3d12_wg_state_object_program *program = &object->programs[i];
-
-        /* Output links, entry status, and broadcast grid overrides are program-local.
-         * Local root overrides are still stored on the shared entry point. */
-        if (FAILED(hr = d3d12_wg_state_object_program_init_slots(program, data)))
-            return hr;
-        if (FAILED(hr = d3d12_wg_init_links(data, program)))
-            return hr;
-        if (FAILED(hr = d3d12_wg_state_object_apply_node_overrides(data, program)))
-            return hr;
-
-        if (FAILED(hr = d3d12_wg_state_object_populate_program(data, program)))
-            return hr;
-
-        if (FAILED(hr = d3d12_wg_state_object_assign_local_root_table_indices(data, program)))
-            return hr;
-    }
 
     /* Convert modules separately, per-program.
      * We will combine them with spec constants later when resolving the programs.
@@ -4817,13 +4852,12 @@ static HRESULT d3d12_wg_state_object_compile_programs(
 static HRESULT d3d12_wg_state_object_init(struct d3d12_wg_state_object *object, struct d3d12_device *device,
         const D3D12_STATE_OBJECT_DESC *desc)
 {
-    struct d3d12_wg_state_object_data data;
+    struct d3d12_wg_state_object_data *data = NULL;
     HRESULT hr = S_OK;
 
-    memset(&data, 0, sizeof(data));
     object->device = device;
 
-    if (FAILED(hr = d3d12_wg_state_object_parse_subobjects(&data, device, desc)))
+    if (FAILED(hr = d3d12_wg_state_object_parse_and_prepare(device, desc, &data)))
         goto fail;
 
     object->ID3D12StateObject_iface.lpVtbl = &d3d12_wg_state_object_vtbl;
@@ -4832,21 +4866,21 @@ static HRESULT d3d12_wg_state_object_init(struct d3d12_wg_state_object *object, 
     object->refcount = 1;
     object->internal_refcount = 1;
     object->type = desc->Type;
-    object->flags = data.flags;
+    object->flags = data->flags;
 
-    if (FAILED(hr = d3d12_wg_state_object_compile_programs(object, &data)))
+    if (FAILED(hr = d3d12_wg_state_object_compile_programs(object, data)))
         goto fail;
     if (FAILED(hr = vkd3d_private_store_init(&object->private_store)))
         goto fail;
     d3d12_device_add_ref(object->device);
 
-    object->entry_points = data.entry_points;
-    object->entry_points_count = data.entry_points_count;
-    data.entry_points = NULL;
-    data.entry_points_count = 0;
+    object->entry_points = data->entry_points;
+    object->entry_points_count = data->entry_points_count;
+    data->entry_points = NULL;
+    data->entry_points_count = 0;
 
 fail:
-    d3d12_wg_state_object_cleanup_data(&data, device);
+    d3d12_wg_state_object_destroy_parsed_data(data, device);
     if (FAILED(hr))
         d3d12_wg_state_object_cleanup(object);
     return hr;
