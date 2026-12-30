@@ -3534,13 +3534,20 @@ static bool d3d12_wg_state_object_program_can_compact_broadcast_nodes(
     /* Entry points are irrelevant. */
     for (level = 1; level < program->num_levels; level++)
     {
-        /* If we have sparse nodes which share inputs from a MaxBroadcastGrid node, we cannot compact,
-         * since we have to know the dispatch counts early. */
+        /* If a shared-input owner or reader uses a dynamic MaxDispatchGrid, we cannot compact:
+         * the payload expander only sees packed records for the owner, so a dynamic shared reader
+         * would have its secondary dispatch zeroed out by the distributor and never restored. */
         for (i = 0; i < program->levels[level].shared_nodes_count; i++)
         {
+            uint32_t reader_index = program->levels[level].shared_nodes[i].node_pipeline_index;
+
             node_index = program->levels[level].shared_nodes[i].node_payload_index;
             node_input = data->entry_points[program->slot_entry[node_index]].node_input;
             if (node_input && program->node_broadcast[program->slot_entry[node_index]].is_upper_bound)
+                return false;
+
+            node_input = data->entry_points[program->slot_entry[reader_index]].node_input;
+            if (node_input && program->node_broadcast[program->slot_entry[reader_index]].is_upper_bound)
                 return false;
         }
 

@@ -8498,3 +8498,58 @@ void test_workgraph_wave_size(void)
     ok(hr == S_OK, "Device removed, hr %#x.\n", (int)hr);
     destroy_workgraph_test_context(&context);
 }
+
+void test_workgraph_shared_input_compaction(void)
+{
+#include "shaders/workgraph/headers/shared_input_compaction.h"
+    static const D3D12_NODE_ID entry_id = { u"Launch", 0 };
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+    D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+    struct test_context_workgraph context;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    ID3D12Resource *backing = NULL;
+    ID3D12Resource *output = NULL;
+    ID3D12StateObject *pso = NULL;
+    uint32_t values[4];
+    UINT entry_index;
+    HRESULT hr;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    hr = try_create_workgraph_pso(&context, shared_input_compaction_dxil, NULL, &pso);
+    ok(hr == S_OK && pso, "Failed to create state object, hr %#x.\n", (int)hr);
+    if (FAILED(hr) || !pso)
+    {
+        destroy_workgraph_test_context(&context);
+        return;
+    }
+
+    if (workgraph_get_program(pso, &ident, &wg_reqs, &entry_index, &entry_id, 1))
+    {
+        backing = workgraph_create_backing_memory(&context, &wg_reqs);
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = entry_index;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                wg_reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[0] == 7 && values[1] == 7 && values[2] == 1,
+                "Got Owner=%u Tap=%u Dynamic=%u, expected 7/7/1.\n",
+                values[0], values[1], values[2]);
+
+        ID3D12Resource_Release(output);
+        if (backing)
+            ID3D12Resource_Release(backing);
+    }
+
+    hr = ID3D12Device5_GetDeviceRemovedReason(context.device);
+    ok(hr == S_OK, "Device removed, hr %#x.\n", (int)hr);
+    ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
