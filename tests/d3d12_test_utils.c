@@ -308,7 +308,9 @@ void init_readback(struct resource_readback *rb, ID3D12Resource *buffer,
     read_range.Begin = 0;
     read_range.End = buffer_size;
     hr = ID3D12Resource_Map(rb->resource, 0, &read_range, &rb->data);
-    ok(hr == S_OK, "Failed to map readback buffer, hr %#x.\n", (int)hr);
+    ok(hr == S_OK && rb->data, "Failed to map readback buffer, hr %#x.\n", (int)hr);
+    if (hr != S_OK)
+        rb->data = NULL;
 }
 
 void get_buffer_readback_with_command_list(ID3D12Resource *buffer, DXGI_FORMAT format,

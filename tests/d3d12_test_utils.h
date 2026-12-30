@@ -192,7 +192,7 @@ static inline ID3D12Resource *create_buffer_(unsigned int line, ID3D12Device *de
 {
     D3D12_HEAP_PROPERTIES heap_properties;
     D3D12_RESOURCE_DESC resource_desc;
-    ID3D12Resource *buffer;
+    ID3D12Resource *buffer = NULL;
     HRESULT hr;
 
     memset(&heap_properties, 0, sizeof(heap_properties));
@@ -213,8 +213,8 @@ static inline ID3D12Resource *create_buffer_(unsigned int line, ID3D12Device *de
     hr = ID3D12Device_CreateCommittedResource(device, &heap_properties,
             D3D12_HEAP_FLAG_NONE, &resource_desc, initial_resource_state,
             NULL, &IID_ID3D12Resource, (void **)&buffer);
-    assert_that_(line)(SUCCEEDED(hr), "Failed to create buffer, hr %#x.\n", (int)hr);
-    return buffer;
+    assert_that_(line)(SUCCEEDED(hr) && buffer, "Failed to create buffer, hr %#x.\n", (int)hr);
+    return SUCCEEDED(hr) ? buffer : NULL;
 }
 
 #define create_buffer2(a, b, c, d) create_buffer2_(__LINE__, a, b, c, d)
@@ -224,7 +224,7 @@ static inline ID3D12Resource *create_buffer2_(unsigned int line, ID3D12Device *d
     D3D12_HEAP_PROPERTIES heap_properties;
     D3D12_RESOURCE_DESC1 resource_desc;
     ID3D12Device10 *device10;
-    ID3D12Resource *buffer;
+    ID3D12Resource *buffer = NULL;
     HRESULT hr;
 
     memset(&heap_properties, 0, sizeof(heap_properties));
@@ -251,9 +251,9 @@ static inline ID3D12Resource *create_buffer2_(unsigned int line, ID3D12Device *d
     hr = ID3D12Device10_CreateCommittedResource3(device10, &heap_properties,
             D3D12_HEAP_FLAG_NONE, &resource_desc, D3D12_BARRIER_LAYOUT_UNDEFINED,
             NULL, NULL, 0, NULL, &IID_ID3D12Resource, (void **)&buffer);
-    assert_that_(line)(SUCCEEDED(hr), "Failed to create buffer, hr %#x.\n", (int)hr);
+    assert_that_(line)(SUCCEEDED(hr) && buffer, "Failed to create buffer, hr %#x.\n", (int)hr);
     ID3D12Device10_Release(device10);
-    return buffer;
+    return SUCCEEDED(hr) ? buffer : NULL;
 }
 
 #define create_readback_buffer(a, b) create_readback_buffer_(__LINE__, a, b)
@@ -273,18 +273,25 @@ static inline ID3D12Resource *create_readback_buffer2_(unsigned int line, ID3D12
 }
 
 #define update_buffer_data(a, b, c, d) update_buffer_data_(__LINE__, a, b, c, d)
-static inline void update_buffer_data_(unsigned int line, ID3D12Resource *buffer,
+static inline bool update_buffer_data_(unsigned int line, ID3D12Resource *buffer,
         size_t offset, size_t size, const void *data)
 {
     D3D12_RANGE range;
     HRESULT hr;
-    void *ptr;
+    void *ptr = NULL;
 
     range.Begin = range.End = 0;
     hr = ID3D12Resource_Map(buffer, 0, &range, &ptr);
-    ok_(line)(hr == S_OK, "Failed to map buffer, hr %#x.\n", (int)hr);
+    ok_(line)(hr == S_OK && ptr, "Failed to map buffer, hr %#x.\n", (int)hr);
+    if (hr != S_OK || !ptr)
+    {
+        if (hr == S_OK)
+            ID3D12Resource_Unmap(buffer, 0, NULL);
+        return false;
+    }
     memcpy((BYTE *)ptr + offset, data, size);
     ID3D12Resource_Unmap(buffer, 0, NULL);
+    return true;
 }
 
 #define create_upload_buffer(a, b, c) create_upload_buffer_(__LINE__, a, b, c)
@@ -295,8 +302,11 @@ static inline ID3D12Resource *create_upload_buffer_(unsigned int line, ID3D12Dev
 
     buffer = create_buffer_(line, device, D3D12_HEAP_TYPE_UPLOAD, size,
             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
-    if (data)
-        update_buffer_data_(line, buffer, 0, size, data);
+    if (data && buffer && !update_buffer_data_(line, buffer, 0, size, data))
+    {
+        ID3D12Resource_Release(buffer);
+        return NULL;
+    }
     return buffer;
 }
 
@@ -308,8 +318,11 @@ static inline ID3D12Resource *create_upload_buffer2_(unsigned int line, ID3D12De
 
     buffer = create_buffer2_(line, device, D3D12_HEAP_TYPE_UPLOAD, size,
             D3D12_RESOURCE_FLAG_NONE);
-    if (data)
-        update_buffer_data_(line, buffer, 0, size, data);
+    if (data && buffer && !update_buffer_data_(line, buffer, 0, size, data))
+    {
+        ID3D12Resource_Release(buffer);
+        return NULL;
+    }
     return buffer;
 }
 
