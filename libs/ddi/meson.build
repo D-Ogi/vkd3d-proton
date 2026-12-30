@@ -229,7 +229,9 @@ amdgpu_wddm_vkd3d_sm610_linalg_test = executable('amdgpu_wddm_vkd3d_sm610_linalg
   include_directories : vkd3d_private_includes,
   dependencies        : [ vkd3d_dep, vkd3d_shader_dep, dxil_spirv_dep ],
   install             : false)
-test('ddi-sm610-linalg', amdgpu_wddm_vkd3d_sm610_linalg_test, timeout : 30)
+test('ddi-sm610-linalg', amdgpu_wddm_vkd3d_sm610_linalg_test,
+  args                : [ amdgpu_wddm_vkd3d_lib ],
+  timeout             : 30)
 
 # BD-579 (RelaxedCasting R16_UINT/R16_SINT depth formats & CheckFormatSupport comparison guard) and
 # BD-581 (VK_EXT_descriptor_heap MaxSamplerDescriptorHeapSize custom border color bank cap); no GPU.

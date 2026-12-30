@@ -695,10 +695,11 @@ static void test_abi_1_14_vs_1_15_table(const char *dll_path)
                 "Export ExecuteCommandListsWithMarkers(Reserved != 0) must return E_INVALIDARG");
     }
 
-    /* Future ABI 1.17 must fail with E_NOINTERFACE. */
+    /* Future ABI (minor + 1) must fail with E_NOINTERFACE. */
     memset(&funcs, 0, sizeof(funcs));
     funcs.Size = sizeof(funcs);
-    CHECK(get_funcs((1u << 16) | 17u, &funcs) == E_NOINTERFACE, "ABI 1.17 must return E_NOINTERFACE");
+    CHECK(get_funcs((BC250_VKD3D_ENGINE_ABI_MAJOR << 16) | (BC250_VKD3D_ENGINE_ABI_MINOR + 1u), &funcs) == E_NOINTERFACE,
+            "Future ABI (minor + 1) must return E_NOINTERFACE");
 
     FreeLibrary(dll);
 }

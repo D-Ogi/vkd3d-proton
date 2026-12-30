@@ -952,3 +952,22 @@ void d3d12_device_get_linear_algebra_matrix_conversion_destination_info(struct d
     TRACE("%ux%u matrix of type %u in layout %u: stride %u, size %u.\n",
             desc->NumRows, desc->NumColumns, desc->DestDataType, desc->DestLayout, stride, size);
 }
+
+void vkd3d_device_get_linear_algebra_matrix_conversion_destination_info(ID3D12Device *device_iface,
+        void *desc)
+{
+    D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DEST_INFO *dest = desc;
+    struct d3d12_device *device;
+
+    if (!dest)
+        return;
+
+    if (!device_iface)
+    {
+        dest->DestSize = 0;
+        return;
+    }
+
+    device = impl_from_ID3D12Device((d3d12_device_iface *)device_iface);
+    d3d12_device_get_linear_algebra_matrix_conversion_destination_info(device, dest);
+}

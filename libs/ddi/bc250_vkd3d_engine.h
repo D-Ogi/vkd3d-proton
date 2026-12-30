@@ -429,7 +429,8 @@ extern "C" {
 /* 1.14 appends QueryImagePlanes (V16 planar YUV: 1..3 contiguous colour planes such as NV12/P010/P016). */
 /* 1.15 appends WriteTimestamp, ExecuteBundleWithTimestamps, and ExecuteCommandListsWithMarkers (BD-506). */
 /* 1.16 appends GetQueueSubmissionTimeline and QueryQueueSubmissionState for inline queue retirement. */
-#define BC250_VKD3D_ENGINE_ABI_MINOR 16u
+/* 1.17 appends GetLinearAlgebraMatrixConversionDestinationInfo and ConvertLinearAlgebraMatrix. */
+#define BC250_VKD3D_ENGINE_ABI_MINOR 17u
 #define BC250_VKD3D_ENGINE_ABI_VERSION ((BC250_VKD3D_ENGINE_ABI_MAJOR << 16) | BC250_VKD3D_ENGINE_ABI_MINOR)
 
 #define BC250_VKD3D_QUEUE_MODE_THREADED 0u         /* V3; also the mode when the 1.1 fields are absent */
@@ -895,6 +896,16 @@ typedef struct BC250_VKD3D_ENGINE_FUNCS
      * HRESULT. Returns E_INVALIDARG for NULL pointers, non-queue objects, or non-inline queues. */
     HRESULT (APIENTRY *QueryQueueSubmissionState)(void *commandQueue,
             UINT64 *outLastSubmittedValue);
+
+    /* 1.17. Computes DestSize for a D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DEST_INFO (*desc) on device,
+     * setting DestSize to 0 when the destination layout, datatype, shape, or stride is not supported. */
+    void (APIENTRY *GetLinearAlgebraMatrixConversionDestinationInfo)(void *device, void *desc);
+
+    /* 1.17. Records GPU Linear Algebra matrix layout and datatype conversions on a recording DIRECT or
+     * COMPUTE command list. descs points to descCount D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO structs.
+     * Returns S_OK on success (including descCount == 0), or E_INVALIDARG for COPY lists, bundles, closed
+     * lists, or invalid descriptors. */
+    HRESULT (APIENTRY *ConvertLinearAlgebraMatrix)(void *commandList, const void *descs, UINT32 descCount);
 } BC250_VKD3D_ENGINE_FUNCS;
 
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_3 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, CreatePartialGraphicsLibrary))
@@ -908,6 +919,11 @@ typedef struct BC250_VKD3D_ENGINE_FUNCS
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_14 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, WriteTimestamp))
 /* The 1.15 layout of the function table ends with ExecuteCommandListsWithMarkers; a 1.15 shell passes it. */
 #define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15 ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, GetQueueSubmissionTimeline))
+/* The 1.16 layout of the function table ends with QueryQueueSubmissionState; a 1.16 shell passes it. */
+#define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_16 \
+        ((UINT32)offsetof(BC250_VKD3D_ENGINE_FUNCS, GetLinearAlgebraMatrixConversionDestinationInfo))
+/* The 1.17 layout of the function table ends with ConvertLinearAlgebraMatrix; a 1.17 shell passes it. */
+#define BC250_VKD3D_ENGINE_FUNCS_SIZE_1_17 ((UINT32)sizeof(BC250_VKD3D_ENGINE_FUNCS))
 
 typedef struct BC250_VKD3D_ENGINE_FUNCS_1_0
 {
@@ -995,7 +1011,11 @@ BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_15_tail,
 BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_16_tail,
         offsetof(BC250_VKD3D_ENGINE_FUNCS, QueryQueueSubmissionState)
                 == offsetof(BC250_VKD3D_ENGINE_FUNCS, GetQueueSubmissionTimeline) + sizeof(void *)
-        && sizeof(BC250_VKD3D_ENGINE_FUNCS) == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15 + 2 * sizeof(void *));
+        && BC250_VKD3D_ENGINE_FUNCS_SIZE_1_16 == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_15 + 2 * sizeof(void *));
+BC250_VKD3D_STATIC_ASSERT(engine_funcs_1_17_tail,
+        offsetof(BC250_VKD3D_ENGINE_FUNCS, ConvertLinearAlgebraMatrix)
+                == offsetof(BC250_VKD3D_ENGINE_FUNCS, GetLinearAlgebraMatrixConversionDestinationInfo) + sizeof(void *)
+        && BC250_VKD3D_ENGINE_FUNCS_SIZE_1_17 == BC250_VKD3D_ENGINE_FUNCS_SIZE_1_16 + 2 * sizeof(void *));
 BC250_VKD3D_STATIC_ASSERT(submit_markers_layout,
         sizeof(BC250_VKD3D_BATCHED_MARKER) == (sizeof(void *) == 8 ? 24 : 16)
         && offsetof(BC250_VKD3D_BATCHED_MARKER, CompletedSeqLow) == sizeof(void *)

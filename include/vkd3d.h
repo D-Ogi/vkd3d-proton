@@ -371,6 +371,12 @@ HRESULT vkd3d_command_queue_get_submission_timeline(ID3D12CommandQueue *command_
 HRESULT vkd3d_command_queue_query_submission_state(ID3D12CommandQueue *command_queue,
         UINT64 *out_last_submitted_value);
 
+/* Linear Algebra matrix conversion (amdgpu-wddm fork, engine ABI 1.17). */
+void vkd3d_device_get_linear_algebra_matrix_conversion_destination_info(ID3D12Device *device,
+        void *desc);
+HRESULT vkd3d_command_list_convert_linear_algebra_matrix(ID3D12GraphicsCommandList *command_list,
+        const void *descs, UINT32 desc_count);
+
 ULONG vkd3d_resource_decref(ID3D12Resource *resource);
 ULONG vkd3d_resource_incref(ID3D12Resource *resource);
 

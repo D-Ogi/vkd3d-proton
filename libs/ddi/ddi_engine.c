@@ -1140,6 +1140,19 @@ static HRESULT APIENTRY bc250_query_queue_submission_state(void *commandQueue,
             outLastSubmittedValue);
 }
 
+static void APIENTRY bc250_get_linear_algebra_matrix_conversion_destination_info(void *device,
+        void *desc)
+{
+    vkd3d_device_get_linear_algebra_matrix_conversion_destination_info((ID3D12Device *)device, desc);
+}
+
+static HRESULT APIENTRY bc250_convert_linear_algebra_matrix(void *commandList,
+        const void *descs, UINT32 descCount)
+{
+    return vkd3d_command_list_convert_linear_algebra_matrix(
+            (ID3D12GraphicsCommandList *)commandList, descs, descCount);
+}
+
 HRESULT APIENTRY Bc250Vkd3dEngineGetFuncs(UINT32 abiVersion, BC250_VKD3D_ENGINE_FUNCS *funcs)
 {
     BC250_VKD3D_ENGINE_FUNCS out;
@@ -1199,6 +1212,12 @@ HRESULT APIENTRY Bc250Vkd3dEngineGetFuncs(UINT32 abiVersion, BC250_VKD3D_ENGINE_
     {
         out.GetQueueSubmissionTimeline = bc250_get_queue_submission_timeline;
         out.QueryQueueSubmissionState = bc250_query_queue_submission_state;
+    }
+    if (minor >= 17)
+    {
+        out.GetLinearAlgebraMatrixConversionDestinationInfo =
+                bc250_get_linear_algebra_matrix_conversion_destination_info;
+        out.ConvertLinearAlgebraMatrix = bc250_convert_linear_algebra_matrix;
     }
     /* Fill at most Size bytes: a 1.0 structure ends before CreateCommandQueue, a 1.1 structure before
      * GetVulkanHandles, a 1.2 structure before QueryLinearImage, and a larger one keeps its zeroed tail. */

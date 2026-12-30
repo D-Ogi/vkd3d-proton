@@ -36704,6 +36704,24 @@ HRESULT d3d12_command_list_convert_linear_algebra_matrix(struct d3d12_command_li
     return S_OK;
 }
 
+HRESULT vkd3d_command_list_convert_linear_algebra_matrix(ID3D12GraphicsCommandList *command_list,
+        const void *descs, UINT32 desc_count)
+{
+    struct d3d12_command_list *list;
+
+    if (!command_list)
+        return E_INVALIDARG;
+
+    if (d3d12_bundle_from_iface(command_list))
+        return E_INVALIDARG;
+
+    if (!(list = d3d12_command_list_from_iface((ID3D12CommandList *)command_list)))
+        return E_INVALIDARG;
+
+    return d3d12_command_list_convert_linear_algebra_matrix(list,
+            (const D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO *)descs, desc_count);
+}
+
 static bool d3d12_validate_submit_markers(const struct bc250_submit_markers_info *markers)
 {
     uint32_t i;
