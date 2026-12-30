@@ -51,6 +51,8 @@ static bool export_strequal(LPCWSTR a, LPCWSTR b)
     return *a == *b;
 }
 
+static void workgraph_report_loaded_engine(void);
+
 static bool init_workgraph_test_context_with_type(struct test_context_workgraph *context,
         D3D12_COMMAND_LIST_TYPE command_list_type)
 {
@@ -98,6 +100,7 @@ static bool init_workgraph_test_context_with_type(struct test_context_workgraph 
 
     ID3D12Device_QueryInterface(context->context.device, &IID_ID3D12Device5, (void **)&context->device);
 
+    workgraph_report_loaded_engine();
     return true;
 }
 
@@ -1234,6 +1237,35 @@ static HRESULT try_create_workgraph_pso(struct test_context_workgraph *context, 
 }
 
 static void workgraph_execute_depth_limit_32(struct test_context_workgraph *context, ID3D12StateObject *pso);
+
+static void workgraph_report_loaded_engine(void)
+{
+#ifdef _WIN32
+    static bool reported;
+    const char *enabled = getenv("VKD3D_TEST_ENGINE_ROUTE");
+    wchar_t wide_path[2048];
+    char path[4096];
+    HMODULE module;
+    DWORD length;
+
+    if (!enabled || strcmp(enabled, "1") || reported)
+        return;
+    reported = true;
+#ifdef _WIN64
+    module = GetModuleHandleW(L"amdgpu_wddm_vkd3d.dll");
+#else
+    module = GetModuleHandleW(L"amdgpu_wddm_vkd3d32.dll");
+#endif
+    if (!module || !(length = GetModuleFileNameW(module, wide_path, ARRAY_SIZE(wide_path))) ||
+            length >= ARRAY_SIZE(wide_path) ||
+            !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide_path, -1,
+                    path, sizeof(path), NULL, NULL))
+        printf("ENGINE_MODULE_REVIEW pid=%lu reason=module-path-unavailable\n", (unsigned long)GetCurrentProcessId());
+    else
+        printf("ENGINE_MODULE pid=%lu path=%s\n", (unsigned long)GetCurrentProcessId(), path);
+    fflush(stdout);
+#endif
+}
 
 void test_workgraph_depth_limit(void)
 {
