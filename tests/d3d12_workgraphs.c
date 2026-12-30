@@ -10788,10 +10788,18 @@ static bool workgraph_v1_read_sched_header(struct test_context_workgraph *contex
         return false;
 
     rb_buf = create_readback_buffer(context->context.device, sizeof(*out_hdr));
+    ok(!!rb_buf, "Failed to create V1 scheduler header readback buffer.\n");
+    if (!rb_buf)
+        return false;
     ID3D12GraphicsCommandList_CopyBufferRegion(context->context.list,
             rb_buf, 0, backing, sched_off, sizeof(*out_hdr));
     hr = ID3D12GraphicsCommandList_Close(context->context.list);
     ok(SUCCEEDED(hr), "Failed to close sched_header readback cmdlist, hr #%x.\n", (int)hr);
+    if (FAILED(hr))
+    {
+        ID3D12Resource_Release(rb_buf);
+        return false;
+    }
     ID3D12CommandQueue_ExecuteCommandLists(context->context.queue, 1, &cmd_list);
     wait_queue_idle(context->context.device, context->context.queue);
     reset_command_list(context->context.list, context->context.allocator);
