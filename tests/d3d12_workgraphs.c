@@ -1233,6 +1233,8 @@ static HRESULT try_create_workgraph_pso(struct test_context_workgraph *context, 
     return ID3D12Device5_CreateStateObject(context->device, &pso_desc, &IID_ID3D12StateObject, (void **)pso);
 }
 
+static void workgraph_execute_depth_limit_32(struct test_context_workgraph *context, ID3D12StateObject *pso);
+
 void test_workgraph_depth_limit(void)
 {
     /* The longest chain of nodes is at most 32 (D3D12_WORK_GRAPHS_MAX_NODE_DEPTH), and a recursive node counts
@@ -1248,9 +1250,13 @@ void test_workgraph_depth_limit(void)
         return;
 
     hr = try_create_workgraph_pso(&context, depth_limit_32_dxil, NULL, &pso);
-    ok(hr == S_OK, "Chain of 32 nodes: expected S_OK, got hr #%x.\n", (int)hr);
+    ok(hr == S_OK && pso, "Chain of 32 nodes: expected a state object, got hr #%x.\n", (int)hr);
     if (pso)
+    {
+        if (hr == S_OK)
+            workgraph_execute_depth_limit_32(&context, pso);
         ID3D12StateObject_Release(pso);
+    }
 
     hr = try_create_workgraph_pso(&context, depth_limit_33_dxil, NULL, &pso);
     ok(hr == E_INVALIDARG, "Chain of 33 nodes: expected E_INVALIDARG, got hr #%x.\n", (int)hr);
@@ -2255,6 +2261,47 @@ static void workgraph_read_output(struct test_context_workgraph *context, ID3D12
     for (i = 0; i < count; i++)
         values[i] = get_readback_uint(&rb, i, 0, 0);
     release_resource_readback(&rb);
+}
+
+static void workgraph_execute_depth_limit_32(struct test_context_workgraph *context, ID3D12StateObject *pso)
+{
+    static const D3D12_NODE_ID entry = {u"EntryNode", 0};
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    ID3D12Resource *scratch = NULL;
+    ID3D12Resource *output;
+    uint32_t values[64];
+    UINT entry_index;
+    unsigned int i;
+    HRESULT hr;
+
+    if (!workgraph_get_program(pso, &ident, &wg_reqs, &entry_index, &entry, 1))
+    {
+        ok(false, "Failed to get the 32-node program.\n");
+        return;
+    }
+    ok(entry_index == 0, "Expected entry point 0, got %u.\n", entry_index);
+    if (entry_index != 0)
+        return;
+
+    /* A fresh zeroed UAV makes every missing or duplicate recursive step observable. */
+    output = workgraph_create_zeroed_output(context, sizeof(values));
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context->context.list, context->default_root_uav_rs);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context->context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(output));
+    execute_workgraph_pso_simple(context, pso, &ident, &wg_reqs, NULL, 0, 1, NULL, &scratch);
+    workgraph_read_output(context, output, values, ARRAY_SIZE(values));
+
+    /* EntryNode emits depth 0; Recursive runs at depths 0..30, then its output is invalid. */
+    for (i = 0; i < ARRAY_SIZE(values); i++)
+        ok(values[i] == (i <= 30), "Depth word %u: expected %u, got %u.\n",
+                i, i <= 30, values[i]);
+    hr = ID3D12Device5_GetDeviceRemovedReason(context->device);
+    ok(hr == S_OK, "Device removed after the 32-node dispatch, hr #%x.\n", (int)hr);
+
+    if (scratch)
+        ID3D12Resource_Release(scratch);
+    ID3D12Resource_Release(output);
 }
 
 void test_workgraph_output_validity(void)
