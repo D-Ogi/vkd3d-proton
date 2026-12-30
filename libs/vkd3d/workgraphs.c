@@ -497,6 +497,7 @@ struct d3d12_wg_node_link
 {
     struct d3d12_wg_output_range *outputs;
     uint32_t local_root_arguments_table_index;
+    uint32_t share_input_node;
     bool is_entry;
 };
 
@@ -1086,41 +1087,6 @@ static HRESULT d3d12_wg_resolve_output(const struct d3d12_wg_state_object_data *
     return S_OK;
 }
 
-static HRESULT d3d12_wg_init_links(const struct d3d12_wg_state_object_data *data,
-        struct d3d12_wg_state_object_program *program)
-{
-    const struct vkd3d_shader_library_entry_point *entry;
-    struct d3d12_wg_node_link *link;
-    size_t i, j;
-    HRESULT hr;
-
-    if (!(program->links = vkd3d_calloc(max(program->num_nodes, 1u), sizeof(*program->links))))
-        return E_OUTOFMEMORY;
-    if (!(program->node_broadcast = vkd3d_calloc(max(program->num_nodes, 1u), sizeof(*program->node_broadcast))))
-        return E_OUTOFMEMORY;
-
-    for (i = 0; i < program->num_nodes; i++)
-    {
-        entry = &data->entry_points[i];
-        if (!entry->node_input)
-            continue;
-        memcpy(program->node_broadcast[i].grid, entry->node_input->broadcast_grid,
-                sizeof(program->node_broadcast[i].grid));
-        program->node_broadcast[i].is_upper_bound = entry->node_input->dispatch_grid_is_upper_bound;
-        link = &program->links[i];
-        link->is_entry = entry->node_input->is_program_entry;
-        link->local_root_arguments_table_index = entry->node_input->local_root_arguments_table_index;
-        if (!entry->node_outputs_count)
-            continue;
-        if (!(link->outputs = vkd3d_calloc(entry->node_outputs_count, sizeof(*link->outputs))))
-            return E_OUTOFMEMORY;
-        for (j = 0; j < entry->node_outputs_count; j++)
-            if (FAILED(hr = d3d12_wg_resolve_output(data, &entry->node_outputs[j], NULL, &link->outputs[j])))
-                return hr;
-    }
-    return S_OK;
-}
-
 static uint32_t d3d12_work_graph_find_node_by_id(
         const struct vkd3d_shader_library_entry_point *entries,
         size_t entry_count, const char *node_id, UINT node_array_index)
@@ -1157,6 +1123,49 @@ static uint32_t d3d12_work_graph_find_node_by_id_wchar(
     }
 
     return UINT32_MAX;
+}
+
+static HRESULT d3d12_wg_init_links(const struct d3d12_wg_state_object_data *data,
+        struct d3d12_wg_state_object_program *program)
+{
+    const struct vkd3d_shader_library_entry_point *entry;
+    struct d3d12_wg_node_link *link;
+    size_t i, j;
+    HRESULT hr;
+
+    if (!(program->links = vkd3d_calloc(max(program->num_nodes, 1u), sizeof(*program->links))))
+        return E_OUTOFMEMORY;
+    if (!(program->node_broadcast = vkd3d_calloc(max(program->num_nodes, 1u), sizeof(*program->node_broadcast))))
+        return E_OUTOFMEMORY;
+
+    for (i = 0; i < program->num_nodes; i++)
+    {
+        link = &program->links[i];
+        link->share_input_node = UINT32_MAX;
+        entry = &data->entry_points[i];
+        if (!entry->node_input)
+            continue;
+        memcpy(program->node_broadcast[i].grid, entry->node_input->broadcast_grid,
+                sizeof(program->node_broadcast[i].grid));
+        program->node_broadcast[i].is_upper_bound = entry->node_input->dispatch_grid_is_upper_bound;
+        link->is_entry = entry->node_input->is_program_entry;
+        link->local_root_arguments_table_index = entry->node_input->local_root_arguments_table_index;
+        if (entry->node_input->node_share_input_id && *entry->node_input->node_share_input_id != '\0')
+        {
+            link->share_input_node = d3d12_work_graph_find_node_by_id(
+                    data->entry_points, data->entry_points_count,
+                    entry->node_input->node_share_input_id,
+                    entry->node_input->node_share_input_array_index);
+        }
+        if (!entry->node_outputs_count)
+            continue;
+        if (!(link->outputs = vkd3d_calloc(entry->node_outputs_count, sizeof(*link->outputs))))
+            return E_OUTOFMEMORY;
+        for (j = 0; j < entry->node_outputs_count; j++)
+            if (FAILED(hr = d3d12_wg_resolve_output(data, &entry->node_outputs[j], NULL, &link->outputs[j])))
+                return hr;
+    }
+    return S_OK;
 }
 
 static HRESULT d3d12_wg_state_object_program_add_node_to_level(
@@ -1264,9 +1273,7 @@ static HRESULT d3d12_wg_state_object_program_add_node_to_level(
         if (!candidate || !program->node_in_graph[i])
             continue;
 
-        if (candidate->node_share_input_id &&
-                strcmp(candidate->node_share_input_id, entry->node_input->node_id) == 0 &&
-                candidate->node_share_input_array_index == entry->node_input->node_array_index)
+        if (program->links[i].share_input_node == program->slot_entry[entry_point_index])
         {
             for (j = 0; j < exec->shared_nodes_count; j++)
                 if (exec->shared_nodes[j].node_pipeline_index == i)
@@ -1456,9 +1463,9 @@ static bool d3d12_wg_node_id_equal(const D3D12_NODE_ID *id, const char *name, ui
             id->ArrayIndex == array_index;
 }
 
-/* Input renaming and input sharing must still match the original shader in the DDI path. */
+/* Input renaming must still match the original shader in the DDI path. */
 static HRESULT d3d12_wg_state_object_check_ddi_overrides(const struct vkd3d_shader_library_entry_point *entry,
-        const D3D12_NODE_ID *new_name, const D3D12_NODE_ID *share_input_of)
+        const D3D12_NODE_ID *new_name)
 {
     const struct vkd3d_shader_node_input_data *input = entry->node_input;
 
@@ -1469,14 +1476,36 @@ static HRESULT d3d12_wg_state_object_check_ddi_overrides(const struct vkd3d_shad
         return E_NOTIMPL;
     }
 
-    if (share_input_of && !d3d12_wg_node_id_equal(share_input_of, input->node_share_input_id,
-            input->node_share_input_array_index))
+    return S_OK;
+}
+
+static HRESULT d3d12_wg_apply_share_input_override(const struct d3d12_wg_state_object_data *data,
+        uint32_t self_index, struct d3d12_wg_node_link *link,
+        const D3D12_NODE_ID *share_input_of, bool ddi)
+{
+    uint32_t target;
+
+    if (!share_input_of)
     {
-        ERR("Node %s[%u] shares the input of %s[%u], which the shader does not declare.\n", input->node_id,
-                input->node_array_index, debugstr_w(share_input_of->Name), share_input_of->ArrayIndex);
-        return E_NOTIMPL;
+        /* DDI supplies the final sharing state for every node: NULL clears any shader declaration.
+         * Direct API leaves the shader declaration intact when pShareInputOf is NULL. */
+        if (ddi)
+            link->share_input_node = UINT32_MAX;
+        return S_OK;
     }
 
+    if (!share_input_of->Name || !*share_input_of->Name)
+    {
+        link->share_input_node = UINT32_MAX;
+        return S_OK;
+    }
+
+    target = d3d12_work_graph_find_node_by_id_wchar(data->entry_points, data->entry_points_count,
+            share_input_of->Name, share_input_of->ArrayIndex);
+    if (target == UINT32_MAX || target == self_index)
+        return E_INVALIDARG;
+
+    link->share_input_node = target;
     return S_OK;
 }
 
@@ -1587,19 +1616,20 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
                     return hr;
                 if (ddi)
                 {
-                    if (FAILED(hr = d3d12_wg_state_object_check_ddi_overrides(entry, override->pNewName,
-                            override->pShareInputOf)))
+                    if (FAILED(hr = d3d12_wg_state_object_check_ddi_overrides(entry, override->pNewName)))
                         return hr;
                 }
                 else
                 {
-                    if (override->pShareInputOf || override->pNewName)
-                        program->pool_ignored_overrides = true;
-                    if (override->pShareInputOf)
-                        FIXME("ShaderInputOf overrides not supported yet.\n");
                     if (override->pNewName)
+                    {
+                        program->pool_ignored_overrides = true;
                         FIXME("NameView overrides not supported yet.\n");
+                    }
                 }
+                if (FAILED(hr = d3d12_wg_apply_share_input_override(data, entry - data->entry_points, link,
+                        override->pShareInputOf, ddi)))
+                    return hr;
 
                 if (override->pDispatchGrid && override->pMaxDispatchGrid)
                     return E_INVALIDARG;
@@ -1673,19 +1703,20 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
                     return hr;
                 if (ddi)
                 {
-                    if (FAILED(hr = d3d12_wg_state_object_check_ddi_overrides(entry, override->pNewName,
-                            override->pShareInputOf)))
+                    if (FAILED(hr = d3d12_wg_state_object_check_ddi_overrides(entry, override->pNewName)))
                         return hr;
                 }
                 else
                 {
-                    if (override->pShareInputOf || override->pNewName)
-                        program->pool_ignored_overrides = true;
-                    if (override->pShareInputOf)
-                        FIXME("ShaderInputOf overrides not supported yet.\n");
                     if (override->pNewName)
+                    {
+                        program->pool_ignored_overrides = true;
                         FIXME("NameView overrides not supported yet.\n");
+                    }
                 }
+                if (FAILED(hr = d3d12_wg_apply_share_input_override(data, entry - data->entry_points, link,
+                        override->pShareInputOf, ddi)))
+                    return hr;
 
                 if (override->pProgramEntry)
                 {
@@ -1879,6 +1910,7 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
     const bool ddi = !!(program->flags & VKD3D_WORK_GRAPH_FLAG_DDI_ORDER_AMDGPU_WDDM);
     const struct d3d12_wg_output_range *range;
     bool *expanded = NULL, *listed = NULL;
+    unsigned int *share_counts = NULL;
     uint32_t node_index;
     bool *written = NULL;
     unsigned int entry;
@@ -1890,7 +1922,8 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
     expanded = vkd3d_calloc(max(count, 1), sizeof(*expanded));
     listed = vkd3d_calloc(max(count, 1), sizeof(*listed));
     written = vkd3d_calloc(max(count, 1), sizeof(*written));
-    if (!program->node_order || !program->node_in_graph || !expanded || !listed || !written)
+    share_counts = vkd3d_calloc(max(count, 1), sizeof(*share_counts));
+    if (!program->node_order || !program->node_in_graph || !expanded || !listed || !written || !share_counts)
     {
         hr = E_OUTOFMEMORY;
         goto out;
@@ -1974,6 +2007,14 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
                 node_index = range->base + k;
                 if (!program->node_in_graph[node_index])
                     continue;
+                if (program->links[node_index].share_input_node != UINT32_MAX)
+                {
+                    WARN("Node %s[%u] shares input and cannot be directly targeted by an output.\n",
+                            data->entry_points[node_index].node_input->node_id,
+                            data->entry_points[node_index].node_input->node_array_index);
+                    hr = E_INVALIDARG;
+                    goto out;
+                }
                 if (node_index == i)
                     recursive = true;
                 else
@@ -2001,17 +2042,89 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
     /* A node that shares the input of another node gets its records from the writers of that node. */
     for (i = 0; i < count; i++)
     {
-        node_input = data->entry_points[i].node_input;
-        if (!program->node_in_graph[i] || !node_input->node_share_input_id ||
-                *node_input->node_share_input_id == '\0')
+        const struct vkd3d_shader_node_input_data *owner_input;
+
+        if (!program->node_in_graph[i])
             continue;
 
-        node_index = d3d12_work_graph_find_node_by_id(data->entry_points, data->entry_points_count,
-                node_input->node_share_input_id, node_input->node_share_input_array_index);
+        node_index = program->links[i].share_input_node;
+        if (node_index == UINT32_MAX)
+            continue;
 
-        /* If we don't find the node, assume there is no sharing to care about anyway, so *shrug*. */
-        if (node_index != UINT32_MAX)
-            written[i] = written[node_index];
+        node_input = data->entry_points[i].node_input;
+        if (program->links[i].is_entry || listed[i])
+        {
+            WARN("Node %s[%u] shares input and cannot be a program entry point.\n",
+                    node_input->node_id, node_input->node_array_index);
+            hr = E_INVALIDARG;
+            goto out;
+        }
+
+        if (!program->node_in_graph[node_index])
+        {
+            WARN("Node %s[%u] shares input of a node not in the work graph.\n",
+                    node_input->node_id, node_input->node_array_index);
+            hr = E_INVALIDARG;
+            goto out;
+        }
+
+        if (node_index == i || program->links[node_index].share_input_node != UINT32_MAX)
+        {
+            WARN("Node %s[%u] cannot self-share or chain input sharing.\n",
+                    node_input->node_id, node_input->node_array_index);
+            hr = E_INVALIDARG;
+            goto out;
+        }
+
+        if (program->recursion_slot_base[node_index] != UINT32_MAX)
+        {
+            WARN("Node %s[%u] cannot share input of recursive node %s[%u].\n",
+                    node_input->node_id, node_input->node_array_index,
+                    data->entry_points[node_index].node_input->node_id,
+                    data->entry_points[node_index].node_input->node_array_index);
+            hr = E_INVALIDARG;
+            goto out;
+        }
+
+        if (written[node_index] && (listed[node_index] || program->links[node_index].is_entry))
+        {
+            WARN("Node %s[%u] cannot share input of node %s[%u] fed by both entry and upstream.\n",
+                    node_input->node_id, node_input->node_array_index,
+                    data->entry_points[node_index].node_input->node_id,
+                    data->entry_points[node_index].node_input->node_array_index);
+            hr = E_INVALIDARG;
+            goto out;
+        }
+
+        owner_input = data->entry_points[node_index].node_input;
+        if (node_input->node_track_rw_input_sharing || owner_input->node_track_rw_input_sharing)
+        {
+            WARN("Node %s[%u] cannot share RW-tracked input with %s[%u].\n",
+                    node_input->node_id, node_input->node_array_index,
+                    owner_input->node_id, owner_input->node_array_index);
+            hr = E_INVALIDARG;
+            goto out;
+        }
+
+        if (node_input->record_size && node_input->record_size != owner_input->record_size)
+        {
+            WARN("Node %s[%u] record size %u does not match shared owner %s[%u] record size %u.\n",
+                    node_input->node_id, node_input->node_array_index, node_input->record_size,
+                    owner_input->node_id, owner_input->node_array_index, owner_input->record_size);
+            hr = E_INVALIDARG;
+            goto out;
+        }
+
+        /* At most 256 nodes (1 owner + 255 readers) may share an input. */
+        if (++share_counts[node_index] >= 256)
+        {
+            WARN("More than 256 nodes share input of %s[%u].\n",
+                    owner_input->node_id, owner_input->node_array_index);
+            hr = E_INVALIDARG;
+            goto out;
+        }
+
+        written[i] = written[node_index];
     }
 
     /* amdgpu-wddm fork: a graph of the DDI has the entry points of pEntrypoints, in that order (the entry point
@@ -2085,6 +2198,7 @@ out:
     vkd3d_free(expanded);
     vkd3d_free(listed);
     vkd3d_free(written);
+    vkd3d_free(share_counts);
     return hr;
 }
 
@@ -4233,7 +4347,6 @@ static HRESULT d3d12_wg_state_object_compile_program(
         const struct vkd3d_shader_node_input_data *node_input = data->entry_points[program->slot_entry[i]].node_input;
         const struct d3d12_wg_node_broadcast *broadcast = &program->node_broadcast[program->slot_entry[i]];
         struct d3d12_wg_payload_expander_meta *meta;
-        uint32_t node_index;
 
         if (!node_input)
             continue;
@@ -4290,15 +4403,10 @@ static HRESULT d3d12_wg_state_object_compile_program(
         meta->group_compact_broadcast = broadcast->is_upper_bound &&
                 program->compact_broadcast_nodes_with_max_grid;
 
-        if (i < program->num_nodes && node_input->node_share_input_id && *node_input->node_share_input_id != '\0')
+        if (i < program->num_nodes && program->links[i].share_input_node != UINT32_MAX &&
+                program->node_in_graph[program->links[i].share_input_node])
         {
-            node_index = d3d12_work_graph_find_node_by_id(
-                    data->entry_points, data->entry_points_count,
-                    node_input->node_share_input_id, node_input->node_share_input_array_index);
-
-            /* If we don't find the node, assume there is no sharing to care about anyway, so *shrug*. */
-            if (node_index != UINT32_MAX)
-                program->share_mapping[i] = node_index;
+            program->share_mapping[i] = program->links[i].share_input_node;
         }
     }
 

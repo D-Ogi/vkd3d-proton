@@ -490,6 +490,7 @@ decl_test(test_workgraph_broadcast_grid_override);
 decl_test(test_workgraph_cross_group_sharing_counter);
 decl_test(test_workgraph_wave_size);
 decl_test(test_workgraph_shared_input_compaction);
+decl_test(test_workgraph_share_input_override);
 decl_test(test_workgraph_array_self_recursion);
 decl_test(test_workgraph_empty_cpu_input);
 decl_test(test_workgraph_cpu_input_extent);

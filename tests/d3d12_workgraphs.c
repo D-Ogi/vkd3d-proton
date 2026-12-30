@@ -8553,3 +8553,485 @@ void test_workgraph_shared_input_compaction(void)
     ID3D12StateObject_Release(pso);
     destroy_workgraph_test_context(&context);
 }
+
+void test_workgraph_share_input_override(void)
+{
+#include "shaders/workgraph/headers/share_input_override.h"
+#include "shaders/workgraph/headers/share_input_recursive.h"
+    static const D3D12_NODE_ID launch_id = { u"Launch", 0 };
+    static const D3D12_NODE_ID child_id = { u"Child", 0 };
+    static const D3D12_NODE_ID tap_id = { u"Tap", 0 };
+    static const D3D12_NODE_ID clear_share_id = { NULL, 0 };
+    static const BOOL yes = TRUE, no = FALSE;
+    D3D12_BROADCASTING_LAUNCH_OVERRIDES reader_ov, tap_ov;
+    D3D12_NODE prog_a_nodes[2];
+    D3D12_WORK_GRAPH_DESC wg_descs[2];
+    D3D12_STATE_SUBOBJECT subobjects[4];
+    D3D12_GLOBAL_ROOT_SIGNATURE grs_desc;
+    D3D12_DXIL_LIBRARY_DESC dxil_desc;
+    D3D12_STATE_OBJECT_DESC pso_desc;
+    ID3D12StateObjectProperties1 *props1 = NULL;
+    ID3D12WorkGraphProperties *wg_props = NULL;
+    struct test_context_workgraph context;
+    ID3D12StateObject *pso = NULL;
+    HRESULT hr;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    memset(&reader_ov, 0, sizeof(reader_ov));
+    memset(&tap_ov, 0, sizeof(tap_ov));
+    memset(prog_a_nodes, 0, sizeof(prog_a_nodes));
+    memset(wg_descs, 0, sizeof(wg_descs));
+    memset(subobjects, 0, sizeof(subobjects));
+    memset(&dxil_desc, 0, sizeof(dxil_desc));
+    memset(&pso_desc, 0, sizeof(pso_desc));
+
+    dxil_desc.DXILLibrary = share_input_override_dxil;
+    grs_desc.pGlobalRootSignature = context.default_root_uav_rs;
+
+    /* Program A: disable HLSL sharing on Tap (make it an entry), and enable sharing on Reader -> Child. */
+    reader_ov.pProgramEntry = &no;
+    reader_ov.pShareInputOf = &child_id;
+    prog_a_nodes[0].NodeType = D3D12_NODE_TYPE_SHADER;
+    prog_a_nodes[0].Shader.Shader = u"Reader";
+    prog_a_nodes[0].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+    prog_a_nodes[0].Shader.pBroadcastingLaunchOverrides = &reader_ov;
+
+    tap_ov.pProgramEntry = &yes;
+    tap_ov.pShareInputOf = &clear_share_id;
+    prog_a_nodes[1].NodeType = D3D12_NODE_TYPE_SHADER;
+    prog_a_nodes[1].Shader.Shader = u"Tap";
+    prog_a_nodes[1].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+    prog_a_nodes[1].Shader.pBroadcastingLaunchOverrides = &tap_ov;
+
+    wg_descs[0].ProgramName = u"ShareOverrideA";
+    wg_descs[0].Flags = D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES;
+    wg_descs[0].NumExplicitlyDefinedNodes = ARRAY_SIZE(prog_a_nodes);
+    wg_descs[0].pExplicitlyDefinedNodes = prog_a_nodes;
+
+    /* Program B: unchanged HLSL sharing (Tap shares Child, Reader does not). */
+    wg_descs[1].ProgramName = u"ShareDefaultB";
+    wg_descs[1].Flags = D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES;
+
+    subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subobjects[0].pDesc = &dxil_desc;
+    subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subobjects[1].pDesc = &grs_desc;
+    subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+    subobjects[2].pDesc = &wg_descs[0];
+    subobjects[3].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+    subobjects[3].pDesc = &wg_descs[1];
+
+    pso_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+    pso_desc.NumSubobjects = ARRAY_SIZE(subobjects);
+    pso_desc.pSubobjects = subobjects;
+
+    hr = ID3D12Device5_CreateStateObject(context.device, &pso_desc, &IID_ID3D12StateObject, (void **)&pso);
+    ok(hr == S_OK && pso, "Failed to create state object, hr %#x.\n", (int)hr);
+    if (FAILED(hr) || !pso)
+        goto done;
+
+    hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12StateObjectProperties1, (void **)&props1);
+    ok(hr == S_OK, "Failed to query ID3D12StateObjectProperties1, hr %#x.\n", (int)hr);
+    hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12WorkGraphProperties, (void **)&wg_props);
+    ok(hr == S_OK, "Failed to query ID3D12WorkGraphProperties, hr %#x.\n", (int)hr);
+    if (!props1 || !wg_props)
+        goto done;
+
+    /* Program A: dispatch Launch -> Child=42, Reader=42, Tap=0; then dispatch Tap directly -> Tap=99. */
+    {
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12Resource *backing, *output;
+        UINT wg_idx, launch_entry, tap_entry;
+        uint32_t tap_record = 99, values[4];
+
+        ident = ID3D12StateObjectProperties1_GetProgramIdentifier(props1, u"ShareOverrideA");
+        wg_idx = ID3D12WorkGraphProperties_GetWorkGraphIndex(wg_props, u"ShareOverrideA");
+        ID3D12WorkGraphProperties_GetWorkGraphMemoryRequirements(wg_props, wg_idx, &wg_reqs);
+        launch_entry = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, wg_idx, launch_id);
+        tap_entry = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, wg_idx, tap_id);
+        ok(launch_entry != UINT_MAX && tap_entry != UINT_MAX,
+                "Program A missing Launch (%u) or Tap (%u) entry.\n", launch_entry, tap_entry);
+
+        backing = workgraph_create_backing_memory(&context, &wg_reqs);
+
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = launch_entry;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                wg_reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+        ID3D12Resource_Release(output);
+        ok(values[0] == 42 && values[1] == 42 && values[2] == 0,
+                "Program A Launch: got Child=%u Reader=%u Tap=%u, expected 42/42/0.\n",
+                values[0], values[1], values[2]);
+
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = tap_entry;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+        dispatch_desc.NodeCPUInput.pRecords = &tap_record;
+        dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(tap_record);
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                wg_reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+        ID3D12Resource_Release(output);
+        ok(values[0] == 0 && values[1] == 0 && values[2] == 99,
+                "Program A Tap entry: got Child=%u Reader=%u Tap=%u, expected 0/0/99.\n",
+                values[0], values[1], values[2]);
+
+        if (backing)
+            ID3D12Resource_Release(backing);
+    }
+
+    /* Program B: dispatch Launch -> Child=42, Reader=0, Tap=42. */
+    {
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12Resource *backing, *output;
+        UINT wg_idx, launch_entry;
+        uint32_t values[4];
+
+        ident = ID3D12StateObjectProperties1_GetProgramIdentifier(props1, u"ShareDefaultB");
+        wg_idx = ID3D12WorkGraphProperties_GetWorkGraphIndex(wg_props, u"ShareDefaultB");
+        ID3D12WorkGraphProperties_GetWorkGraphMemoryRequirements(wg_props, wg_idx, &wg_reqs);
+        launch_entry = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, wg_idx, launch_id);
+        ok(launch_entry != UINT_MAX, "Program B missing Launch entry.\n");
+
+        backing = workgraph_create_backing_memory(&context, &wg_reqs);
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = launch_entry;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                wg_reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+        ID3D12Resource_Release(output);
+        if (backing)
+            ID3D12Resource_Release(backing);
+
+        ok(values[0] == 42 && values[1] == 0 && values[2] == 42,
+                "Program B Launch: got Child=%u Reader=%u Tap=%u, expected 42/0/42.\n",
+                values[0], values[1], values[2]);
+    }
+
+    /* Negative validation: shared-input node cannot be a program entry point. */
+    {
+        D3D12_BROADCASTING_LAUNCH_OVERRIDES bad_ov;
+        D3D12_STATE_SUBOBJECT bad_subobjects[3];
+        D3D12_WORK_GRAPH_DESC bad_wg;
+        D3D12_STATE_OBJECT_DESC bad_desc;
+        D3D12_NODE bad_node;
+        ID3D12StateObject *bad_pso = NULL;
+
+        memset(&bad_ov, 0, sizeof(bad_ov));
+        memset(bad_subobjects, 0, sizeof(bad_subobjects));
+        memset(&bad_wg, 0, sizeof(bad_wg));
+        memset(&bad_desc, 0, sizeof(bad_desc));
+        memset(&bad_node, 0, sizeof(bad_node));
+
+        bad_ov.pProgramEntry = &yes;
+        bad_ov.pShareInputOf = &child_id;
+        bad_node.NodeType = D3D12_NODE_TYPE_SHADER;
+        bad_node.Shader.Shader = u"Reader";
+        bad_node.Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+        bad_node.Shader.pBroadcastingLaunchOverrides = &bad_ov;
+
+        bad_wg.ProgramName = u"ShareBadEntry";
+        bad_wg.Flags = D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES;
+        bad_wg.NumExplicitlyDefinedNodes = 1;
+        bad_wg.pExplicitlyDefinedNodes = &bad_node;
+
+        bad_subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        bad_subobjects[0].pDesc = &dxil_desc;
+        bad_subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        bad_subobjects[1].pDesc = &grs_desc;
+        bad_subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+        bad_subobjects[2].pDesc = &bad_wg;
+
+        bad_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+        bad_desc.NumSubobjects = ARRAY_SIZE(bad_subobjects);
+        bad_desc.pSubobjects = bad_subobjects;
+
+        hr = ID3D12Device5_CreateStateObject(context.device, &bad_desc,
+                &IID_ID3D12StateObject, (void **)&bad_pso);
+        ok(hr == E_INVALIDARG, "ShareInput + pProgramEntry=TRUE: got hr %#x, expected E_INVALIDARG.\n", (int)hr);
+        if (bad_pso)
+            ID3D12StateObject_Release(bad_pso);
+    }
+
+    /* Negative validation: shared-input node cannot be directly targeted by another node's output. */
+    {
+        static const D3D12_NODE_ID reader_id = { u"Reader", 0 };
+        D3D12_BROADCASTING_LAUNCH_OVERRIDES child_ov, clear_tap_ov, entry_reader_ov;
+        D3D12_STATE_SUBOBJECT bad_subobjects[3];
+        D3D12_WORK_GRAPH_DESC bad_wg;
+        D3D12_STATE_OBJECT_DESC bad_desc;
+        D3D12_NODE bad_nodes[3];
+        ID3D12StateObject *bad_pso = NULL;
+
+        memset(&child_ov, 0, sizeof(child_ov));
+        memset(&clear_tap_ov, 0, sizeof(clear_tap_ov));
+        memset(&entry_reader_ov, 0, sizeof(entry_reader_ov));
+        memset(bad_subobjects, 0, sizeof(bad_subobjects));
+        memset(&bad_wg, 0, sizeof(bad_wg));
+        memset(&bad_desc, 0, sizeof(bad_desc));
+        memset(bad_nodes, 0, sizeof(bad_nodes));
+
+        /* Launch outputs directly to Child, while Child overrides pShareInputOf = Reader. */
+        child_ov.pShareInputOf = &reader_id;
+        bad_nodes[0].NodeType = D3D12_NODE_TYPE_SHADER;
+        bad_nodes[0].Shader.Shader = u"Child";
+        bad_nodes[0].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+        bad_nodes[0].Shader.pBroadcastingLaunchOverrides = &child_ov;
+
+        entry_reader_ov.pProgramEntry = &yes;
+        bad_nodes[1].NodeType = D3D12_NODE_TYPE_SHADER;
+        bad_nodes[1].Shader.Shader = u"Reader";
+        bad_nodes[1].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+        bad_nodes[1].Shader.pBroadcastingLaunchOverrides = &entry_reader_ov;
+
+        clear_tap_ov.pProgramEntry = &yes;
+        clear_tap_ov.pShareInputOf = &clear_share_id;
+        bad_nodes[2].NodeType = D3D12_NODE_TYPE_SHADER;
+        bad_nodes[2].Shader.Shader = u"Tap";
+        bad_nodes[2].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+        bad_nodes[2].Shader.pBroadcastingLaunchOverrides = &clear_tap_ov;
+
+        bad_wg.ProgramName = u"ShareBadDirectTarget";
+        bad_wg.Flags = D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES;
+        bad_wg.NumExplicitlyDefinedNodes = ARRAY_SIZE(bad_nodes);
+        bad_wg.pExplicitlyDefinedNodes = bad_nodes;
+
+        bad_subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        bad_subobjects[0].pDesc = &dxil_desc;
+        bad_subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        bad_subobjects[1].pDesc = &grs_desc;
+        bad_subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+        bad_subobjects[2].pDesc = &bad_wg;
+
+        bad_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+        bad_desc.NumSubobjects = ARRAY_SIZE(bad_subobjects);
+        bad_desc.pSubobjects = bad_subobjects;
+
+        hr = ID3D12Device5_CreateStateObject(context.device, &bad_desc,
+                &IID_ID3D12StateObject, (void **)&bad_pso);
+        ok(hr == E_INVALIDARG, "ShareInput + direct output target: got hr %#x, expected E_INVALIDARG.\n", (int)hr);
+        if (bad_pso)
+            ID3D12StateObject_Release(bad_pso);
+    }
+
+    /* Negative validation: cannot share input of a recursive owner node. */
+    {
+        static const D3D12_NODE_ID rec_owner_id = { u"RecOwner", 0 };
+        D3D12_DXIL_LIBRARY_DESC rec_dxil_desc;
+        D3D12_STATE_SUBOBJECT bad_subobjects[3];
+        D3D12_WORK_GRAPH_DESC bad_wg;
+        D3D12_STATE_OBJECT_DESC bad_desc;
+        D3D12_NODE bad_nodes[2];
+        ID3D12StateObject *bad_pso = NULL;
+
+        memset(&rec_dxil_desc, 0, sizeof(rec_dxil_desc));
+        memset(bad_subobjects, 0, sizeof(bad_subobjects));
+        memset(&bad_wg, 0, sizeof(bad_wg));
+        memset(&bad_desc, 0, sizeof(bad_desc));
+        memset(bad_nodes, 0, sizeof(bad_nodes));
+
+        rec_dxil_desc.DXILLibrary = share_input_recursive_dxil;
+
+        bad_nodes[0].NodeType = D3D12_NODE_TYPE_SHADER;
+        bad_nodes[0].Shader.Shader = u"RecOwner";
+        bad_nodes[0].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_NONE;
+        bad_nodes[1].NodeType = D3D12_NODE_TYPE_SHADER;
+        bad_nodes[1].Shader.Shader = u"RecReader";
+        bad_nodes[1].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_NONE;
+
+        bad_wg.ProgramName = u"ShareBadRecursiveOwner";
+        bad_wg.Flags = D3D12_WORK_GRAPH_FLAG_NONE;
+        bad_wg.NumEntrypoints = 1;
+        bad_wg.pEntrypoints = &rec_owner_id;
+        bad_wg.NumExplicitlyDefinedNodes = ARRAY_SIZE(bad_nodes);
+        bad_wg.pExplicitlyDefinedNodes = bad_nodes;
+
+        bad_subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        bad_subobjects[0].pDesc = &rec_dxil_desc;
+        bad_subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        bad_subobjects[1].pDesc = &grs_desc;
+        bad_subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+        bad_subobjects[2].pDesc = &bad_wg;
+
+        bad_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+        bad_desc.NumSubobjects = ARRAY_SIZE(bad_subobjects);
+        bad_desc.pSubobjects = bad_subobjects;
+
+        hr = ID3D12Device5_CreateStateObject(context.device, &bad_desc,
+                &IID_ID3D12StateObject, (void **)&bad_pso);
+        ok(hr == E_INVALIDARG, "ShareInput of recursive owner: got hr %#x, expected E_INVALIDARG.\n", (int)hr);
+        if (bad_pso)
+            ID3D12StateObject_Release(bad_pso);
+    }
+
+    /* Negative validation: shared owner cannot receive input from both graph entry and upstream writer. */
+    {
+        D3D12_BROADCASTING_LAUNCH_OVERRIDES child_entry_ov;
+        D3D12_STATE_SUBOBJECT bad_subobjects[3];
+        D3D12_WORK_GRAPH_DESC bad_wg;
+        D3D12_STATE_OBJECT_DESC bad_desc;
+        D3D12_NODE bad_node;
+        ID3D12StateObject *bad_pso = NULL;
+
+        memset(&child_entry_ov, 0, sizeof(child_entry_ov));
+        memset(bad_subobjects, 0, sizeof(bad_subobjects));
+        memset(&bad_wg, 0, sizeof(bad_wg));
+        memset(&bad_desc, 0, sizeof(bad_desc));
+        memset(&bad_node, 0, sizeof(bad_node));
+
+        /* Launch writes to Child, Child is also a graph entry, and Tap shares Child. */
+        child_entry_ov.pProgramEntry = &yes;
+        bad_node.NodeType = D3D12_NODE_TYPE_SHADER;
+        bad_node.Shader.Shader = u"Child";
+        bad_node.Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+        bad_node.Shader.pBroadcastingLaunchOverrides = &child_entry_ov;
+
+        bad_wg.ProgramName = u"ShareBadDualFedOwner";
+        bad_wg.Flags = D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES;
+        bad_wg.NumExplicitlyDefinedNodes = 1;
+        bad_wg.pExplicitlyDefinedNodes = &bad_node;
+
+        bad_subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        bad_subobjects[0].pDesc = &dxil_desc;
+        bad_subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        bad_subobjects[1].pDesc = &grs_desc;
+        bad_subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+        bad_subobjects[2].pDesc = &bad_wg;
+
+        bad_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+        bad_desc.NumSubobjects = ARRAY_SIZE(bad_subobjects);
+        bad_desc.pSubobjects = bad_subobjects;
+
+        hr = ID3D12Device5_CreateStateObject(context.device, &bad_desc,
+                &IID_ID3D12StateObject, (void **)&bad_pso);
+        ok(hr == E_INVALIDARG, "ShareInput of entry+upstream owner: got hr %#x, expected E_INVALIDARG.\n", (int)hr);
+        if (bad_pso)
+            ID3D12StateObject_Release(bad_pso);
+    }
+
+    /* Negative validation: cannot chain input sharing (Reader -> Tap -> Child). */
+    {
+        D3D12_BROADCASTING_LAUNCH_OVERRIDES chain_ov;
+        D3D12_STATE_SUBOBJECT bad_subobjects[3];
+        D3D12_WORK_GRAPH_DESC bad_wg;
+        D3D12_STATE_OBJECT_DESC bad_desc;
+        D3D12_NODE bad_node;
+        ID3D12StateObject *bad_pso = NULL;
+
+        memset(&chain_ov, 0, sizeof(chain_ov));
+        memset(bad_subobjects, 0, sizeof(bad_subobjects));
+        memset(&bad_wg, 0, sizeof(bad_wg));
+        memset(&bad_desc, 0, sizeof(bad_desc));
+        memset(&bad_node, 0, sizeof(bad_node));
+
+        chain_ov.pShareInputOf = &tap_id;
+        bad_node.NodeType = D3D12_NODE_TYPE_SHADER;
+        bad_node.Shader.Shader = u"Reader";
+        bad_node.Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+        bad_node.Shader.pBroadcastingLaunchOverrides = &chain_ov;
+
+        bad_wg.ProgramName = u"ShareBadChain";
+        bad_wg.Flags = D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES;
+        bad_wg.NumExplicitlyDefinedNodes = 1;
+        bad_wg.pExplicitlyDefinedNodes = &bad_node;
+
+        bad_subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        bad_subobjects[0].pDesc = &dxil_desc;
+        bad_subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        bad_subobjects[1].pDesc = &grs_desc;
+        bad_subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+        bad_subobjects[2].pDesc = &bad_wg;
+
+        bad_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+        bad_desc.NumSubobjects = ARRAY_SIZE(bad_subobjects);
+        bad_desc.pSubobjects = bad_subobjects;
+
+        hr = ID3D12Device5_CreateStateObject(context.device, &bad_desc,
+                &IID_ID3D12StateObject, (void **)&bad_pso);
+        ok(hr == E_INVALIDARG, "ShareInput chain: got hr %#x, expected E_INVALIDARG.\n", (int)hr);
+        if (bad_pso)
+            ID3D12StateObject_Release(bad_pso);
+    }
+
+    /* Negative validation: non-empty shared reader must match owner record size. */
+    {
+        static const D3D12_NODE_ID plain_owner_id = { u"PlainOwner", 0 };
+        D3D12_BROADCASTING_LAUNCH_OVERRIDES owner_ov, wide_ov;
+        D3D12_DXIL_LIBRARY_DESC rec_dxil_desc;
+        D3D12_STATE_SUBOBJECT bad_subobjects[3];
+        D3D12_WORK_GRAPH_DESC bad_wg;
+        D3D12_STATE_OBJECT_DESC bad_desc;
+        D3D12_NODE bad_nodes[2];
+        ID3D12StateObject *bad_pso = NULL;
+
+        memset(&owner_ov, 0, sizeof(owner_ov));
+        memset(&wide_ov, 0, sizeof(wide_ov));
+        memset(&rec_dxil_desc, 0, sizeof(rec_dxil_desc));
+        memset(bad_subobjects, 0, sizeof(bad_subobjects));
+        memset(&bad_wg, 0, sizeof(bad_wg));
+        memset(&bad_desc, 0, sizeof(bad_desc));
+        memset(bad_nodes, 0, sizeof(bad_nodes));
+
+        rec_dxil_desc.DXILLibrary = share_input_recursive_dxil;
+
+        owner_ov.pProgramEntry = &yes;
+        bad_nodes[0].NodeType = D3D12_NODE_TYPE_SHADER;
+        bad_nodes[0].Shader.Shader = u"PlainOwner";
+        bad_nodes[0].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+        bad_nodes[0].Shader.pBroadcastingLaunchOverrides = &owner_ov;
+
+        wide_ov.pShareInputOf = &plain_owner_id;
+        bad_nodes[1].NodeType = D3D12_NODE_TYPE_SHADER;
+        bad_nodes[1].Shader.Shader = u"WideReader";
+        bad_nodes[1].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+        bad_nodes[1].Shader.pBroadcastingLaunchOverrides = &wide_ov;
+
+        bad_wg.ProgramName = u"ShareBadRecordSize";
+        bad_wg.Flags = D3D12_WORK_GRAPH_FLAG_NONE;
+        bad_wg.NumEntrypoints = 1;
+        bad_wg.pEntrypoints = &plain_owner_id;
+        bad_wg.NumExplicitlyDefinedNodes = ARRAY_SIZE(bad_nodes);
+        bad_wg.pExplicitlyDefinedNodes = bad_nodes;
+
+        bad_subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        bad_subobjects[0].pDesc = &rec_dxil_desc;
+        bad_subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+        bad_subobjects[1].pDesc = &grs_desc;
+        bad_subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+        bad_subobjects[2].pDesc = &bad_wg;
+
+        bad_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+        bad_desc.NumSubobjects = ARRAY_SIZE(bad_subobjects);
+        bad_desc.pSubobjects = bad_subobjects;
+
+        hr = ID3D12Device5_CreateStateObject(context.device, &bad_desc,
+                &IID_ID3D12StateObject, (void **)&bad_pso);
+        ok(hr == E_INVALIDARG, "ShareInput record size mismatch: got hr %#x, expected E_INVALIDARG.\n", (int)hr);
+        if (bad_pso)
+            ID3D12StateObject_Release(bad_pso);
+    }
+
+done:
+    if (wg_props)
+        ID3D12WorkGraphProperties_Release(wg_props);
+    if (props1)
+        ID3D12StateObjectProperties1_Release(props1);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
