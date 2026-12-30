@@ -8976,6 +8976,267 @@ done:
     destroy_workgraph_test_context(&context);
 }
 
+static void test_workgraph_program_export_isolation_variant(bool ddi)
+{
+#include "shaders/workgraph/headers/broadcast_grid_override.h"
+#include "shaders/workgraph/headers/program_export_isolation_a.h"
+#include "shaders/workgraph/headers/program_export_isolation_b.h"
+    static const WCHAR *program_names[] = { u"ExportIsolationA", u"ExportIsolationB" };
+    static const WCHAR *export_names[] = { u"LaunchA", u"LaunchB" };
+    static const D3D12_NODE_ID launch_id = { u"Launch", 0 };
+    static const UINT grids[][3] = { { 2, 1, 1 }, { 7, 1, 1 } };
+    static const unsigned int order[] = { 0, 1, 0 };
+    D3D12_BROADCASTING_LAUNCH_OVERRIDES overrides[2];
+    D3D12_DXIL_LIBRARY_DESC libraries[4];
+    D3D12_EXPORT_DESC exports[4];
+    D3D12_NODE nodes[2];
+    D3D12_WORK_GRAPH_DESC graphs[2];
+    D3D12_STATE_SUBOBJECT subobjects[7];
+    D3D12_GLOBAL_ROOT_SIGNATURE grs_desc;
+    D3D12_STATE_OBJECT_DESC pso_desc;
+    ID3D12StateObjectProperties1 *props1 = NULL;
+    ID3D12WorkGraphProperties *wg_props = NULL;
+    struct test_context_workgraph context;
+    ID3D12StateObject *pso = NULL;
+    unsigned int i;
+    HRESULT hr;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+    if (ddi && !workgraph_is_vkd3d_proton(context.device))
+    {
+        skip("The DDI graph flag is a flag of vkd3d-proton.\n");
+        destroy_workgraph_test_context(&context);
+        return;
+    }
+
+    memset(overrides, 0, sizeof(overrides));
+    memset(libraries, 0, sizeof(libraries));
+    memset(exports, 0, sizeof(exports));
+    memset(nodes, 0, sizeof(nodes));
+    memset(graphs, 0, sizeof(graphs));
+    memset(subobjects, 0, sizeof(subobjects));
+    memset(&pso_desc, 0, sizeof(pso_desc));
+    grs_desc.pGlobalRootSignature = context.default_root_uav_rs;
+
+    for (i = 0; i < ARRAY_SIZE(libraries); i++)
+    {
+        /* LaunchA/B share one NodeID. UnusedA/B share a different NodeID,
+         * but neither unused export belongs to either public graph. */
+        exports[i].Name = i < 2 ? export_names[i] : (i == 2 ? u"UnusedA" : u"UnusedB");
+        exports[i].ExportToRename = i < 2 ? u"Launch" : u"LaunchDyn";
+        libraries[i].DXILLibrary = i == 0 ? program_export_isolation_a_dxil :
+                i == 1 ? program_export_isolation_b_dxil : broadcast_grid_override_dxil;
+        libraries[i].NumExports = 1;
+        libraries[i].pExports = &exports[i];
+        subobjects[i].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+        subobjects[i].pDesc = &libraries[i];
+
+        if (i >= ARRAY_SIZE(graphs))
+            continue;
+
+        overrides[i].pDispatchGrid = grids[i];
+        nodes[i].NodeType = D3D12_NODE_TYPE_SHADER;
+        nodes[i].Shader.Shader = export_names[i];
+        nodes[i].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+        nodes[i].Shader.pBroadcastingLaunchOverrides = &overrides[i];
+        graphs[i].ProgramName = program_names[i];
+        graphs[i].Flags = ddi ? (D3D12_WORK_GRAPH_FLAGS)0x80000000u : D3D12_WORK_GRAPH_FLAG_NONE;
+        graphs[i].NumEntrypoints = 1;
+        graphs[i].pEntrypoints = &launch_id;
+        graphs[i].NumExplicitlyDefinedNodes = 1;
+        graphs[i].pExplicitlyDefinedNodes = &nodes[i];
+        subobjects[5 + i].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+        subobjects[5 + i].pDesc = &graphs[i];
+    }
+
+    subobjects[4].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subobjects[4].pDesc = &grs_desc;
+    pso_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+    pso_desc.NumSubobjects = ARRAY_SIZE(subobjects);
+    pso_desc.pSubobjects = subobjects;
+
+    hr = ID3D12Device5_CreateStateObject(context.device, &pso_desc,
+            &IID_ID3D12StateObject, (void **)&pso);
+    ok(hr == S_OK && pso, "Failed to create two isolated graphs, hr %#x.\n", (int)hr);
+    if (FAILED(hr) || !pso)
+        goto done;
+
+    hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12StateObjectProperties1, (void **)&props1);
+    ok(hr == S_OK && props1, "Failed to query state object properties, hr %#x.\n", (int)hr);
+    hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12WorkGraphProperties, (void **)&wg_props);
+    ok(hr == S_OK && wg_props, "Failed to query work graph properties, hr %#x.\n", (int)hr);
+    if (!props1 || !wg_props)
+        goto done;
+
+    ok(ID3D12WorkGraphProperties_GetNumWorkGraphs(wg_props) == 2,
+            "Expected two work graphs.\n");
+    for (i = 0; i < ARRAY_SIZE(order); i++)
+    {
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        D3D12_NODE_ID entry_id;
+        ID3D12Resource *backing, *output;
+        uint32_t values[3];
+        UINT graph_index, entry_index;
+        unsigned int graph = order[i];
+
+        vkd3d_test_set_context("%s graph %u, dispatch %u", ddi ? "DDI" : "public", graph, i);
+        graph_index = ID3D12WorkGraphProperties_GetWorkGraphIndex(wg_props, program_names[graph]);
+        ok(graph_index != UINT_MAX, "Missing graph %u.\n", graph);
+        if (graph_index == UINT_MAX)
+            continue;
+        ok(ID3D12WorkGraphProperties_GetNumNodes(wg_props, graph_index) == 1,
+                "Graph %u must contain only its selected export.\n", graph);
+        ok(ID3D12WorkGraphProperties_GetNumEntrypoints(wg_props, graph_index) == 1,
+                "Graph %u must contain one entry point.\n", graph);
+        entry_id = ID3D12WorkGraphProperties_GetEntrypointID(wg_props, graph_index, 0);
+        ok(export_strequal(entry_id.Name, launch_id.Name) && entry_id.ArrayIndex == 0,
+                "Graph %u has the wrong entry point.\n", graph);
+        entry_index = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, graph_index, launch_id);
+        ok(entry_index != UINT_MAX, "Missing Launch in graph %u.\n", graph);
+        if (entry_index == UINT_MAX)
+            continue;
+
+        ident = ID3D12StateObjectProperties1_GetProgramIdentifier(props1, program_names[graph]);
+        ID3D12WorkGraphProperties_GetWorkGraphMemoryRequirements(wg_props, graph_index, &reqs);
+        backing = workgraph_create_backing_memory(&context, &reqs);
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = entry_index;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+        ok(values[0] == grids[graph][0] && values[1] == (1u << grids[graph][0]) - 1,
+                "Graph %u wrote count %u and mask %#x.\n", graph, values[0], values[1]);
+        ok(values[2] == grids[graph][0] * (graph + 1),
+                "Graph %u used the wrong source shader (marker %u).\n", graph, values[2]);
+        ID3D12Resource_Release(output);
+        if (backing)
+            ID3D12Resource_Release(backing);
+    }
+    vkd3d_test_set_context(NULL);
+
+done:
+    if (wg_props)
+        ID3D12WorkGraphProperties_Release(wg_props);
+    if (props1)
+        ID3D12StateObjectProperties1_Release(props1);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
+
+static void test_workgraph_program_export_implicit(bool include_all)
+{
+#include "shaders/workgraph/headers/program_export_rank.h"
+    static const WCHAR *names[] = { u"Zeta", u"Alpha" };
+    static const D3D12_NODE_ID launch_id = { u"Launch", 0 };
+    D3D12_DXIL_LIBRARY_DESC library;
+    D3D12_EXPORT_DESC exports[2];
+    D3D12_STATE_SUBOBJECT subobjects[3];
+    D3D12_GLOBAL_ROOT_SIGNATURE grs_desc;
+    D3D12_WORK_GRAPH_DESC graph;
+    D3D12_STATE_OBJECT_DESC desc;
+    ID3D12WorkGraphProperties *props = NULL;
+    ID3D12StateObjectProperties1 *props1 = NULL;
+    struct test_context_workgraph context;
+    ID3D12StateObject *pso = NULL;
+    unsigned int i;
+    HRESULT hr;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    memset(&library, 0, sizeof(library));
+    memset(exports, 0, sizeof(exports));
+    memset(subobjects, 0, sizeof(subobjects));
+    memset(&graph, 0, sizeof(graph));
+    memset(&desc, 0, sizeof(desc));
+    for (i = 0; i < ARRAY_SIZE(exports); i++)
+        exports[i].Name = names[i];
+    library.DXILLibrary = program_export_rank_dxil;
+    library.NumExports = ARRAY_SIZE(exports);
+    library.pExports = exports;
+    subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subobjects[0].pDesc = &library;
+    grs_desc.pGlobalRootSignature = context.default_root_uav_rs;
+    subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subobjects[1].pDesc = &grs_desc;
+    graph.ProgramName = include_all ? u"ExportIncludeAll" : u"ExportEntrypoint";
+    graph.Flags = include_all ? D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES :
+            D3D12_WORK_GRAPH_FLAG_NONE;
+    graph.NumEntrypoints = include_all ? 0 : 1;
+    graph.pEntrypoints = include_all ? NULL : &launch_id;
+    subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+    subobjects[2].pDesc = &graph;
+    desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+    desc.NumSubobjects = ARRAY_SIZE(subobjects);
+    desc.pSubobjects = subobjects;
+
+    hr = ID3D12Device5_CreateStateObject(context.device, &desc,
+            &IID_ID3D12StateObject, (void **)&pso);
+    ok(hr == S_OK && pso, "%s with duplicate NodeID failed, hr %#x.\n",
+            include_all ? "INCLUDE_ALL" : "pEntrypoints", (int)hr);
+    if (pso)
+    {
+        hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12WorkGraphProperties, (void **)&props);
+        ok(hr == S_OK && props, "Failed to query work graph properties, hr %#x.\n", (int)hr);
+        hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12StateObjectProperties1, (void **)&props1);
+        ok(hr == S_OK && props1, "Failed to query state object properties, hr %#x.\n", (int)hr);
+        if (props)
+        {
+            ok(ID3D12WorkGraphProperties_GetNumNodes(props, 0) == 1,
+                    "%s must add one shader per NodeID.\n", include_all ? "INCLUDE_ALL" : "pEntrypoints");
+            ok(ID3D12WorkGraphProperties_GetNumEntrypoints(props, 0) == 1,
+                    "%s must keep one program entry.\n", include_all ? "INCLUDE_ALL" : "pEntrypoints");
+        }
+        if (props && props1)
+        {
+            D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+            D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+            D3D12_PROGRAM_IDENTIFIER ident;
+            ID3D12Resource *backing, *output;
+            uint32_t value;
+
+            ident = ID3D12StateObjectProperties1_GetProgramIdentifier(props1, graph.ProgramName);
+            ID3D12WorkGraphProperties_GetWorkGraphMemoryRequirements(props, 0, &reqs);
+            backing = workgraph_create_backing_memory(&context, &reqs);
+            output = workgraph_create_zeroed_output(&context, sizeof(value));
+            memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+            dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+            dispatch_desc.NodeCPUInput.NumRecords = 1;
+            workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                    reqs.MinSizeInBytes, output, &dispatch_desc);
+            workgraph_read_output(&context, output, &value, 1);
+            ok(value == 1, "%s selected the later DXIL export (result %u).\n",
+                    include_all ? "INCLUDE_ALL" : "pEntrypoints", value);
+            ID3D12Resource_Release(output);
+            if (backing)
+                ID3D12Resource_Release(backing);
+        }
+        if (props1)
+            ID3D12StateObjectProperties1_Release(props1);
+        if (props)
+        {
+            ID3D12WorkGraphProperties_Release(props);
+        }
+        ID3D12StateObject_Release(pso);
+    }
+    destroy_workgraph_test_context(&context);
+}
+
+void test_workgraph_program_export_isolation(void)
+{
+    test_workgraph_program_export_isolation_variant(false);
+    test_workgraph_program_export_isolation_variant(true);
+    test_workgraph_program_export_implicit(false);
+    test_workgraph_program_export_implicit(true);
+}
+
 void test_workgraph_cross_group_sharing_counter(void)
 {
     static const struct

@@ -487,6 +487,7 @@ decl_test(test_workgraph_node_order);
 decl_test(test_workgraph_ddi_order);
 decl_test(test_workgraph_output_validity);
 decl_test(test_workgraph_broadcast_grid_override);
+decl_test(test_workgraph_program_export_isolation);
 decl_test(test_workgraph_cross_group_sharing_counter);
 decl_test(test_workgraph_wave_size);
 decl_test(test_workgraph_shared_input_compaction);
