@@ -10768,7 +10768,7 @@ struct workgraph_v1_sched_header_rb
 
 static bool workgraph_v1_read_sched_header(struct test_context_workgraph *context,
         ID3D12Resource *backing, unsigned int num_pipelines,
-        struct workgraph_v1_sched_header_rb *out_hdr)
+        struct workgraph_v1_sched_header_rb *out_hdr, const char *tag, unsigned int case_index)
 {
     UINT64 counters_size = (2ull + num_pipelines) * 4ull;
     UINT64 empty_off = (counters_size + 63ull) & ~63ull;
@@ -10777,11 +10777,14 @@ static bool workgraph_v1_read_sched_header(struct test_context_workgraph *contex
     ID3D12CommandList *cmd_list = (ID3D12CommandList *)context->context.list;
     ID3D12Resource *rb_buf;
     D3D12_RANGE range;
+    const char *v1 = getenv("VKD3D_TEST_WORKGRAPH_V1");
+    bool required = v1 && !strcmp(v1, "1");
     void *ptr = NULL;
     HRESULT hr;
+    bool read = false;
 
     memset(out_hdr, 0, sizeof(*out_hdr));
-    if (!workgraph_is_vkd3d_proton(context->device))
+    if (!required && !workgraph_is_vkd3d_proton(context->device))
         return false;
 
     rb_buf = create_readback_buffer(context->context.device, sizeof(*out_hdr));
@@ -10802,9 +10805,14 @@ static bool workgraph_v1_read_sched_header(struct test_context_workgraph *contex
         memcpy(out_hdr, ptr, sizeof(*out_hdr));
         range.End = 0;
         ID3D12Resource_Unmap(rb_buf, 0, &range);
+        read = true;
+        trace("V1_DIAG_HEADER_READ tag=%s case=%u rounds=%u pending=%u no_progress_abort=%u.\n",
+                tag, case_index, out_hdr->rounds_executed, out_hdr->pending, out_hdr->no_progress_abort);
     }
     ID3D12Resource_Release(rb_buf);
-    return true;
+    if (required)
+        ok(read, "V1 scheduler header read is required by VKD3D_TEST_WORKGRAPH_V1=1.\n");
+    return read;
 }
 
 static void workgraph_v1_check_clean_sched(const struct workgraph_v1_sched_header_rb *hdr,
@@ -10935,7 +10943,7 @@ void test_workgraph_v1_sparse_tails(void)
                             values[0], cases[c].leading + cases[c].trailing);
                     ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
                             "SparseEmpty triggered device removal.\n");
-                    if (workgraph_v1_read_sched_header(&context, backing, 1u, &shdr))
+                    if (workgraph_v1_read_sched_header(&context, backing, 1u, &shdr, "SparseEmpty", c))
                         workgraph_v1_check_clean_sched(&shdr, "SparseEmpty", cases[c].exp_rounds, false);
                 }
                 if (output)
@@ -11054,7 +11062,7 @@ void test_workgraph_v1_sparse_tails(void)
                             values[2], cases[c].trailing_valid ? 66u : 33u);
                     ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
                             "SparseStage triggered device removal.\n");
-                    if (workgraph_v1_read_sched_header(&context, backing, 1u, &shdr))
+                    if (workgraph_v1_read_sched_header(&context, backing, 1u, &shdr, "SparseStage", c))
                         workgraph_v1_check_clean_sched(&shdr, "SparseStage", cases[c].exp_rounds, false);
                 }
                 if (output)
@@ -11160,7 +11168,7 @@ void test_workgraph_v1_sparse_tails(void)
                             values[5], cases[c].trailing_valid ? 42u : 0u);
                     ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
                             "SparseBroadL0 triggered device removal.\n");
-                    if (workgraph_v1_read_sched_header(&context, backing, 2u, &shdr))
+                    if (workgraph_v1_read_sched_header(&context, backing, 2u, &shdr, "SparseBroadL0", c))
                         workgraph_v1_check_clean_sched(&shdr, "SparseBroadL0", cases[c].exp_rounds, false);
                 }
                 if (output)
@@ -11243,7 +11251,7 @@ void test_workgraph_v1_sparse_tails(void)
                         values[8], cases[c].has_valid ? 72u : 0u);
                 ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
                         "SparseBroadL1(4M) triggered device removal.\n");
-                if (workgraph_v1_read_sched_header(&context, backing_4m, 3u, &shdr))
+                if (workgraph_v1_read_sched_header(&context, backing_4m, 3u, &shdr, "SparseBroadL1-4M", c))
                     workgraph_v1_check_clean_sched(&shdr, "SparseBroadL1(4M)",
                             cases[c].exp_rounds, cases[c].min_bound_only);
                 ID3D12Resource_Release(output);
@@ -11273,7 +11281,7 @@ void test_workgraph_v1_sparse_tails(void)
                 ok(values[8] == 72u, "SparseBroadL1(Min) leaf sum %u, expected 72.\n", values[8]);
                 ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
                         "SparseBroadL1(Min) triggered device removal.\n");
-                if (workgraph_v1_read_sched_header(&context, backing_min, 3u, &shdr))
+                if (workgraph_v1_read_sched_header(&context, backing_min, 3u, &shdr, "SparseBroadL1-Min", 0))
                     workgraph_v1_check_clean_sched(&shdr, "SparseBroadL1(Min)", 3u, true);
                 ID3D12Resource_Release(output);
             }
