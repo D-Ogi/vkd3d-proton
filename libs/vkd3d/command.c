@@ -444,6 +444,8 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
     bool implicit_host_sync;
     bool supports_barrier;
     bool is_gfx_or_compute;
+    bool use_inline_barrier_cb;
+    VkDriverId driver_id;
     VkResult vr;
     HRESULT hr;
     int rc;
@@ -479,18 +481,27 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
 
     TRACE("Created queue %p for queue family index %u.\n", object, family_index);
 
-    /* amdgpu-wddm fork: on WDDM2 inline_queues (HwQueueSupported == 0), a binary
-     * serializing_semaphore forces a WaitForSynchronizationObjectFromGpu syscall and a
+    /* amdgpu-wddm fork: on our hosted RADV WDDM2 inline_queues (HwQueueSupported == 0), a
+     * binary serializing_semaphore forces a WaitForSynchronizationObjectFromGpu syscall and a
      * VidSch software-scheduler bubble on every ExecuteCommandLists. Prefer the reusable
-     * barrier_command_buffer (on-GPU PWS / RELEASE_MEM+WAIT_REG_MEM / SDMA NOP) on
-     * graphics/compute/transfer queues instead, omitting HOST_BIT when the driver
-     * implicitly syncs host readback on queue completion. */
-    implicit_host_sync = vkd3d_driver_implicitly_syncs_host_readback(
-            device->device_info.vulkan_1_2_properties.driverID);
+     * barrier_command_buffer (on-GPU PWS / RELEASE_MEM+WAIT_REG_MEM / SDMA NOP) on RADV
+     * graphics/compute/transfer queues instead, omitting HOST_BIT when the driver implicitly
+     * syncs host readback on queue completion.
+     *
+     * Keep AMDVLK (VK_DRIVER_ID_AMD_OPEN_SOURCE), AMD proprietary (VK_DRIVER_ID_AMD_PROPRIETARY),
+     * NVIDIA proprietary (VK_DRIVER_ID_NVIDIA_PROPRIETARY), and all other non-RADV drivers on
+     * the upstream vkd3d_driver_implicitly_syncs_host_readback / serializing_semaphore path:
+     * use_inline_barrier_cb is specifically a hosted RADV WDDM2 optimization, and upstream
+     * intentionally avoids SIMULTANEOUS_USE barrier command buffers on implicit-host-sync
+     * drivers (on NVIDIA proprietary Windows, submitting it causes GPU faults / nvlddmkm 153). */
+    driver_id = device->device_info.vulkan_1_2_properties.driverID;
+    implicit_host_sync = vkd3d_driver_implicitly_syncs_host_readback(driver_id);
     supports_barrier = (properties->queueFlags &
             (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT)) != 0;
     is_gfx_or_compute = (properties->queueFlags &
             (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0;
+    use_inline_barrier_cb = device->inline_queues && supports_barrier &&
+            driver_id == VK_DRIVER_ID_MESA_RADV;
 
     /* Hosted ICD per-VkQueue inter-submit pipeline sync: opt in GFX and COMPUTE queues
      * (never transfer-only SDMA, sparse-only, or video queues) so the ICD serializes
@@ -513,8 +524,7 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
         }
     }
 
-    if (!object->driver_pipeline_sync &&
-            (!implicit_host_sync || (device->inline_queues && supports_barrier)))
+    if (!object->driver_pipeline_sync && (!implicit_host_sync || use_inline_barrier_cb))
     {
         /* Create a reusable full barrier command buffer. This is used in submissions
          * to guarantee serialized behavior of Vulkan queues. */

@@ -1267,8 +1267,12 @@ static void test_fast_path_1k_inline_barrier_command_buffer(void)
     struct vkd3d_queue *vq_radv_non_inline = NULL;
     struct vkd3d_queue *vq_other_inline = NULL;
     struct vkd3d_queue *vq_video_inline = NULL;
+    struct vkd3d_queue *vq_nvidia_inline = NULL;
+    struct vkd3d_queue *vq_amd_prop_inline = NULL;
+    struct vkd3d_queue *vq_amd_oss_inline = NULL;
     struct vkd3d_queue_family_info fam;
     struct d3d12_command_queue *q = NULL;
+    struct d3d12_command_queue *q_nv = NULL;
     struct d3d12_command_allocator *alloc = NULL;
     struct d3d12_command_list *list = NULL;
     ID3D12CommandList *iface;
@@ -1442,6 +1446,117 @@ static void test_fast_path_1k_inline_barrier_command_buffer(void)
             "FP1K Case D: video-only queue skips barrier_command_buffer (hr=0x%08x)",
             (unsigned int)hr);
 
+    /* Case E: NVIDIA proprietary + inline_queues=true keeps NULL barrier_command_buffer
+     * and falls back to binary serializing_semaphore (upstream avoids SIMULTANEOUS_USE
+     * barrier CB on NVIDIA, where it triggers GPU faults / nvlddmkm 153). */
+    props.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
+    device->inline_queues = true;
+    hr = vkd3d_queue_create(device, 0, 0, &props, &vq_nvidia_inline);
+    CHECK(hr == S_OK && vq_nvidia_inline != NULL &&
+            vq_nvidia_inline->barrier_command_buffer == VK_NULL_HANDLE,
+            "FP1K Case E: NVIDIA proprietary inline_queues skips barrier_command_buffer (hr=0x%08x)",
+            (unsigned int)hr);
+
+    if (vq_nvidia_inline)
+    {
+        g_test.sem_q0 = vq_nvidia_inline->submission_timeline;
+        g_test.val_q0 = 0;
+        device->memory_transfers.vkd3d_queue = vq_nvidia_inline;
+
+        memset(&fam, 0, sizeof(fam));
+        fam.queues = &vq_nvidia_inline;
+        fam.queue_count = 1;
+        fam.vk_family_index = 0;
+        fam.vk_queue_flags = props.queueFlags;
+        device->queue_families[VKD3D_QUEUE_FAMILY_GRAPHICS] = &fam;
+
+        memset(&qdesc, 0, sizeof(qdesc));
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qdesc.NodeMask = 1;
+        hr = d3d12_command_queue_create_inline(device, &qdesc, (void *)(uintptr_t)0xF102, &q_nv);
+        CHECK(hr == S_OK && q_nv != NULL && q_nv->serializing_semaphore != VK_NULL_HANDLE,
+                "FP1K Case E: NVIDIA inline queue creates binary serializing_semaphore (hr=0x%08x)",
+                (unsigned int)hr);
+
+        alloc = calloc(1, sizeof(*alloc));
+        list = NULL;
+        CHECK(alloc != NULL, "FP1K Case E: alloc command allocator");
+        if (q_nv && alloc)
+        {
+            hr = d3d12_command_list_create(device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, &list);
+            CHECK(SUCCEEDED(hr) && list != NULL,
+                    "FP1K Case E: create command list (hr=0x%08x)", (unsigned int)hr);
+        }
+        if (q_nv && alloc && list)
+        {
+            alloc->ID3D12CommandAllocator_iface.lpVtbl = &alloc_vtbl;
+            alloc->refcount = 1;
+            alloc->internal_refcount = 1;
+            alloc->device = device;
+            list->is_recording = false;
+            list->submit_allocator = alloc;
+            list->cmd.iterations[0].vk_command_buffer = (VkCommandBuffer)(uintptr_t)0x8200;
+            list->cmd.iterations[0].estimated_cost = 1;
+            list->cmd.iteration_count = 1;
+            iface = (ID3D12CommandList *)&list->ID3D12GraphicsCommandList_iface;
+
+            g_submit_test.submit_calls = 0;
+            g_submit_test.last_cmd_count = 0;
+            ID3D12CommandQueue_ExecuteCommandLists(&q_nv->ID3D12CommandQueue_iface, 1, &iface);
+            CHECK(g_submit_test.submit_calls == 1 &&
+                    g_submit_test.last_wait_sem_count == 0 &&
+                    g_submit_test.last_signal_sem_count == 2 &&
+                    g_submit_test.last_cmd_count == 1 &&
+                    g_submit_test.last_cmd_buffers[0] == (VkCommandBuffer)(uintptr_t)0x8200,
+                    "FP1K Case E submit #1: 0 waits, 2 signals (timeline+binary), 1 cmdbuf (w=%u s=%u c=%u)",
+                    g_submit_test.last_wait_sem_count, g_submit_test.last_signal_sem_count,
+                    g_submit_test.last_cmd_count);
+
+            g_submit_test.last_cmd_count = 0;
+            ID3D12CommandQueue_ExecuteCommandLists(&q_nv->ID3D12CommandQueue_iface, 1, &iface);
+            CHECK(g_submit_test.submit_calls == 2 &&
+                    g_submit_test.last_wait_sem_count == 1 &&
+                    g_submit_test.last_signal_sem_count == 2 &&
+                    g_submit_test.last_cmd_count == 1,
+                    "FP1K Case E submit #2: waits on binary serializing_semaphore with 1 cmdbuf (w=%u s=%u c=%u)",
+                    g_submit_test.last_wait_sem_count, g_submit_test.last_signal_sem_count,
+                    g_submit_test.last_cmd_count);
+
+            g_test.val_q0 = vq_nvidia_inline->submission_timeline_count;
+            d3d12_device_inline_retire(device);
+
+            list->submit_allocator = NULL;
+            ID3D12GraphicsCommandList10_Release(&list->ID3D12GraphicsCommandList_iface);
+        }
+        free(alloc);
+        if (q_nv)
+            ID3D12CommandQueue_Release(&q_nv->ID3D12CommandQueue_iface);
+    }
+
+    /* Case F: other non-RADV implicit-host-sync drivers (AMD proprietary / AMDVLK)
+     * also keep NULL barrier_command_buffer on inline queues. */
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_AMD_PROPRIETARY;
+    device->inline_queues = true;
+    hr = vkd3d_queue_create(device, 0, 0, &props, &vq_amd_prop_inline);
+    CHECK(hr == S_OK && vq_amd_prop_inline != NULL &&
+            vq_amd_prop_inline->barrier_command_buffer == VK_NULL_HANDLE,
+            "FP1K Case F1: AMD proprietary inline_queues skips barrier_command_buffer (hr=0x%08x)",
+            (unsigned int)hr);
+
+    device->device_info.vulkan_1_2_properties.driverID = VK_DRIVER_ID_AMD_OPEN_SOURCE;
+    hr = vkd3d_queue_create(device, 0, 0, &props, &vq_amd_oss_inline);
+    CHECK(hr == S_OK && vq_amd_oss_inline != NULL &&
+            vq_amd_oss_inline->barrier_command_buffer == VK_NULL_HANDLE,
+            "FP1K Case F2: AMD open-source inline_queues skips barrier_command_buffer (hr=0x%08x)",
+            (unsigned int)hr);
+
+    if (vq_amd_oss_inline)
+        vkd3d_queue_destroy(vq_amd_oss_inline, device);
+    if (vq_amd_prop_inline)
+        vkd3d_queue_destroy(vq_amd_prop_inline, device);
+    if (vq_nvidia_inline)
+        vkd3d_queue_destroy(vq_nvidia_inline, device);
     if (vq_video_inline)
         vkd3d_queue_destroy(vq_video_inline, device);
     if (vq_other_inline)
