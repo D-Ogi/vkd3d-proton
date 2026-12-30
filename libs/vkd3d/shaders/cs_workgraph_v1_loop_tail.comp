@@ -1,0 +1,183 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "cs_workgraph_v1_common.h"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant, std430) uniform Registers
+{
+	V1DispatchCtxRef ctx_ref;
+	uint mode;
+	uint arg0;
+} registers;
+
+uint v1_pending_level_mask(V1DispatchCtx ctx)
+{
+	uint mask = 0u;
+	EntryCursor ec = EntryCursor(ctx.entry_cursor_va);
+	MultiInput mi = MultiInput(ctx.multi_input_va);
+	if (ec.flags != 0u || ec.next_input < mi.num_node_inputs)
+		mask |= 1u;
+
+	LevelCursorArr lcurs = LevelCursorArr(ctx.level_cursors_va);
+	uint max_lvl = min(ctx.num_levels, 32u);
+	for (uint lvl = 1u; lvl < max_lvl; lvl++)
+	{
+		if (lcurs.data[lvl].is_active != 0u)
+			mask |= (1u << lvl);
+	}
+	return mask;
+}
+
+void main()
+{
+	V1DispatchCtx ctx = registers.ctx_ref.ctx;
+	uint lane = gl_LocalInvocationIndex;
+
+	if (registers.mode == V1_TAIL_INIT)
+	{
+		NodeAtomics atomics = NodeAtomics(ctx.atomics_va);
+		U32PairArr empty_stg = U32PairArr(ctx.empty_staging_va);
+		UVec4Arr exp_disp = UVec4Arr(ctx.expander_dispatch_va);
+		LevelCursorArr lcurs = LevelCursorArr(ctx.level_cursors_va);
+		U32Arr ps_words = U32Arr(ctx.pool_states_va);
+		ExecIndirectArr exec_ind = ExecIndirectArr(ctx.level_exec_indirects_va);
+		BroadcastSliceArr slices = BroadcastSliceArr(ctx.broadcast_slices_va);
+
+		for (uint s = lane; s < ctx.num_pipelines; s += 64u)
+		{
+			atomics.node_counts[s] = 0u;
+			empty_stg.data[s] = uvec2(0u);
+			slices.data[s] = BroadcastSlice(0ul, 0u, 0u);
+		}
+		for (uint l = lane; l < ctx.num_levels; l += 64u)
+		{
+			exp_disp.data[l] = uvec4(0u);
+			lcurs.data[l] = LevelCursor(0u, 0u, 0ul, 0ul, 0u, 0u);
+		}
+		for (uint w = lane; w < ctx.pool_states_words; w += 64u)
+			ps_words.data[w] = 0u;
+		for (uint o = lane; o < ctx.total_occurrences; o += 64u)
+			exec_ind.data[o] = v1_zero_indirect();
+
+		if (lane == 0u)
+		{
+			atomics.payload_atomic = 0u;
+			atomics.fused_atomic = 0u;
+
+			SchedHeader hdr = SchedHeader(ctx.sched_header_va);
+			hdr.pending = 0u;
+			hdr.selected_level = ~0u;
+			hdr.l0_admit_x = 0u;
+			hdr.l0_admit_y = 0u;
+			hdr.l0_admit_z = 0u;
+			hdr.pad0 = 0u;
+			hdr.rounds_executed = 0u;
+			hdr.flags = 0u;
+			hdr.expander_target_level = 0u;
+			hdr.no_progress_streak = 0u;
+			hdr.no_progress_abort = 0u;
+			hdr.pad1 = 0u;
+			hdr.progress_seq = 0ul;
+			hdr.prev_progress_seq = 0ul;
+
+			EntryCursor ec = EntryCursor(ctx.entry_cursor_va);
+			ec.next_input = 0u;
+			ec.active_entry = ~0u;
+			ec.active_reader = 0u;
+			ec.flags = 0u;
+			ec.next_record = 0ul;
+			ec.group_cursor = 0ul;
+			ec.slot_entry_point = 0u;
+			ec.slot_num_records = 0u;
+			ec.slot_records_va = 0ul;
+			ec.slot_records_stride = 0ul;
+			ec.batch_record_cursor = 0u;
+			ec.batch_num_records = 0u;
+			ec.batch_records_va = 0ul;
+			ec.batch_records_stride = 0ul;
+			ec.batch_done_input = 0u;
+			ec.pad0 = 0u;
+			ec.batch_done_record = 0ul;
+
+			OutputGuard guard = OutputGuard(ctx.output_guard_va);
+			guard.payload_capacity = 0u;
+			guard.packed_capacity = 0u;
+			guard.flags = 0u;
+			guard.empty_counts_word_offset = ctx.empty_counts_word_offset;
+			guard.dropped_records_lo = 0u;
+			guard.dropped_records_hi = 0u;
+			guard.sink = uvec2(0u);
+		}
+		return;
+	}
+
+	if (lane != 0u)
+		return;
+
+	SchedHeader hdr = SchedHeader(ctx.sched_header_va);
+	uint pending_mask = v1_pending_level_mask(ctx);
+	bool pending = (pending_mask != 0u);
+	hdr.pending = pending ? 1u : 0u;
+
+	if (registers.mode == V1_TAIL_PROLOGUE_CHECK)
+	{
+		hdr.prev_progress_seq = hdr.progress_seq;
+		hdr.no_progress_streak = 0u;
+		hdr.no_progress_abort = 0u;
+	}
+	else if (registers.mode == V1_TAIL_LOOP_PM4)
+	{
+		hdr.rounds_executed += 1u;
+		if (pending)
+		{
+			if (hdr.progress_seq != hdr.prev_progress_seq)
+			{
+				hdr.prev_progress_seq = hdr.progress_seq;
+				hdr.no_progress_streak = 0u;
+			}
+			else
+			{
+				hdr.no_progress_streak += 1u;
+				if (hdr.no_progress_streak >= V1_NO_PROGRESS_LIMIT)
+				{
+					hdr.no_progress_abort = 1u;
+					hdr.flags |= V1_SCHED_FLAG_NO_PROGRESS_ABORT;
+					OutputGuard guard = OutputGuard(ctx.output_guard_va);
+					guard.flags |= V1_GUARD_FLAG_NO_PROGRESS_ABORT;
+					if (ctx.abort_status_va != 0ul)
+					{
+						AbortStatus ast = AbortStatus(ctx.abort_status_va);
+						ast.abort_round = hdr.rounds_executed;
+						ast.active_level = hdr.selected_level;
+						ast.pending_mask = pending_mask;
+						memoryBarrierBuffer();
+						atomicOr(ast.abort_flag, 1u);
+					}
+					pending = false;
+					hdr.pending = 0u;
+				}
+			}
+		}
+		else
+		{
+			hdr.no_progress_streak = 0u;
+			hdr.prev_progress_seq = hdr.progress_seq;
+		}
+
+		LoopTargets lt = LoopTargets(ctx.loop_targets_va);
+		uint64_t next_va = pending ? lt.loop_va : lt.exit_va;
+		uint next_cdw = pending ? lt.loop_cdw : lt.exit_cdw;
+
+		TrailerBuf trailer = TrailerBuf(ctx.trailer_pkt_va);
+		trailer.words[0] = 0xC0023F00u; // PKT3(PKT3_INDIRECT_BUFFER, 2, 0)
+		trailer.words[1] = uint(next_va & 0xfffffffful);
+		trailer.words[2] = uint(next_va >> 32u);
+		trailer.words[3] = next_cdw | lt.chain_flags;
+	}
+}

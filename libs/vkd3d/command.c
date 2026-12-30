@@ -31056,6 +31056,8 @@ static void d3d12_command_queue_execute_command_lists_impl(struct d3d12_command_
     TRACE("queue %p, command_list_count %u, command_lists %p, markers %p.\n",
             command_queue, command_list_count, command_lists, markers);
 
+    d3d12_device_check_workgraph_abort(command_queue->device);
+
     if (!command_list_count)
     {
         d3d12_command_queue_set_inline_submit_hr(command_queue, S_OK);
@@ -34894,6 +34896,7 @@ retire_transfers:
 void d3d12_device_inline_retire(struct d3d12_device *device)
 {
     d3d12_device_inline_retire_ex(device, false);
+    d3d12_device_check_workgraph_abort(device);
 }
 
 static HRESULT d3d12_command_queue_inline_init(struct d3d12_command_queue *queue)

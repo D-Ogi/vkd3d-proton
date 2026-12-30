@@ -1,0 +1,146 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "cs_workgraph_v1_common.h"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint FUSED_DIVIDER = 64u;
+layout(constant_id = 1) const bool REQUIRE_WG_DIVIDER = true;
+
+layout(push_constant, std430) uniform Registers
+{
+	V1DispatchCtxRef ctx_ref;
+	uint mode;
+	uint arg0;
+} registers;
+
+void main()
+{
+	V1DispatchCtx ctx = registers.ctx_ref.ctx;
+	UVec4Arr exp_disp = UVec4Arr(ctx.expander_dispatch_va);
+	uint lane = gl_LocalInvocationIndex;
+
+	for (uint i = lane; i < ctx.num_levels; i += 64u)
+		exp_disp.data[i] = uvec4(0u);
+
+	barrier();
+
+	if (lane == 0u)
+	{
+		SchedHeader hdr = SchedHeader(ctx.sched_header_va);
+		uint target = 0u;
+		if (registers.mode == V1_MODE_PROLOGUE)
+		{
+			target = registers.arg0;
+		}
+		else
+		{
+			uint sel = hdr.selected_level;
+			if (sel != ~0u && sel + 1u < ctx.num_levels)
+				target = sel + 1u;
+		}
+
+		hdr.expander_target_level = target;
+
+		NodeAtomics atomics = NodeAtomics(ctx.atomics_va);
+		OutputGuard guard = OutputGuard(ctx.output_guard_va);
+		U32PairArr empty_stg = U32PairArr(ctx.empty_staging_va);
+
+		if (target >= 1u && target < ctx.num_levels)
+		{
+			LevelDesc ld = LevelDescArr(ctx.level_desc_va).data[target];
+			OwnerEntryArr owners = OwnerEntryArr(ctx.level_owners_va);
+			ExpanderCommandsBuf exp_cmds = ExpanderCommandsBuf(ctx.expander_commands_va);
+			uint64_t ps_base = ctx.pool_states_va + uint64_t(ld.pool_state_byte_off);
+			uint linear_sum = 0u;
+			uint has_empty = 0u;
+
+			for (uint i = 0u; i < ld.owner_count; i++)
+			{
+				OwnerEntry oe = owners.data[ld.owner_table_offset + i];
+				uint slot = oe.slot;
+
+				if (oe.empty_local_idx != ~0u)
+				{
+					uvec2 e64 = empty_stg.data[slot];
+					uint64_t eaddr = ps_base + uint64_t(v1_pool_empty_count_byte_off(ld.owner_count, oe.empty_local_idx));
+					U32Ref(eaddr).val = e64.x;
+					U32Ref(eaddr + 4ul).val = e64.y;
+					U32Ref(ps_base + uint64_t(v1_pool_nonempty_byte_off(i))).val = 0u;
+					U32Ref(ps_base + uint64_t(v1_pool_linear_base_byte_off(ld.owner_count, i))).val = linear_sum;
+					if (e64.x != 0u || e64.y != 0u)
+						has_empty = 1u;
+				}
+				else
+				{
+					uint cnt = atomics.node_counts[slot];
+					U32Ref(ps_base + uint64_t(v1_pool_nonempty_byte_off(i))).val = cnt;
+					U32Ref(ps_base + uint64_t(v1_pool_linear_base_byte_off(ld.owner_count, i))).val = linear_sum;
+					exp_cmds.indirect_commands[slot].linear_offset_atomic = linear_sum;
+					exp_cmds.indirect_commands[slot].primary_execute = uvec3(0u);
+					exp_cmds.indirect_commands[slot].secondary_execute = uvec3(0u);
+					exp_cmds.indirect_commands[slot].primary_linear_offset = linear_sum;
+					exp_cmds.indirect_commands[slot].secondary_linear_offset = linear_sum;
+					exp_cmds.indirect_commands[slot].end_elements = linear_sum + cnt;
+					linear_sum += cnt;
+				}
+			}
+
+			uint is_active = (linear_sum != 0u || has_empty != 0u) ? 1u : 0u;
+			U32Ref(ps_base + 0ul).val = linear_sum;
+			U32Ref(ps_base + 4ul).val = has_empty;
+			U32Ref(ps_base + 8ul).val = is_active;
+			U32Ref(ps_base + 12ul).val = 0u;
+
+			LevelCursorArr lcurs = LevelCursorArr(ctx.level_cursors_va);
+			lcurs.data[target] = LevelCursor(0u, 0u, 0ul, 0ul, is_active, 0u);
+			if (is_active != 0u)
+				hdr.progress_seq += 1ul;
+
+			uint fused = min(atomics.fused_atomic, guard.packed_capacity);
+			uint fuse_limit = REQUIRE_WG_DIVIDER ? 0xffffu : 0xffffffu;
+			uint groups = fused != 0u ? min(fuse_limit, (fused + FUSED_DIVIDER - 1u) / FUSED_DIVIDER) : 0u;
+			exp_cmds.expander_execute_total_elements = uvec4(groups, 1u, 1u, fused);
+			exp_disp.data[target] = groups != 0u ? uvec4(groups, 1u, 1u, fused) : uvec4(0u);
+		}
+
+		// Report any unexpected dropped records (safety net; always 0 under Variant 1 bounds).
+		uint dropped_lo = guard.dropped_records_lo;
+		uint dropped_hi = guard.dropped_records_hi;
+		if ((dropped_lo != 0u || dropped_hi != 0u) && ctx.lost_records_va != 0ul)
+		{
+			LostRecords lost = LostRecords(ctx.lost_records_va);
+			guard.dropped_records_lo = 0u;
+			guard.dropped_records_hi = 0u;
+			if (guard.flags != 0u)
+			{
+				atomicOr(lost.flags, guard.flags);
+				guard.flags = 0u;
+			}
+			uint old = atomicAdd(lost.records_lo, dropped_lo);
+			if (old + dropped_lo < old)
+				dropped_hi += 1u;
+			if (dropped_hi != 0u)
+				atomicAdd(lost.records_hi, dropped_hi);
+			atomicAdd(lost.events, 1u);
+		}
+
+		atomics.payload_atomic = 0u;
+		atomics.fused_atomic = 0u;
+	}
+
+	barrier();
+
+	// Reset per-slot NodeAtomics and empty_staging in parallel for the next producer chunk.
+	NodeAtomics atomics = NodeAtomics(ctx.atomics_va);
+	U32PairArr empty_stg = U32PairArr(ctx.empty_staging_va);
+	for (uint s = lane; s < ctx.num_pipelines; s += 64u)
+	{
+		atomics.node_counts[s] = 0u;
+		empty_stg.data[s] = uvec2(0u);
+	}
+}

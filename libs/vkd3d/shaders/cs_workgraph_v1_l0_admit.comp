@@ -1,0 +1,565 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "cs_workgraph_v1_common.h"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const bool REQUIRE_WG_DIVIDER = true;
+
+layout(push_constant, std430) uniform Registers
+{
+	V1DispatchCtxRef ctx_ref;
+	uint mode;
+	uint arg0;
+} registers;
+
+shared uint sh_copy_batch_count;
+shared uint sh_copy_dwords;
+shared uint sh_copy_done;
+shared uint sh_copy_rec_count[64];
+shared uint sh_copy_dst_rec[64];
+shared uint64_t sh_copy_src_va[64];
+shared uint64_t sh_copy_src_stride[64];
+
+uint v1_l0_balanced_amp(uint64_t max_grid, uint k_rec)
+{
+	uint amp = uint(min(max_grid, uint64_t(V1_MAX_AMP)));
+	return max(1u, amp >> findMSB(max(k_rec >> V1_AMP_EXTRA_SHIFT, 1u)));
+}
+
+bool v1_l0_all_readers_fit(V1DispatchCtx ctx, OwnerEntry oe, uint num_recs,
+		uint64_t fp, uint64_t fe, uint64_t fo)
+{
+	if (ctx.num_levels <= 1u)
+		return true;
+
+	SlotMetaArr sm = SlotMetaArr(ctx.slot_meta_va);
+	ReaderEntryArr readers = ReaderEntryArr(ctx.owner_readers_va);
+	uint64_t rp = fp, re = fe, ro = fo;
+
+	for (uint r = 0u; r <= oe.reader_count; r++)
+	{
+		uint r_slot = (r == 0u) ? oe.slot : readers.data[oe.reader_table_offset + r - 1u].slot;
+		SlotMeta m = sm.data[r_slot];
+		if (!v1_has_demand(m))
+			continue;
+
+		uint64_t units = 0ul;
+		if (m.launch_type == V1_LAUNCH_BROADCASTING)
+		{
+			uint64_t max_grid = uint64_t(m.grid_x) * uint64_t(m.grid_y) * uint64_t(m.grid_z);
+			if (max_grid == 0ul)
+				continue;
+			uint64_t max_u = v1_max_units_fit(m, rp, re, ro);
+			if (max_u / max_grid < uint64_t(num_recs))
+				return false;
+			units = uint64_t(num_recs) * max_grid;
+		}
+		else if (m.launch_type == V1_LAUNCH_COALESCING)
+		{
+			uint cf = max(m.coalesce_factor, 1u);
+			units = uint64_t(v1_div_round_up_u32(num_recs, cf));
+			if (v1_max_units_fit(m, rp, re, ro) < units)
+				return false;
+		}
+		else
+		{
+			units = uint64_t(num_recs);
+			if (v1_max_units_fit(m, rp, re, ro) < units)
+				return false;
+		}
+
+		rp -= units * m.w_payload;
+		re -= units * m.w_entries;
+		ro -= units * m.w_offsets;
+	}
+
+	return true;
+}
+
+void main()
+{
+	V1DispatchCtx ctx = registers.ctx_ref.ctx;
+	LevelDesc l0 = LevelDescArr(ctx.level_desc_va).data[0];
+	ExecIndirectArr exec_ind = ExecIndirectArr(ctx.level_exec_indirects_va);
+	EntryCursor ec = EntryCursor(ctx.entry_cursor_va);
+	uint lane = gl_LocalInvocationIndex;
+
+	for (uint i = lane; i < l0.occ_count; i += 64u)
+		exec_ind.data[l0.occ_base + i] = v1_zero_indirect();
+
+	if (lane == 0u)
+	{
+		sh_copy_batch_count = 0u;
+		sh_copy_dwords = 0u;
+		sh_copy_done = 1u;
+
+		OutputGuard guard = OutputGuard(ctx.output_guard_va);
+		if (ctx.num_levels > 1u)
+		{
+			PoolCaps pc1 = PoolCapsArr(ctx.pool_caps_va).data[1];
+			guard.payload_capacity = pc1.payload_cap;
+			guard.packed_capacity = pc1.entries_cap;
+		}
+		else
+		{
+			guard.payload_capacity = 0u;
+			guard.packed_capacity = 0u;
+		}
+		guard.empty_counts_word_offset = ctx.empty_counts_word_offset;
+	}
+
+	barrier();
+
+	if (l0.owner_count == 0u)
+		return;
+
+	MultiInput mi = MultiInput(ctx.multi_input_va);
+	OwnerEntryArr owners = OwnerEntryArr(ctx.level_owners_va);
+	ReaderEntryArr readers = ReaderEntryArr(ctx.owner_readers_va);
+	SlotMetaArr sm = SlotMetaArr(ctx.slot_meta_va);
+	BroadcastSliceArr slices = BroadcastSliceArr(ctx.broadcast_slices_va);
+
+	uint num_inputs = mi.num_node_inputs;
+	uint64_t inputs_va = mi.inputs_va;
+	uint64_t inputs_stride = mi.inputs_stride;
+
+	// Step 1: If no active batch, form either a direct zero-copy batch or a staging-merged batch.
+	uint pack_entry = ~0u;
+	uint pack_rec_size = 0u;
+	uint pack_max_recs = 0u;
+	uint pack_total_recs = 0u;
+	uint pack_scan_idx = 0u;
+	bool packing_staging = false;
+
+	if (lane == 0u && ec.flags == 0u)
+	{
+		uint idx = ec.next_input;
+		uint64_t rec_off = ec.next_record;
+		uint skipped = 0u;
+
+		while (idx < num_inputs && skipped < V1_MAX_SCAN_PER_PASS)
+		{
+			GPUInput inp = GPUInputRef(inputs_va + uint64_t(idx) * inputs_stride).val;
+			if (inp.entry_point_index < l0.owner_count && uint64_t(inp.num_records) > rec_off)
+				break;
+			idx += 1u;
+			rec_off = 0ul;
+			skipped += 1u;
+		}
+
+		ec.next_input = idx;
+		ec.next_record = rec_off;
+		if (skipped != 0u)
+			SchedHeader(ctx.sched_header_va).progress_seq += uint64_t(skipped);
+
+		if (idx < num_inputs)
+		{
+			GPUInput inp = GPUInputRef(inputs_va + uint64_t(idx) * inputs_stride).val;
+			uint e = inp.entry_point_index;
+			if (e < l0.owner_count && uint64_t(inp.num_records) > rec_off)
+			{
+				OwnerEntry oe = owners.data[l0.owner_table_offset + e];
+				uint rec_size = sm.data[oe.slot].record_size;
+				uint64_t rem = uint64_t(inp.num_records) - rec_off;
+
+				// Check if consecutive empty inputs can be summed with zero copy.
+				if (rec_size == 0u)
+				{
+					uint64_t sum = rem;
+					uint k = idx + 1u;
+					uint64_t done_rec = 0ul;
+					if (sum > 0xfffffffful)
+					{
+						done_rec = rec_off + 0xfffffffful;
+						sum = 0xfffffffful;
+						k = idx;
+					}
+					else
+					{
+						uint scanned = 0u;
+						uint skipped_empty = 0u;
+						while (k < num_inputs && sum < 0xfffffffful && scanned < V1_MAX_SCAN_PER_PASS)
+						{
+							GPUInput nxt = GPUInputRef(inputs_va + uint64_t(k) * inputs_stride).val;
+							scanned += 1u;
+							if (nxt.entry_point_index >= l0.owner_count || nxt.num_records == 0u)
+							{
+								k += 1u;
+								skipped_empty += 1u;
+								continue;
+							}
+							if (nxt.entry_point_index != e)
+								break;
+							uint64_t take = min(uint64_t(nxt.num_records), 0xfffffffful - sum);
+							sum += take;
+							if (take < uint64_t(nxt.num_records))
+							{
+								done_rec = take;
+								break;
+							}
+							k += 1u;
+						}
+						if (skipped_empty != 0u)
+							SchedHeader(ctx.sched_header_va).progress_seq += uint64_t(skipped_empty);
+					}
+
+					ec.active_entry = e;
+					ec.active_reader = 0u;
+					ec.flags = 1u;
+					ec.batch_record_cursor = 0u;
+					ec.batch_num_records = uint(sum);
+					ec.batch_records_va = 0ul;
+					ec.batch_records_stride = 0ul;
+					ec.batch_done_input = k;
+					ec.batch_done_record = done_rec;
+					ec.group_cursor = 0ul;
+				}
+				else
+				{
+					// Pack consecutive small 4-byte-aligned inputs for entry e into staging when multiple
+					// consecutive inputs share e and fit inside staging. Otherwise bind 1 direct BDA slot.
+					bool can_stage = ((rec_size & 3u) == 0u) &&
+							((inp.records_va & 3ul) == 0ul) &&
+							((inp.records_stride & 3ul) == 0ul) &&
+							(ctx.staging_size >= uint64_t(rec_size)) &&
+							(rec_off == 0ul) &&
+							(idx + 1u < num_inputs);
+					uint max_stage = can_stage ? uint(min(ctx.staging_size / uint64_t(rec_size), 65536ul)) : 0u;
+
+					if (can_stage && rem <= uint64_t(max_stage))
+					{
+						GPUInput nxt = GPUInputRef(inputs_va + uint64_t(idx + 1u) * inputs_stride).val;
+						if (nxt.entry_point_index == e && nxt.num_records != 0u &&
+								((nxt.records_va & 3ul) == 0ul) &&
+								((nxt.records_stride & 3ul) == 0ul) &&
+								rem + uint64_t(nxt.num_records) <= uint64_t(max_stage))
+						{
+							packing_staging = true;
+							pack_entry = e;
+							pack_rec_size = rec_size;
+							pack_max_recs = max_stage;
+							pack_total_recs = 0u;
+							pack_scan_idx = idx;
+							sh_copy_dwords = rec_size >> 2u;
+							sh_copy_done = 0u;
+						}
+					}
+
+					if (!packing_staging)
+					{
+						uint take = uint(min(rem, 0xfffffffful));
+						uint64_t new_off = rec_off + uint64_t(take);
+						ec.active_entry = e;
+						ec.active_reader = 0u;
+						ec.flags = 1u;
+						ec.batch_record_cursor = 0u;
+						ec.batch_num_records = take;
+						ec.batch_records_va = inp.records_va + rec_off * inp.records_stride;
+						ec.batch_records_stride = inp.records_stride;
+						ec.batch_done_input = new_off >= uint64_t(inp.num_records) ? (idx + 1u) : idx;
+						ec.batch_done_record = new_off >= uint64_t(inp.num_records) ? 0ul : new_off;
+						ec.group_cursor = 0ul;
+					}
+				}
+			}
+		}
+	}
+
+	barrier();
+
+	// Parallel staging pack loop (64 threads copy batches of up to 64 consecutive inputs for pack_entry).
+	// pack_scanned is tracked outside the outer loop so total examined entries across all sub-batches
+	// remain strictly <= V1_MAX_SCAN_PER_PASS; pre-validation guarantees pack_total_recs >= 2 first.
+	uint pack_scanned = 0u;
+	uint pack_skipped = 0u;
+	while (sh_copy_done == 0u)
+	{
+		if (lane == 0u)
+		{
+			uint bcnt = 0u;
+			while (pack_scan_idx < num_inputs && bcnt < 64u &&
+					pack_total_recs < pack_max_recs && pack_scanned < V1_MAX_SCAN_PER_PASS)
+			{
+				GPUInput inp = GPUInputRef(inputs_va + uint64_t(pack_scan_idx) * inputs_stride).val;
+				pack_scanned += 1u;
+				if (inp.entry_point_index >= l0.owner_count || inp.num_records == 0u)
+				{
+					pack_scan_idx += 1u;
+					pack_skipped += 1u;
+					continue;
+				}
+				if (inp.entry_point_index != pack_entry)
+					break;
+				if (((inp.records_va & 3ul) != 0ul) || ((inp.records_stride & 3ul) != 0ul))
+					break;
+				if (uint64_t(pack_total_recs) + uint64_t(inp.num_records) > uint64_t(pack_max_recs))
+					break;
+
+				sh_copy_rec_count[bcnt] = inp.num_records;
+				sh_copy_dst_rec[bcnt] = pack_total_recs;
+				sh_copy_src_va[bcnt] = inp.records_va;
+				sh_copy_src_stride[bcnt] = inp.records_stride;
+				pack_total_recs += inp.num_records;
+				pack_scan_idx += 1u;
+				bcnt += 1u;
+			}
+			sh_copy_batch_count = bcnt;
+			if (bcnt == 0u)
+			{
+				sh_copy_done = 1u;
+				ec.active_entry = pack_entry;
+				ec.active_reader = 0u;
+				ec.flags = 1u;
+				ec.batch_record_cursor = 0u;
+				ec.batch_num_records = pack_total_recs;
+				ec.batch_records_va = ctx.staging_va;
+				ec.batch_records_stride = uint64_t(pack_rec_size);
+				ec.batch_done_input = pack_scan_idx;
+				ec.batch_done_record = 0ul;
+				ec.group_cursor = 0ul;
+				if (pack_skipped != 0u)
+					SchedHeader(ctx.sched_header_va).progress_seq += uint64_t(pack_skipped);
+			}
+		}
+
+		barrier();
+
+		uint bcnt = sh_copy_batch_count;
+		uint dwords = sh_copy_dwords;
+		uint64_t dst_stride = uint64_t(dwords) * 4ul;
+
+		for (uint k = 0u; k < bcnt; k++)
+		{
+			uint rcnt = sh_copy_rec_count[k];
+			uint total_dw = rcnt * dwords;
+			uint64_t src_va = sh_copy_src_va[k];
+			uint64_t src_stride = sh_copy_src_stride[k];
+			uint64_t dst_base = ctx.staging_va + uint64_t(sh_copy_dst_rec[k]) * dst_stride;
+
+			for (uint t = lane; t < total_dw; t += 64u)
+			{
+				uint rec = t / dwords;
+				uint dw = t - rec * dwords;
+				U32Ref(dst_base + uint64_t(rec) * dst_stride + uint64_t(dw) * 4ul).val =
+						U32Ref(src_va + uint64_t(rec) * src_stride + uint64_t(dw) * 4ul).val;
+			}
+		}
+
+		barrier();
+	}
+
+	// Step 2: Admit records/groups from the active batch into Pool[1].
+	if (lane != 0u || ec.flags == 0u)
+		return;
+
+	uint e = ec.active_entry;
+	OwnerEntry oe = owners.data[l0.owner_table_offset + e];
+	uint64_t fp = 0xfffffffffffffffful;
+	uint64_t fe = 0xfffffffffffffffful;
+	uint64_t fo = 0xfffffffffffffffful;
+	if (ctx.num_levels > 1u)
+	{
+		PoolCaps pc1 = PoolCapsArr(ctx.pool_caps_va).data[1];
+		fp = uint64_t(pc1.payload_cap);
+		fe = uint64_t(pc1.entries_cap);
+		fo = uint64_t(pc1.offsets_cap);
+	}
+
+	// Fast path: admit all readers of active_entry over the entire batch in one pass.
+	if (ec.active_reader == 0u && ec.batch_record_cursor == 0u && ec.group_cursor == 0ul &&
+			v1_l0_all_readers_fit(ctx, oe, ec.batch_num_records, fp, fe, fo))
+	{
+		uint k_rec = ec.batch_num_records;
+		ec.slot_entry_point = e;
+		ec.slot_num_records = k_rec;
+		ec.slot_records_va = ec.batch_records_va;
+		ec.slot_records_stride = ec.batch_records_stride;
+
+		for (uint r = 0u; r <= oe.reader_count; r++)
+		{
+			uint r_slot = (r == 0u) ? oe.slot : readers.data[oe.reader_table_offset + r - 1u].slot;
+			uint r_occ = (r == 0u) ? oe.occ_idx : readers.data[oe.reader_table_offset + r - 1u].occ_idx;
+			SlotMeta rm = sm.data[r_slot];
+
+			slices.data[r_slot] = BroadcastSlice(0ul, 0u, 0u);
+			uint wg_count = k_rec;
+			uint cmult = 1u;
+			uint amp = 1u;
+			if (rm.launch_type == V1_LAUNCH_BROADCASTING)
+			{
+				uint64_t max_grid = uint64_t(rm.grid_x) * uint64_t(rm.grid_y) * uint64_t(rm.grid_z);
+				amp = v1_l0_balanced_amp(max(max_grid, 1ul), k_rec);
+			}
+			else if (rm.launch_type == V1_LAUNCH_COALESCING)
+			{
+				cmult = max(rm.coalesce_factor, 1u);
+				wg_count = v1_div_round_up_u32(k_rec, cmult);
+			}
+			else
+			{
+				cmult = max(rm.coalesce_factor, 1u);
+				wg_count = v1_div_round_up_u32(k_rec, cmult);
+			}
+			exec_ind.data[r_occ] = v1_make_indirect(wg_count, 0u, k_rec, cmult, amp, REQUIRE_WG_DIVIDER);
+		}
+
+		// Advance past batch and skip any trailing empty/invalid inputs so fast-path exits cleanly.
+		uint idx = ec.batch_done_input;
+		uint64_t rec_off = ec.batch_done_record;
+		uint skipped = 0u;
+		while (idx < num_inputs && skipped < 256u)
+		{
+			GPUInput inp = GPUInputRef(inputs_va + uint64_t(idx) * inputs_stride).val;
+			if (inp.entry_point_index < l0.owner_count && uint64_t(inp.num_records) > rec_off)
+				break;
+			idx += 1u;
+			rec_off = 0ul;
+			skipped += 1u;
+		}
+		ec.next_input = idx;
+		ec.next_record = rec_off;
+		ec.flags = 0u;
+		ec.active_reader = 0u;
+		ec.batch_record_cursor = 0u;
+		ec.group_cursor = 0ul;
+		SchedHeader(ctx.sched_header_va).progress_seq += max(uint64_t(k_rec), 1ul) + uint64_t(skipped);
+		return;
+	}
+
+	// Chunked / sliced single-reader admission.
+	uint64_t l0_prog = 0ul;
+	uint r = ec.active_reader;
+	uint r_slot = (r == 0u) ? oe.slot : readers.data[oe.reader_table_offset + r - 1u].slot;
+	uint r_occ = (r == 0u) ? oe.occ_idx : readers.data[oe.reader_table_offset + r - 1u].occ_idx;
+	SlotMeta rm = sm.data[r_slot];
+	uint cur_rec = ec.batch_record_cursor;
+	uint rem_rec = ec.batch_num_records - cur_rec;
+	bool has_dem = (ctx.num_levels > 1u) && v1_has_demand(rm);
+	uint64_t max_u = has_dem ? v1_max_units_fit(rm, fp, fe, fo) : 0xfffffffffffffffful;
+
+	if (rm.launch_type == V1_LAUNCH_BROADCASTING)
+	{
+		uint64_t max_grid = uint64_t(rm.grid_x) * uint64_t(rm.grid_y) * uint64_t(rm.grid_z);
+		if (ec.group_cursor == 0ul && (!has_dem || (max_grid > 0ul && max_u >= max_grid)))
+		{
+			uint64_t fit = has_dem ? min(uint64_t(rem_rec), max_u / max_grid) : uint64_t(rem_rec);
+			uint k = uint(min(fit, 0xfffffffful));
+			slices.data[r_slot] = BroadcastSlice(0ul, 0u, 0u);
+			ec.slot_entry_point = e;
+			ec.slot_num_records = k;
+			ec.slot_records_va = ec.batch_records_va + uint64_t(cur_rec) * ec.batch_records_stride;
+			ec.slot_records_stride = ec.batch_records_stride;
+			uint amp = v1_l0_balanced_amp(max(max_grid, 1ul), k);
+			exec_ind.data[r_occ] = v1_make_indirect(k, 0u, k, 1u, amp, REQUIRE_WG_DIVIDER);
+			cur_rec += k;
+			l0_prog += uint64_t(k);
+		}
+		else
+		{
+			uint64_t rec_groups = 0ul;
+			uint64_t gcur = ec.group_cursor;
+			uint zero_grid_scanned = 0u;
+			bool found_nonzero = false;
+			while (cur_rec < ec.batch_num_records && zero_grid_scanned < V1_MAX_SCAN_PER_PASS)
+			{
+				uint64_t rec_va = ec.batch_records_va + uint64_t(cur_rec) * ec.batch_records_stride;
+				rec_groups = (rm.record_size != 0u) ? v1_read_broadcast_grid(rm, rec_va) : max_grid;
+				zero_grid_scanned += 1u;
+				if (rec_groups > gcur)
+				{
+					found_nonzero = true;
+					break;
+				}
+				cur_rec += 1u;
+				gcur = 0ul;
+				l0_prog += 1ul;
+			}
+
+			if (found_nonzero)
+			{
+				uint64_t rem_g = rec_groups - gcur;
+				uint64_t kg = min(min(rem_g, max_u), 0xfffffffful);
+				slices.data[r_slot] = BroadcastSlice(gcur, uint(kg), 0u);
+				ec.slot_entry_point = e;
+				ec.slot_num_records = 1u;
+				ec.slot_records_va = ec.batch_records_va + uint64_t(cur_rec) * ec.batch_records_stride;
+				ec.slot_records_stride = ec.batch_records_stride;
+				uint amp = uint(min(kg, uint64_t(V1_MAX_AMP)));
+				exec_ind.data[r_occ] = v1_make_indirect(1u, 0u, 1u, 1u, amp, REQUIRE_WG_DIVIDER);
+				gcur += kg;
+				l0_prog += kg;
+				if (gcur >= rec_groups)
+				{
+					gcur = 0ul;
+					cur_rec += 1u;
+				}
+			}
+			ec.group_cursor = gcur;
+		}
+	}
+	else if (rm.launch_type == V1_LAUNCH_COALESCING)
+	{
+		uint cf = max(rm.coalesce_factor, 1u);
+		uint64_t rem_g = uint64_t(v1_div_round_up_u32(rem_rec, cf));
+		uint64_t g = min(min(rem_g, max_u), uint64_t(0xffffffffu / cf));
+		uint k = uint(min(uint64_t(rem_rec), g * uint64_t(cf)));
+		slices.data[r_slot] = BroadcastSlice(0ul, 0u, 0u);
+		ec.slot_entry_point = e;
+		ec.slot_num_records = k;
+		ec.slot_records_va = ec.batch_records_va + uint64_t(cur_rec) * ec.batch_records_stride;
+		ec.slot_records_stride = ec.batch_records_stride;
+		exec_ind.data[r_occ] = v1_make_indirect(uint(g), 0u, k, cf, 1u, REQUIRE_WG_DIVIDER);
+		cur_rec += k;
+		l0_prog += uint64_t(k);
+	}
+	else
+	{
+		uint cf = max(rm.coalesce_factor, 1u);
+		uint k = uint(min(uint64_t(rem_rec), min(max_u, 0xfffffffful)));
+		uint wg = v1_div_round_up_u32(k, cf);
+		slices.data[r_slot] = BroadcastSlice(0ul, 0u, 0u);
+		ec.slot_entry_point = e;
+		ec.slot_num_records = k;
+		ec.slot_records_va = ec.batch_records_va + uint64_t(cur_rec) * ec.batch_records_stride;
+		ec.slot_records_stride = ec.batch_records_stride;
+		exec_ind.data[r_occ] = v1_make_indirect(wg, 0u, k, cf, 1u, REQUIRE_WG_DIVIDER);
+		cur_rec += k;
+		l0_prog += uint64_t(k);
+	}
+
+	ec.batch_record_cursor = cur_rec;
+	if (cur_rec >= ec.batch_num_records)
+	{
+		ec.batch_record_cursor = 0u;
+		ec.group_cursor = 0ul;
+		ec.active_reader = r + 1u;
+		l0_prog += 1ul;
+		if (ec.active_reader > oe.reader_count)
+		{
+			uint idx = ec.batch_done_input;
+			uint64_t rec_off = ec.batch_done_record;
+			uint skipped = 0u;
+			while (idx < num_inputs && skipped < 256u)
+			{
+				GPUInput inp = GPUInputRef(inputs_va + uint64_t(idx) * inputs_stride).val;
+				if (inp.entry_point_index < l0.owner_count && uint64_t(inp.num_records) > rec_off)
+					break;
+				idx += 1u;
+				rec_off = 0ul;
+				skipped += 1u;
+			}
+			ec.next_input = idx;
+			ec.next_record = rec_off;
+			ec.flags = 0u;
+			ec.active_reader = 0u;
+			l0_prog += uint64_t(skipped);
+		}
+	}
+	if (l0_prog != 0ul)
+		SchedHeader(ctx.sched_header_va).progress_seq += l0_prog;
+}

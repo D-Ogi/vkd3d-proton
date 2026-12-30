@@ -1,0 +1,311 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_GOOGLE_include_directive : require
+
+#include "cs_workgraph_v1_common.h"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const bool REQUIRE_WG_DIVIDER = true;
+
+layout(push_constant, std430) uniform Registers
+{
+	V1DispatchCtxRef ctx_ref;
+	uint mode;
+	uint arg0;
+} registers;
+
+uint v1_balanced_amp(uint64_t max_grid, uint k_rec)
+{
+	uint amp = uint(min(max_grid, uint64_t(V1_MAX_AMP)));
+	return max(1u, amp >> findMSB(max(k_rec >> V1_AMP_EXTRA_SHIFT, 1u)));
+}
+
+void main()
+{
+	V1DispatchCtx ctx = registers.ctx_ref.ctx;
+	LevelDescArr ldescs = LevelDescArr(ctx.level_desc_va);
+	ExecIndirectArr exec_ind = ExecIndirectArr(ctx.level_exec_indirects_va);
+	uint lane = gl_LocalInvocationIndex;
+
+	if (registers.mode == V1_MODE_LOOP)
+	{
+		for (uint i = lane; i < ctx.total_occurrences; i += 64u)
+			exec_ind.data[i] = v1_zero_indirect();
+	}
+	else
+	{
+		LevelDesc ld = ldescs.data[registers.arg0];
+		for (uint i = lane; i < ld.occ_count; i += 64u)
+			exec_ind.data[ld.occ_base + i] = v1_zero_indirect();
+	}
+
+	barrier();
+
+	if (lane != 0u)
+		return;
+
+	SchedHeader hdr = SchedHeader(ctx.sched_header_va);
+	LevelCursorArr lcurs = LevelCursorArr(ctx.level_cursors_va);
+	uint sel = ~0u;
+
+	if (registers.mode == V1_MODE_LOOP)
+	{
+		for (uint lvl = ctx.num_levels - 1u; lvl >= 1u; lvl--)
+		{
+			if (lcurs.data[lvl].is_active != 0u)
+			{
+				sel = lvl;
+				break;
+			}
+		}
+		if (sel == ~0u)
+		{
+			EntryCursor ec = EntryCursor(ctx.entry_cursor_va);
+			MultiInput mi = MultiInput(ctx.multi_input_va);
+			if (ec.flags != 0u || ec.next_input < mi.num_node_inputs)
+				sel = 0u;
+		}
+		hdr.selected_level = sel;
+		hdr.l0_admit_x = (sel == 0u) ? 1u : 0u;
+		hdr.l0_admit_y = (sel == 0u) ? 1u : 0u;
+		hdr.l0_admit_z = (sel == 0u) ? 1u : 0u;
+		if (sel == ~0u || sel == 0u)
+			return;
+	}
+	else
+	{
+		sel = registers.arg0;
+		hdr.selected_level = sel;
+	}
+
+	OutputGuard guard = OutputGuard(ctx.output_guard_va);
+	uint64_t fp = 0xfffffffffffffffful;
+	uint64_t fe = 0xfffffffffffffffful;
+	uint64_t fo = 0xfffffffffffffffful;
+	bool has_next_level = (sel + 1u < ctx.num_levels);
+
+	if (has_next_level)
+	{
+		PoolCaps pc_next = PoolCapsArr(ctx.pool_caps_va).data[sel + 1u];
+		guard.payload_capacity = pc_next.payload_cap;
+		guard.packed_capacity = pc_next.entries_cap;
+		fp = uint64_t(pc_next.payload_cap);
+		fe = uint64_t(pc_next.entries_cap);
+		fo = uint64_t(pc_next.offsets_cap);
+	}
+	else
+	{
+		guard.payload_capacity = 0u;
+		guard.packed_capacity = 0u;
+	}
+	guard.empty_counts_word_offset = ctx.empty_counts_word_offset;
+
+	LevelCursor cur = lcurs.data[sel];
+	if (cur.is_active == 0u)
+		return;
+
+	LevelDesc ld = ldescs.data[sel];
+	OwnerEntryArr owners = OwnerEntryArr(ctx.level_owners_va);
+	ReaderEntryArr readers = ReaderEntryArr(ctx.owner_readers_va);
+	SlotMetaArr sm = SlotMetaArr(ctx.slot_meta_va);
+	BroadcastSliceArr slices = BroadcastSliceArr(ctx.broadcast_slices_va);
+	PoolCaps pc_self = PoolCapsArr(ctx.pool_caps_va).data[sel];
+	uint64_t ps_base = ctx.pool_states_va + uint64_t(ld.pool_state_byte_off);
+	uint64_t lvl_prog = 0ul;
+	uint zero_grid_scanned = 0u;
+
+	while (cur.node_idx < ld.owner_count)
+	{
+		OwnerEntry oe = owners.data[ld.owner_table_offset + cur.node_idx];
+		uint64_t total_records = 0ul;
+		uint linear_base = 0u;
+		bool is_empty_owner = (oe.empty_local_idx != ~0u);
+
+		if (is_empty_owner)
+		{
+			uint64_t eaddr = ps_base + uint64_t(v1_pool_empty_count_byte_off(ld.owner_count, oe.empty_local_idx));
+			uint lo = U32Ref(eaddr).val;
+			uint hi = U32Ref(eaddr + 4ul).val;
+			total_records = (uint64_t(hi) << 32u) | uint64_t(lo);
+		}
+		else
+		{
+			total_records = uint64_t(U32Ref(ps_base + uint64_t(v1_pool_nonempty_byte_off(cur.node_idx))).val);
+			linear_base = U32Ref(ps_base + uint64_t(v1_pool_linear_base_byte_off(ld.owner_count, cur.node_idx))).val;
+		}
+
+		if (total_records == 0ul || cur.record_cursor >= total_records)
+		{
+			cur.record_cursor = 0ul;
+			cur.group_cursor = 0ul;
+			cur.reader_idx = 0u;
+			cur.node_idx += 1u;
+			lvl_prog += 1ul;
+			continue;
+		}
+
+		uint r = cur.reader_idx;
+		uint r_slot = (r == 0u) ? oe.slot : readers.data[oe.reader_table_offset + r - 1u].slot;
+		uint r_occ = (r == 0u) ? oe.occ_idx : readers.data[oe.reader_table_offset + r - 1u].occ_idx;
+		SlotMeta rm = sm.data[r_slot];
+		uint64_t rem_rec = total_records - cur.record_cursor;
+		bool has_dem = has_next_level && v1_has_demand(rm);
+		uint64_t max_u = has_dem ? v1_max_units_fit(rm, fp, fe, fo) : 0xfffffffffffffffful;
+		bool partial = false;
+
+		if (rm.launch_type == V1_LAUNCH_BROADCASTING)
+		{
+			uint64_t max_grid = uint64_t(rm.grid_x) * uint64_t(rm.grid_y) * uint64_t(rm.grid_z);
+			if (cur.group_cursor == 0ul && (!has_dem || (max_grid > 0ul && max_u >= max_grid)))
+			{
+				uint64_t fit = has_dem ? min(rem_rec, max_u / max_grid) : rem_rec;
+				uint k = uint(min(fit, 0xfffffffful));
+				if (k == 0u)
+					break;
+				if (has_dem)
+				{
+					uint64_t charged = uint64_t(k) * max_grid;
+					fp -= charged * rm.w_payload;
+					fe -= charged * rm.w_entries;
+					fo -= charged * rm.w_offsets;
+				}
+				slices.data[r_slot] = BroadcastSlice(0ul, 0u, 0u);
+				uint amp = v1_balanced_amp(max(max_grid, 1ul), k);
+				uint base = is_empty_owner ? 0u : (linear_base + uint(cur.record_cursor));
+				exec_ind.data[r_occ] = v1_make_indirect(k, base, base + k, 1u, amp, REQUIRE_WG_DIVIDER);
+				cur.record_cursor += uint64_t(k);
+				lvl_prog += uint64_t(k);
+				if (cur.record_cursor < total_records)
+					partial = true;
+			}
+			else
+			{
+				uint64_t rec_groups = 0ul;
+				bool found_nonzero = false;
+				while (cur.record_cursor < total_records && zero_grid_scanned < V1_MAX_SCAN_PER_PASS)
+				{
+					if (is_empty_owner)
+						rec_groups = max_grid;
+					else
+					{
+						uint poff = U32Arr(pc_self.unrolled_offsets_va).data[linear_base + uint(cur.record_cursor)];
+						rec_groups = v1_read_broadcast_grid(rm, pc_self.payload_va + uint64_t(poff));
+					}
+					zero_grid_scanned += 1u;
+					if (rec_groups > cur.group_cursor)
+					{
+						found_nonzero = true;
+						break;
+					}
+					cur.record_cursor += 1ul;
+					cur.group_cursor = 0ul;
+					lvl_prog += 1ul;
+				}
+
+				if (found_nonzero)
+				{
+					uint64_t rem_g = rec_groups - cur.group_cursor;
+					uint64_t kg = min(min(rem_g, max_u), 0xfffffffful);
+					if (kg == 0ul)
+						break;
+					if (has_dem)
+					{
+						fp -= kg * rm.w_payload;
+						fe -= kg * rm.w_entries;
+						fo -= kg * rm.w_offsets;
+					}
+					slices.data[r_slot] = BroadcastSlice(cur.group_cursor, uint(kg), 0u);
+					uint amp = uint(min(kg, uint64_t(V1_MAX_AMP)));
+					uint base = is_empty_owner ? 0u : (linear_base + uint(cur.record_cursor));
+					exec_ind.data[r_occ] = v1_make_indirect(1u, base, base + 1u, 1u, amp, REQUIRE_WG_DIVIDER);
+					cur.group_cursor += kg;
+					lvl_prog += kg;
+					if (cur.group_cursor >= rec_groups)
+					{
+						cur.group_cursor = 0ul;
+						cur.record_cursor += 1ul;
+					}
+					partial = true;
+				}
+				else if (cur.record_cursor < total_records)
+				{
+					partial = true;
+				}
+			}
+		}
+		else if (rm.launch_type == V1_LAUNCH_COALESCING)
+		{
+			uint cf = max(rm.coalesce_factor, 1u);
+			uint64_t rem_g = (rem_rec + uint64_t(cf) - 1ul) / uint64_t(cf);
+			uint64_t g = min(min(rem_g, max_u), uint64_t(0xffffffffu / cf));
+			if (g == 0ul)
+				break;
+			uint k = uint(min(rem_rec, g * uint64_t(cf)));
+			if (has_dem)
+			{
+				fp -= g * rm.w_payload;
+				fe -= g * rm.w_entries;
+				fo -= g * rm.w_offsets;
+			}
+			slices.data[r_slot] = BroadcastSlice(0ul, 0u, 0u);
+			uint base = is_empty_owner ? 0u : (linear_base + uint(cur.record_cursor));
+			exec_ind.data[r_occ] = v1_make_indirect(uint(g), base, base + k, cf, 1u, REQUIRE_WG_DIVIDER);
+			cur.record_cursor += uint64_t(k);
+			lvl_prog += uint64_t(k);
+			if (cur.record_cursor < total_records)
+				partial = true;
+		}
+		else
+		{
+			uint cf = max(rm.coalesce_factor, 1u);
+			uint k = uint(min(rem_rec, min(max_u, 0xfffffffful)));
+			if (k == 0u)
+				break;
+			if (has_dem)
+			{
+				fp -= uint64_t(k) * rm.w_payload;
+				fe -= uint64_t(k) * rm.w_entries;
+				fo -= uint64_t(k) * rm.w_offsets;
+			}
+			slices.data[r_slot] = BroadcastSlice(0ul, 0u, 0u);
+			uint wg = v1_div_round_up_u32(k, cf);
+			uint base = is_empty_owner ? 0u : (linear_base + uint(cur.record_cursor));
+			exec_ind.data[r_occ] = v1_make_indirect(wg, base, base + k, cf, 1u, REQUIRE_WG_DIVIDER);
+			cur.record_cursor += uint64_t(k);
+			lvl_prog += uint64_t(k);
+			if (cur.record_cursor < total_records)
+				partial = true;
+		}
+
+		if (cur.record_cursor >= total_records)
+		{
+			cur.record_cursor = 0ul;
+			cur.group_cursor = 0ul;
+			cur.reader_idx += 1u;
+			lvl_prog += 1ul;
+			if (cur.reader_idx > oe.reader_count)
+			{
+				cur.reader_idx = 0u;
+				cur.node_idx += 1u;
+			}
+		}
+
+		if (partial || zero_grid_scanned >= V1_MAX_SCAN_PER_PASS)
+			break;
+	}
+
+	if (cur.node_idx >= ld.owner_count)
+	{
+		cur.is_active = 0u;
+		lvl_prog += 1ul;
+		// O(1) pool reset (0 bytes copied): mark pool_states[sel].active = 0.
+		U32Ref(ps_base + 8ul).val = 0u;
+	}
+
+	if (lvl_prog != 0ul)
+		hdr.progress_seq += lvl_prog;
+	lcurs.data[sel] = cur;
+}

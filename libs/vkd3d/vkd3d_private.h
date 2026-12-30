@@ -6621,6 +6621,14 @@ struct vkd3d_workgraph_indirect_pipeline
     VkPipeline vk_pipeline;
 };
 
+/* Variant 1 non-dropping backing-memory work graph scheduler push constants (16 bytes). */
+struct vkd3d_workgraph_v1_push_args
+{
+    VkDeviceAddress ctx_va;
+    uint32_t mode;
+    uint32_t arg0;
+};
+
 struct vkd3d_workgraph_indirect_ops
 {
     VkPipelineLayout vk_setup_gpu_input_layout;
@@ -6631,14 +6639,11 @@ struct vkd3d_workgraph_indirect_ops
     VkPipeline vk_setup_gpu_input_pipeline;
     VkPipeline vk_payload_offset_pipeline;
     VkPipeline vk_complete_compaction_pipeline;
-    VkPipelineLayout vk_multi_gpu_input_prepare_layout;
-    VkPipelineLayout vk_multi_gpu_input_copy_layout;
-    VkPipeline vk_multi_gpu_input_prepare_pipeline;
-    VkPipeline vk_multi_gpu_input_copy_pipeline;
-    VkPipelineLayout vk_drain_layout;
-    VkPipeline vk_drain_pipeline;
-    VkPipelineLayout vk_pool_layout;
-    VkPipeline vk_pool_pipeline;
+    VkPipelineLayout vk_v1_layout;
+    VkPipeline vk_v1_l0_admit_pipeline;
+    VkPipeline vk_v1_admit_pipeline;
+    VkPipeline vk_v1_finalize_pipeline;
+    VkPipeline vk_v1_loop_tail_pipeline;
     /* amdgpu-wddm fork: the distributor splits the workgroups of a node into a primary dispatch of WG_DIVIDER groups
      * and a secondary dispatch (REQUIRE_WG_DIVIDER). */
     bool require_wg_divider;
@@ -6750,12 +6755,11 @@ void vkd3d_meta_get_workgraph_payload_offset_pipeline(struct vkd3d_meta_ops *met
         struct vkd3d_workgraph_meta_pipeline_info *info);
 void vkd3d_meta_get_workgraph_complete_compaction_pipeline(struct vkd3d_meta_ops *meta_ops,
         struct vkd3d_workgraph_meta_pipeline_info *info);
-void vkd3d_meta_get_workgraph_multi_gpu_input_pipelines(struct vkd3d_meta_ops *meta_ops,
-        struct vkd3d_workgraph_meta_pipeline_info *prepare, struct vkd3d_workgraph_meta_pipeline_info *copy);
-void vkd3d_meta_get_workgraph_drain_pipeline(struct vkd3d_meta_ops *meta_ops,
-        struct vkd3d_workgraph_meta_pipeline_info *info);
-void vkd3d_meta_get_workgraph_pool_pipeline(struct vkd3d_meta_ops *meta_ops,
-        struct vkd3d_workgraph_meta_pipeline_info *info);
+void vkd3d_meta_get_workgraph_v1_pipelines(struct vkd3d_meta_ops *meta_ops,
+        struct vkd3d_workgraph_meta_pipeline_info *l0_admit,
+        struct vkd3d_workgraph_meta_pipeline_info *admit,
+        struct vkd3d_workgraph_meta_pipeline_info *finalize,
+        struct vkd3d_workgraph_meta_pipeline_info *loop_tail);
 
 static inline uint32_t vkd3d_meta_get_workgraph_setup_gpu_input_workgroup_size(void)
 {

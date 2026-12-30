@@ -35,6 +35,7 @@
 #define VKD3D_WG_V1_PAYLOAD_LIMIT        ((uint64_t)UINT32_MAX)
 #define VKD3D_WG_V1_DEFAULT_MAX_BACKING  (256ull * 1024ull * 1024ull)
 #define VKD3D_WG_V1_NO_PROGRESS_LIMIT    2u
+#define VKD3D_WG_V1_MAX_SCAN_PER_PASS    4096u
 
 #define VKD3D_WG_V1_SCHED_FLAG_NO_PROGRESS_ABORT      0x1u
 #define VKD3D_WG_OUTPUT_GUARD_FLAG_NO_PROGRESS_ABORT  0x2u
@@ -57,7 +58,8 @@ struct vkd3d_wg_broadcast_slice
 
 /* 64-byte scheduler header in BackingMemory; offset 0 is the conditional rendering predicate.
  * progress_seq is a 64-bit monotonic counter incremented across EVERY node and EVERY level
- * (payload records, empty records, broadcast slices, input/owner skips, and level completion). */
+ * (payload records, empty records, broadcast slices, bounded <= 4096 input/zero-grid scans,
+ * owner skips, and level completion). */
 struct vkd3d_wg_v1_sched_header
 {
     uint32_t pending;
@@ -187,6 +189,53 @@ struct vkd3d_wg_v1_loop_targets
     uint64_t exit_va;
     uint32_t exit_cdw;
     uint32_t pad;
+};
+
+/* 208-byte per-dispatch Variant 1 GPU context uploaded once per DispatchGraph. */
+struct vkd3d_wg_v1_dispatch_ctx
+{
+    uint64_t atomics_va;
+    uint64_t empty_staging_va;
+    uint64_t trailer_pkt_va;
+    uint64_t sched_header_va;
+    uint64_t expander_dispatch_va;
+    uint64_t entry_cursor_va;
+    uint64_t level_cursors_va;
+    uint64_t pool_states_va;
+    uint64_t expander_commands_va;
+    uint64_t level_exec_indirects_va;
+    uint64_t broadcast_slices_va;
+    uint64_t slot_meta_va;
+    uint64_t level_desc_va;
+    uint64_t level_owners_va;
+    uint64_t owner_readers_va;
+    uint64_t output_guard_va;
+    uint64_t pool_caps_va;
+    uint64_t multi_input_va;
+    uint64_t staging_va;
+    uint64_t staging_size;
+    uint64_t lost_records_va;
+    uint64_t loop_targets_va;
+    uint64_t abort_status_va;
+    uint32_t num_levels;
+    uint32_t num_pipelines;
+    uint32_t total_occurrences;
+    uint32_t empty_counts_word_offset;
+    uint32_t pool_states_words;
+    uint32_t pad0;
+};
+
+enum vkd3d_wg_v1_mode
+{
+    VKD3D_WG_V1_MODE_PROLOGUE = 0,
+    VKD3D_WG_V1_MODE_LOOP     = 1,
+};
+
+enum vkd3d_wg_v1_tail_mode
+{
+    VKD3D_WG_V1_TAIL_INIT           = 0,
+    VKD3D_WG_V1_TAIL_PROLOGUE_CHECK = 1,
+    VKD3D_WG_V1_TAIL_LOOP_PM4       = 2,
 };
 
 struct vkd3d_wg_v1_region
