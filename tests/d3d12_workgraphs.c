@@ -8448,6 +8448,18 @@ void test_workgraph_cross_group_sharing_counter(void)
         ok(hr == S_OK && pso, "Failed to create fixed-grid state object with record grid, hr %#x.\n", (int)hr);
         if (pso)
             ID3D12StateObject_Release(pso);
+
+        /* A record field does not turn NodeDispatchGrid into NodeMaxDispatchGrid. */
+        grid_override.pDispatchGrid = NULL;
+        grid_override.pMaxDispatchGrid = grid;
+        pso = NULL;
+        vkd3d_test_set_context("fixed SV_DispatchGrid rejects max-grid override");
+        hr = ID3D12Device5_CreateStateObject(context.device, &pso_desc,
+                &IID_ID3D12StateObject, (void **)&pso);
+        ok(hr == E_INVALIDARG || (!workgraph_is_vkd3d_proton(context.device) && hr == E_OUTOFMEMORY),
+                "Fixed record-grid accepted a max-grid override, hr %#x.\n", (int)hr);
+        if (pso)
+            ID3D12StateObject_Release(pso);
     }
 
     vkd3d_test_set_context(NULL);
