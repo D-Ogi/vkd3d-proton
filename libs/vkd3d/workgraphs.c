@@ -473,6 +473,20 @@ struct d3d12_wg_payload_expander_meta
 /* Many similarities to ray-tracing state objects, but the implementations are vastly different
  * to the point that there will just be more of a headache to try merging the two implementations into one.
  * This object represents a single work graph. A state object may hold many work graphs. */
+/* Half-open slice of one padded node family, in entry point (not public node) order.
+ * The declared DXIL size stays intact, including UINT32_MAX for unbounded outputs. */
+struct d3d12_wg_output_range
+{
+    uint32_t base, span, max_records;
+    bool sparse, missing_tail, shared_budget, overridden;
+};
+
+struct d3d12_wg_node_link
+{
+    struct d3d12_wg_output_range *outputs;
+    bool is_entry;
+};
+
 struct d3d12_wg_state_object_program
 {
     const WCHAR *name;
@@ -600,6 +614,9 @@ struct d3d12_wg_state_object_program
     unsigned int *node_order;
     unsigned int node_order_count;
     bool *node_in_graph;
+    struct d3d12_wg_node_link *links;
+    bool needs_presence_table;
+    VkDeviceAddress presence_va;
 };
 
 struct d3d12_wg_state_object_module
@@ -643,6 +660,17 @@ struct d3d12_wg_state_object_data
     size_t export_order_count;
 };
 
+static void d3d12_wg_free_links(struct d3d12_wg_state_object_program *program)
+{
+    size_t i;
+    if (!program->links)
+        return;
+    for (i = 0; i < program->num_nodes; i++)
+        vkd3d_free(program->links[i].outputs);
+    vkd3d_free(program->links);
+    program->links = NULL;
+}
+
 static void d3d12_wg_state_object_free_programs(
         struct d3d12_wg_state_object_program *programs, size_t count, struct d3d12_device *device)
 {
@@ -679,6 +707,7 @@ static void d3d12_wg_state_object_free_programs(
         vkd3d_free(programs[i].recursion_slot_base);
         vkd3d_free(programs[i].node_order);
         vkd3d_free(programs[i].node_in_graph);
+        d3d12_wg_free_links(&programs[i]);
     }
     vkd3d_free(programs);
 }
@@ -722,8 +751,8 @@ static void d3d12_wg_state_object_cleanup_data(
  *   in GPU memory, are the indices of the runtime;
  * - a node that the engine makes an entry point, but that pEntrypoints does not list, is refused;
  * - no local root arguments table index is assigned automatically, because the runtime assigned them;
- * - a rename, a shared input or an output override that differs from the shader is refused (E_NOTIMPL), because the
- *   engine applies none of them. An override that is equal to the shader has no effect. */
+ * - resolve outputs against the listed nodes only, respecting output names and sparse overrides.
+ *   Input renames and changed input sharing are still unsupported. */
 #define VKD3D_WORK_GRAPH_FLAG_DDI_ORDER_AMDGPU_WDDM 0x80000000u
 
 static HRESULT d3d12_wg_state_object_parse_subobject(
@@ -994,18 +1023,80 @@ static HRESULT d3d12_wg_state_object_parse_subobject(
     return S_OK;
 }
 
-static uint32_t d3d12_work_graph_find_array_size_by_id(
-        const struct vkd3d_shader_library_entry_point *entries,
-        size_t entry_count, const char *node_id)
+/* Find the end of the family once. Rearrangement pads even the leading holes,
+ * so a nonzero NodeID base requires no search per element or speculative ID addition. */
+static HRESULT d3d12_wg_resolve_output(const struct d3d12_wg_state_object_data *data,
+        const struct vkd3d_shader_node_output_data *output, const D3D12_NODE_OUTPUT_OVERRIDES *override,
+        struct d3d12_wg_output_range *range)
 {
+    const D3D12_NODE_ID *name = override ? override->pNewName : NULL;
+    uint32_t first = name ? name->ArrayIndex : output->node_array_index;
+    uint32_t size = output->node_array_size ? output->node_array_size : 1;
+    const struct vkd3d_shader_node_input_data *input;
     size_t i;
 
-    /* Can assume the entries are sorted by name and array index at this point. */
-    for (i = entry_count; i; i--)
-        if (entries[i - 1].node_input && strcmp(entries[i - 1].node_input->node_id, node_id) == 0)
-            return entries[i - 1].node_input->node_array_index + 1;
+    if (name ? !name->Name : !output->node_id)
+        return E_INVALIDARG;
 
-    return UINT32_MAX;
+    range->max_records = output->max_records;
+    /* DXIL reflection gives us zero for MaxRecordsSharedWith, without an owner index. */
+    range->shared_budget = !output->max_records;
+    range->sparse = output->sparse_array || size == UINT32_MAX;
+    if (override && override->pAllowSparseNodes)
+    {
+        range->sparse = !!*override->pAllowSparseNodes;
+        if (!range->sparse && size == UINT32_MAX)
+            return E_INVALIDARG;
+    }
+
+    range->base = range->span = 0;
+    for (i = data->entry_points_count; i; i--)
+    {
+        input = data->entry_points[i - 1].node_input;
+        if (!input || (name ? !vkd3d_export_strequal_mixed(name->Name, input->node_id)
+                : strcmp(output->node_id, input->node_id)))
+            continue;
+        if (input->node_array_index >= first)
+        {
+            if (input->node_array_index >= i)
+                return E_INVALIDARG;
+            range->base = (uint32_t)(i - 1) - (input->node_array_index - first);
+            range->span = min(size, (uint32_t)i - range->base);
+        }
+        break;
+    }
+    /* A missing dense target matters only when the producer belongs to this graph. */
+    range->missing_tail = !range->sparse && range->span < size;
+    return S_OK;
+}
+
+static HRESULT d3d12_wg_init_links(const struct d3d12_wg_state_object_data *data,
+        struct d3d12_wg_state_object_program *program)
+{
+    const struct vkd3d_shader_library_entry_point *entry;
+    struct d3d12_wg_node_link *link;
+    size_t i, j;
+    HRESULT hr;
+
+    if (!(program->links = vkd3d_calloc(max(program->num_nodes, 1u), sizeof(*program->links))))
+        return E_OUTOFMEMORY;
+
+    for (i = 0; i < program->num_nodes; i++)
+    {
+        entry = &data->entry_points[i];
+        if (!entry->node_input)
+            continue;
+        link = &program->links[i];
+        link->is_entry = entry->node_input->is_program_entry;
+        if (!entry->node_outputs_count)
+            continue;
+        if (!(link->outputs = vkd3d_calloc(entry->node_outputs_count, sizeof(*link->outputs))))
+            return E_OUTOFMEMORY;
+        for (j = 0; j < entry->node_outputs_count; j++)
+            if (FAILED(hr = d3d12_wg_resolve_output(data, &entry->node_outputs[j], NULL, &link->outputs[j])))
+                return hr;
+    }
+    return S_OK;
 }
 
 static uint32_t d3d12_work_graph_find_node_by_id(
@@ -1059,9 +1150,9 @@ static HRESULT d3d12_wg_state_object_program_add_outputs_to_level(
         unsigned int entry_point_index,
         unsigned int level)
 {
-    const struct vkd3d_shader_node_output_data *output;
+    const struct d3d12_wg_output_range *range;
     struct vkd3d_shader_library_entry_point *entry;
-    uint32_t node_array_size, node_index;
+    uint32_t node_index;
     unsigned int i, j;
     HRESULT hr;
 
@@ -1069,31 +1160,17 @@ static HRESULT d3d12_wg_state_object_program_add_outputs_to_level(
 
     for (i = 0; i < entry->node_outputs_count; i++)
     {
-        output = &entry->node_outputs[i];
-
-        /* Checked on the outside for now as well. */
-        if (output->node_array_size == UINT32_MAX)
+        range = &program->links[program->slot_entry[entry_point_index]].outputs[i];
+        if (range->missing_tail)
+            return E_INVALIDARG;
+        for (j = 0; j < range->span; j++)
         {
-            FIXME("Unbounded array size is not supported.\n");
-            return E_NOTIMPL;
-        }
-
-        node_array_size = output->node_array_size ? output->node_array_size : 1;
-
-        for (j = 0; j < node_array_size; j++)
-        {
-            node_index = d3d12_work_graph_find_node_by_id(
-                    data->entry_points, data->entry_points_count,
-                    output->node_id, output->node_array_index + j);
-
-            /* We handle recursion separately. */
+            node_index = range->base + j;
             if (node_index == program->slot_entry[entry_point_index])
                 continue;
-
-            if (node_index == UINT32_MAX)
+            if (!program->node_in_graph[node_index])
             {
-                /* It's okay if we don't find the input in sparse mode. */
-                if (output->sparse_array)
+                if (range->sparse)
                     continue;
                 return E_INVALIDARG;
             }
@@ -1141,7 +1218,7 @@ static HRESULT d3d12_wg_state_object_program_add_node_to_level(
     exec->nodes[exec->nodes_count++] = entry_point_index;
     program->num_levels = max(program->num_levels, level + 1);
 
-    if (!is_recursing)
+    if (!is_recursing && program->recursion_slot_base[entry_point_index] != UINT32_MAX)
     {
         /* amdgpu-wddm fork: depth i + 1 of this chain runs from its own slot. */
         for (i = 0; i < entry->node_input->recursion_factor; i++)
@@ -1197,8 +1274,8 @@ static int entry_point_compare_func(const void *a_, const void *b_)
     const struct vkd3d_shader_library_entry_point *a = a_;
     const struct vkd3d_shader_library_entry_point *b = b_;
     const char *a_name, *b_name;
-    int32_t a_index;
-    int32_t b_index;
+    uint32_t a_index;
+    uint32_t b_index;
     int sort_key;
 
     a_name = (a->node_input && a->node_input->node_id) ? a->node_input->node_id : "";
@@ -1244,7 +1321,7 @@ static HRESULT d3d12_wg_state_object_rearrange_entry_points(struct d3d12_wg_stat
     struct vkd3d_shader_library_entry_point *new_entries;
     const struct vkd3d_shader_library_entry_point *entry;
     const struct vkd3d_shader_library_entry_point *next;
-    size_t padded_entry_points = 0;
+    uint64_t padded_entry_points = 0;
     size_t padded_entry_offset = 0;
     size_t i;
 
@@ -1274,7 +1351,7 @@ static HRESULT d3d12_wg_state_object_rearrange_entry_points(struct d3d12_wg_stat
         if (i + 1 == data->entry_points_count)
         {
             if (data->entry_points[i].node_input)
-                padded_entry_points += data->entry_points[i].node_input->node_array_index + 1;
+                padded_entry_points += (uint64_t)data->entry_points[i].node_input->node_array_index + 1;
         }
         else
         {
@@ -1284,18 +1361,22 @@ static HRESULT d3d12_wg_state_object_rearrange_entry_points(struct d3d12_wg_stat
             if (entry->node_input && next->node_input)
             {
                 if (strcmp(entry->node_input->node_id, next->node_input->node_id) != 0)
-                    padded_entry_points += entry->node_input->node_array_index + 1;
+                    padded_entry_points += (uint64_t)entry->node_input->node_array_index + 1;
                 else if (entry->node_input->node_array_index == next->node_input->node_array_index)
                     return E_INVALIDARG;
             }
         }
     }
 
-    /* No need to do anything fancy. */
-    if (padded_entry_points == data->entry_points_count)
+    if (padded_entry_points > 0xffffff || padded_entry_points > SIZE_MAX / sizeof(*new_entries))
+        return E_INVALIDARG;
+
+    /* Non-node exports must not cancel out leading holes. */
+    if (padded_entry_points == data->entry_points_count && data->export_order_count == data->entry_points_count)
         return S_OK;
 
-    new_entries = vkd3d_malloc(sizeof(*new_entries) * padded_entry_points);
+    if (!(new_entries = vkd3d_malloc(sizeof(*new_entries) * (size_t)padded_entry_points)))
+        return E_OUTOFMEMORY;
 
     for (i = 0; i < data->entry_points_count; i++)
     {
@@ -1306,10 +1387,10 @@ static HRESULT d3d12_wg_state_object_rearrange_entry_points(struct d3d12_wg_stat
         if (!node_input)
             continue;
 
-        if (i != 0)
-            prev_input = data->entry_points[i - 1].node_input;
+        if (padded_entry_offset)
+            prev_input = new_entries[padded_entry_offset - 1].node_input;
 
-        if (i == 0 || !prev_input || strcmp(node_input->node_id, prev_input->node_id) != 0)
+        if (!prev_input || strcmp(node_input->node_id, prev_input->node_id) != 0)
             pad_count = node_input->node_array_index;
         else
             pad_count = node_input->node_array_index - prev_input->node_array_index - 1;
@@ -1321,14 +1402,16 @@ static HRESULT d3d12_wg_state_object_rearrange_entry_points(struct d3d12_wg_stat
         }
 
         new_entries[padded_entry_offset++] = data->entry_points[i];
+        memset(&data->entry_points[i], 0, sizeof(data->entry_points[i]));
     }
 
     assert(padded_entry_offset == padded_entry_points);
 
-    /* The entries themselves are pilfered. */
-    vkd3d_free(data->entry_points);
+    /* Node exports moved to new_entries. Release the remaining non-node exports. */
+    vkd3d_shader_dxil_free_library_entry_points(data->entry_points, data->entry_points_count);
     data->entry_points = new_entries;
-    data->entry_points_count = padded_entry_points;
+    data->entry_points_count = (size_t)padded_entry_points;
+    data->entry_points_size = (size_t)padded_entry_points;
 
     return S_OK;
 }
@@ -1351,17 +1434,11 @@ static bool d3d12_wg_node_id_equal(const D3D12_NODE_ID *id, const char *name, ui
             id->ArrayIndex == array_index;
 }
 
-/* amdgpu-wddm fork: with VKD3D_WORK_GRAPH_FLAG_DDI_ORDER_AMDGPU_WDDM the overrides are the final properties of the
- * node. The engine applies no rename, no shared input and no output override, so each of them must be what the shader
- * declares. A smaller output budget than the declared one is accepted: the engine sizes for the declared one. */
+/* Input renaming and input sharing must still match the original shader in the DDI path. */
 static HRESULT d3d12_wg_state_object_check_ddi_overrides(const struct vkd3d_shader_library_entry_point *entry,
-        const D3D12_NODE_ID *new_name, const D3D12_NODE_ID *share_input_of,
-        UINT num_output_overrides, const D3D12_NODE_OUTPUT_OVERRIDES *output_overrides)
+        const D3D12_NODE_ID *new_name, const D3D12_NODE_ID *share_input_of)
 {
     const struct vkd3d_shader_node_input_data *input = entry->node_input;
-    const struct vkd3d_shader_node_output_data *output;
-    const D3D12_NODE_OUTPUT_OVERRIDES *o;
-    UINT i;
 
     if (new_name && !d3d12_wg_node_id_equal(new_name, input->node_id, input->node_array_index))
     {
@@ -1378,26 +1455,52 @@ static HRESULT d3d12_wg_state_object_check_ddi_overrides(const struct vkd3d_shad
         return E_NOTIMPL;
     }
 
-    for (i = 0; i < num_output_overrides; i++)
-    {
-        o = &output_overrides[i];
-        if (o->OutputIndex >= entry->node_outputs_count)
-        {
-            ERR("Node %s[%u] has no output %u.\n", input->node_id, input->node_array_index, o->OutputIndex);
-            return E_INVALIDARG;
-        }
+    return S_OK;
+}
 
-        output = &entry->node_outputs[o->OutputIndex];
-        if ((o->pNewName && !d3d12_wg_node_id_equal(o->pNewName, output->node_id, output->node_array_index)) ||
-                (o->pAllowSparseNodes && *o->pAllowSparseNodes && !output->sparse_array) ||
-                (o->pMaxRecords && *o->pMaxRecords > output->max_records))
+static HRESULT d3d12_wg_apply_output_overrides(const struct d3d12_wg_state_object_data *data,
+        const struct vkd3d_shader_library_entry_point *entry, struct d3d12_wg_node_link *link,
+        UINT count, const D3D12_NODE_OUTPUT_OVERRIDES *overrides)
+{
+    struct d3d12_wg_output_range *range;
+    const D3D12_NODE_OUTPUT_OVERRIDES *o;
+    HRESULT hr;
+    UINT i, owner;
+
+    if (count > entry->node_outputs_count || (count && !overrides))
+        return E_INVALIDARG;
+    for (i = 0; i < count; i++)
+    {
+        o = &overrides[i];
+        if (o->OutputIndex >= entry->node_outputs_count || (o->pMaxRecords && o->pMaxRecordsSharedWithOutputIndex))
+            return E_INVALIDARG;
+        range = &link->outputs[o->OutputIndex];
+        if (range->overridden)
+            return E_INVALIDARG;
+        if (FAILED(hr = d3d12_wg_resolve_output(data, &entry->node_outputs[o->OutputIndex], o, range)))
+            return hr;
+        range->overridden = true;
+        if (o->pMaxRecords)
         {
-            ERR("Output %u of node %s[%u] differs from the shader, which is not implemented.\n", o->OutputIndex,
-                    input->node_id, input->node_array_index);
-            return E_NOTIMPL;
+            range->max_records = *o->pMaxRecords;
+            range->shared_budget = false;
         }
+        else if (o->pMaxRecordsSharedWithOutputIndex)
+            range->shared_budget = true;
     }
 
+    /* A shared budget must refer directly to a private budget. Resolve it only
+     * after the owner has received its final MaxRecords, in either array order. */
+    for (i = 0; i < count; i++)
+    {
+        o = &overrides[i];
+        if (!o->pMaxRecordsSharedWithOutputIndex)
+            continue;
+        owner = *o->pMaxRecordsSharedWithOutputIndex;
+        if (owner >= entry->node_outputs_count || link->outputs[owner].shared_budget)
+            return E_INVALIDARG;
+        link->outputs[o->OutputIndex].max_records = link->outputs[owner].max_records;
+    }
     return S_OK;
 }
 
@@ -1412,6 +1515,7 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
 
     for (i = 0; i < program->explicit_defined_nodes_count; i++)
     {
+        struct d3d12_wg_node_link *link;
         const D3D12_SHADER_NODE *shader_node;
         const D3D12_NODE *node;
 
@@ -1440,23 +1544,25 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
             return E_INVALIDARG;
         }
 
+        link = &program->links[entry - data->entry_points];
         switch (shader_node->OverridesType)
         {
             case D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH:
             {
                 const D3D12_BROADCASTING_LAUNCH_OVERRIDES *override = shader_node->pBroadcastingLaunchOverrides;
+                if (FAILED(hr = d3d12_wg_apply_output_overrides(data, entry, link,
+                        override->NumOutputOverrides, override->pOutputOverrides)))
+                    return hr;
                 if (ddi)
                 {
                     if (FAILED(hr = d3d12_wg_state_object_check_ddi_overrides(entry, override->pNewName,
-                            override->pShareInputOf, override->NumOutputOverrides, override->pOutputOverrides)))
+                            override->pShareInputOf)))
                         return hr;
                 }
                 else
                 {
-                    if (override->NumOutputOverrides || override->pShareInputOf || override->pNewName)
+                    if (override->pShareInputOf || override->pNewName)
                         program->pool_ignored_overrides = true;
-                    if (override->NumOutputOverrides)
-                        FIXME("Output overrides not supported yet.\n");
                     if (override->pShareInputOf)
                         FIXME("ShaderInputOf overrides not supported yet.\n");
                     if (override->pNewName)
@@ -1487,9 +1593,9 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
 
                 if (override->pProgramEntry)
                 {
-                    entry->node_input->is_program_entry = *override->pProgramEntry;
+                    link->is_entry = !!*override->pProgramEntry;
                     TRACE("Overriding export %s IsProgramEntry %u\n",
-                            debugstr_w(shader_node->Shader), entry->node_input->is_program_entry);
+                            debugstr_w(shader_node->Shader), link->is_entry);
                 }
 
                 if (override->pLocalRootArgumentsTableIndex)
@@ -1509,18 +1615,19 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
             case D3D12_NODE_OVERRIDES_TYPE_COMMON_COMPUTE:
             {
                 const D3D12_COALESCING_LAUNCH_OVERRIDES *override = shader_node->pCoalescingLaunchOverrides;
+                if (FAILED(hr = d3d12_wg_apply_output_overrides(data, entry, link,
+                        override->NumOutputOverrides, override->pOutputOverrides)))
+                    return hr;
                 if (ddi)
                 {
                     if (FAILED(hr = d3d12_wg_state_object_check_ddi_overrides(entry, override->pNewName,
-                            override->pShareInputOf, override->NumOutputOverrides, override->pOutputOverrides)))
+                            override->pShareInputOf)))
                         return hr;
                 }
                 else
                 {
-                    if (override->NumOutputOverrides || override->pShareInputOf || override->pNewName)
+                    if (override->pShareInputOf || override->pNewName)
                         program->pool_ignored_overrides = true;
-                    if (override->NumOutputOverrides)
-                        FIXME("Output overrides not supported yet.\n");
                     if (override->pShareInputOf)
                         FIXME("ShaderInputOf overrides not supported yet.\n");
                     if (override->pNewName)
@@ -1529,9 +1636,9 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
 
                 if (override->pProgramEntry)
                 {
-                    entry->node_input->is_program_entry = *override->pProgramEntry;
+                    link->is_entry = !!*override->pProgramEntry;
                     TRACE("Overriding export %s IsProgramEntry %u\n",
-                            debugstr_w(shader_node->Shader), entry->node_input->is_program_entry);
+                            debugstr_w(shader_node->Shader), link->is_entry);
                 }
 
                 if (override->pLocalRootArgumentsTableIndex)
@@ -1653,8 +1760,8 @@ static HRESULT d3d12_wg_state_object_population_expand(const struct d3d12_wg_sta
         struct d3d12_wg_state_object_program *program, bool *expanded, unsigned int entry_index)
 {
     const struct vkd3d_shader_library_entry_point *entry = &data->entry_points[entry_index];
-    const struct vkd3d_shader_node_output_data *output;
-    uint32_t node_array_size, node_index;
+    const struct d3d12_wg_output_range *range;
+    uint32_t node_index;
     HRESULT hr;
     size_t i, j;
 
@@ -1665,25 +1772,16 @@ static HRESULT d3d12_wg_state_object_population_expand(const struct d3d12_wg_sta
 
     for (i = 0; i < entry->node_outputs_count; i++)
     {
-        output = &entry->node_outputs[i];
-        if (output->node_array_size == UINT32_MAX)
+        range = &program->links[entry_index].outputs[i];
+        if (range->missing_tail)
+            return E_INVALIDARG;
+        for (j = 0; j < range->span; j++)
         {
-            FIXME("Cannot deal with unbounded node arrays yet.\n");
-            return E_NOTIMPL;
-        }
-
-        node_array_size = output->node_array_size ? output->node_array_size : 1;
-
-        for (j = 0; j < node_array_size; j++)
-        {
-            node_index = d3d12_work_graph_find_node_by_id(data->entry_points, data->entry_points_count,
-                    output->node_id, output->node_array_index + j);
-            if (node_index == UINT32_MAX)
+            node_index = range->base + j;
+            if (!data->entry_points[node_index].node_input)
             {
-                /* It's okay if we don't find the input in sparse mode. */
-                if (output->sparse_array)
+                if (range->sparse)
                     continue;
-                WARN("NodeID %s[%zu] was not found.\n", output->node_id, output->node_array_index + j);
                 return E_INVALIDARG;
             }
 
@@ -1725,9 +1823,10 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
     const struct vkd3d_shader_node_input_data *node_input;
     const struct vkd3d_shader_library_entry_point *defined;
     size_t count = data->entry_points_count;
-    struct vkd3d_shader_node_output_data *output;
+    const bool ddi = !!(program->flags & VKD3D_WORK_GRAPH_FLAG_DDI_ORDER_AMDGPU_WDDM);
+    const struct d3d12_wg_output_range *range;
     bool *expanded = NULL, *listed = NULL;
-    uint32_t node_array_size, node_index;
+    uint32_t node_index;
     bool *written = NULL;
     unsigned int entry;
     HRESULT hr = S_OK;
@@ -1744,27 +1843,13 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
         goto out;
     }
 
-    /* The size of an array output without [NodeArraySize] comes from the nodes that exist. */
-    for (i = 0; i < count; i++)
-    {
-        for (j = 0; j < data->entry_points[i].node_outputs_count; j++)
-        {
-            output = &data->entry_points[i].node_outputs[j];
-            if (output->node_array_size == UINT32_MAX)
-            {
-                output->node_array_size = d3d12_work_graph_find_array_size_by_id(
-                        data->entry_points, data->entry_points_count, output->node_id);
-            }
-        }
-    }
-
     for (i = 0; i < program->explicit_defined_nodes_count; i++)
     {
         /* d3d12_wg_state_object_apply_node_overrides() checked the node type and the export. */
         defined = d3d12_wg_state_object_find_exported_entry_point(data,
                 program->explicit_defined_nodes[i].Shader.Shader);
         entry = defined - data->entry_points;
-        if (defined->node_input->is_program_entry)
+        if (!ddi && program->links[entry].is_entry)
             hr = d3d12_wg_state_object_population_expand(data, program, expanded, entry);
         else
             d3d12_wg_state_object_population_add(program, entry);
@@ -1784,8 +1869,15 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
             goto out;
         }
 
+        /* DDI supplies final membership. Do not pull a sparse target back in
+         * from another program just because both use the same DXIL library. */
+        if (ddi && !program->node_in_graph[node_index])
+        {
+            hr = E_INVALIDARG;
+            goto out;
+        }
         listed[node_index] = true;
-        if (FAILED(hr = d3d12_wg_state_object_population_expand(data, program, expanded, node_index)))
+        if (!ddi && FAILED(hr = d3d12_wg_state_object_population_expand(data, program, expanded, node_index)))
             goto out;
     }
 
@@ -1812,23 +1904,44 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
         goto out;
     }
 
-    /* The writers are the nodes in the graph, other than the node itself. */
+    /* A declaration reserves slots, but only a surviving self-edge enables
+     * recursion. Keep that decision in the program, since links are freed
+     * after pipeline creation and DXIL metadata is shared by programs. */
     for (i = 0; i < count; i++)
     {
+        bool recursive = false;
         if (!program->node_in_graph[i])
             continue;
 
         for (j = 0; j < data->entry_points[i].node_outputs_count; j++)
         {
-            output = &data->entry_points[i].node_outputs[j];
-            node_array_size = output->node_array_size ? output->node_array_size : 1;
-            for (k = 0; k < node_array_size; k++)
+            range = &program->links[i].outputs[j];
+            for (k = 0; k < range->span; k++)
             {
-                node_index = d3d12_work_graph_find_node_by_id(data->entry_points, data->entry_points_count,
-                        output->node_id, output->node_array_index + k);
-                if (node_index != UINT32_MAX && node_index != i)
+                node_index = range->base + k;
+                if (!program->node_in_graph[node_index])
+                    continue;
+                if (node_index == i)
+                    recursive = true;
+                else
+                {
+                    /* One member of a node array may not target a sibling. */
+                    if (!strcmp(data->entry_points[i].node_input->node_id,
+                            data->entry_points[node_index].node_input->node_id))
+                    {
+                        hr = E_INVALIDARG;
+                        goto out;
+                    }
                     written[node_index] = true;
+                }
             }
+        }
+        if (!recursive)
+            program->recursion_slot_base[i] = UINT32_MAX;
+        else if (program->recursion_slot_base[i] == UINT32_MAX)
+        {
+            hr = E_INVALIDARG;
+            goto out;
         }
     }
 
@@ -1857,7 +1970,7 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
         {
             entry = program->node_order[i];
             node_input = data->entry_points[entry].node_input;
-            if (!listed[entry] && (node_input->is_program_entry || !written[entry]))
+            if (!listed[entry] && (program->links[entry].is_entry || !written[entry]))
             {
                 ERR("Node %s[%u] is an entry point that the DDI does not list.\n",
                         node_input->node_id, node_input->node_array_index);
@@ -1886,10 +1999,10 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
     {
         entry = program->node_order[i];
         node_input = data->entry_points[entry].node_input;
-        if (!listed[entry] && !node_input->is_program_entry && written[entry])
+        if (!listed[entry] && !program->links[entry].is_entry && written[entry])
             continue;
 
-        if (!listed[entry] && !node_input->is_program_entry &&
+        if (!listed[entry] && !program->links[entry].is_entry &&
                 !(program->flags & D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES))
         {
             WARN("Node %s[%u] is not an entry point, and no node writes to it.\n",
@@ -2999,6 +3112,135 @@ struct d3d12_wg_state_object_spec_constant_tmp
     size_t spec_data_size;
 };
 
+static void d3d12_wg_set_spec(struct d3d12_wg_state_object_spec_constant_tmp *tmp,
+        uint32_t *index, uint32_t id, uint32_t value)
+{
+    uint32_t i = (*index)++;
+    tmp->map_entries[i].constantID = id;
+    tmp->map_entries[i].offset = i * sizeof(uint32_t);
+    tmp->map_entries[i].size = sizeof(uint32_t);
+    tmp->spec_data[i] = value;
+}
+
+/* Routing may use an unrolled depth slot. Presence always refers to the original
+ * graph, and a recursive output has no target on its last invocation. */
+static HRESULT d3d12_wg_specialize_outputs(struct d3d12_wg_state_object_program *program,
+        const struct d3d12_wg_state_object_data *data, uint32_t slot,
+        struct d3d12_wg_state_object_spec_constant_tmp *tmp, uint32_t *index)
+{
+    uint32_t source = program->slot_entry[slot], depth = program->slot_depth[slot];
+    const struct vkd3d_shader_library_entry_point *entry = &data->entry_points[source];
+    const struct vkd3d_shader_node_output_data *output;
+    const struct d3d12_wg_output_range *range;
+    uint32_t i, j, route, mask, span;
+    bool wide;
+
+    *index = 0;
+    for (i = 0; i < entry->node_outputs_count; i++)
+    {
+        output = &entry->node_outputs[i];
+        range = &program->links[source].outputs[i];
+        wide = output->node_array_size > 32;
+        route = range->base;
+        span = range->span;
+        mask = 0;
+        if (range->missing_tail)
+            return E_INVALIDARG;
+        for (j = 0; j < range->span; j++)
+        {
+            uint32_t target = range->base + j;
+            if (!program->node_in_graph[target])
+            {
+                if (!range->sparse)
+                    return E_INVALIDARG;
+                continue;
+            }
+            if (target == source)
+            {
+                if (depth >= entry->node_input->recursion_factor)
+                {
+                    span = 0;
+                    continue;
+                }
+                route = d3d12_wg_state_object_program_depth_slot(program, source, depth + 1) - j;
+            }
+            if (!wide)
+                mask |= 1u << j;
+        }
+
+        d3d12_wg_set_spec(tmp, index, output->node_index_spec_constant_id, route);
+        d3d12_wg_set_spec(tmp, index, output->node_presence_spec_constant_id, wide ? range->base : mask);
+        if (wide)
+        {
+            d3d12_wg_set_spec(tmp, index, output->node_span_spec_constant_id, span);
+            program->needs_presence_table = true;
+        }
+    }
+    return S_OK;
+}
+
+enum d3d12_wg_spec_offset
+{
+    WG_SPEC_IS_ENTRY_POINT = 0,
+    WG_SPEC_IS_INDIRECT_BDA_STRIDE,
+    WG_SPEC_COUNT_NON_BROADCAST,
+    WG_SPEC_IS_STATIC_BROADCAST = WG_SPEC_COUNT_NON_BROADCAST,
+    WG_SPEC_IS_GRID_IS_UPPER_BOUND,
+    WG_SPEC_COUNT_BROADCAST
+};
+
+static HRESULT d3d12_wg_prepare_spec(struct d3d12_wg_state_object_program *program,
+        const struct d3d12_wg_state_object_data *data, uint32_t slot,
+        struct d3d12_wg_state_object_spec_constant_tmp *tmp, VkSpecializationInfo *info,
+        uint32_t *mode_offset)
+{
+    const struct vkd3d_shader_library_entry_point *entry = &data->entry_points[program->slot_entry[slot]];
+    const struct vkd3d_shader_node_input_data *input = entry->node_input;
+    bool is_broadcast = input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_BROADCASTING;
+    uint32_t i, index;
+    HRESULT hr;
+
+    if (entry->node_outputs_count > (UINT32_MAX / sizeof(uint32_t) - WG_SPEC_COUNT_BROADCAST - 1) / 3)
+        return E_INVALIDARG;
+    tmp->spec_data_count = 2 * entry->node_outputs_count;
+    for (i = 0; i < entry->node_outputs_count; i++)
+        tmp->spec_data_count += entry->node_outputs[i].node_array_size > 32;
+
+    /* Workgroup size is also a spec constant. */
+    if (entry->node_input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_THREAD)
+        tmp->spec_data_count += 1;
+
+    tmp->spec_data_count += is_broadcast ? WG_SPEC_COUNT_BROADCAST : WG_SPEC_COUNT_NON_BROADCAST;
+
+    if (tmp->spec_data_count > SIZE_MAX / sizeof(*tmp->map_entries) ||
+            !vkd3d_array_reserve((void **)&tmp->spec_data, &tmp->spec_data_size,
+                    tmp->spec_data_count, sizeof(*tmp->spec_data)) ||
+            !vkd3d_array_reserve((void **)&tmp->map_entries, &tmp->map_entries_size,
+                    tmp->spec_data_count, sizeof(*tmp->map_entries)))
+        return E_OUTOFMEMORY;
+
+    if (FAILED(hr = d3d12_wg_specialize_outputs(program, data, slot, tmp, &index)))
+        return hr;
+    if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_THREAD)
+        d3d12_wg_set_spec(tmp, &index, input->thread_group_size_spec_id[0], THREAD_COALESCE_COUNT);
+
+    /* Each pipeline variant changes only the trailing mode values. */
+    *mode_offset = index;
+    d3d12_wg_set_spec(tmp, &index, input->is_entry_point_spec_id, 0);
+    d3d12_wg_set_spec(tmp, &index, input->is_indirect_bda_stride_program_entry_spec_id, 0);
+    if (is_broadcast)
+    {
+        d3d12_wg_set_spec(tmp, &index, input->is_static_broadcast_node_spec_id, 0);
+        d3d12_wg_set_spec(tmp, &index, input->dispatch_grid_is_upper_bound_spec_id, 0);
+    }
+    assert(index == tmp->spec_data_count);
+    info->pData = tmp->spec_data;
+    info->dataSize = index * sizeof(uint32_t);
+    info->pMapEntries = tmp->map_entries;
+    info->mapEntryCount = index;
+    return S_OK;
+}
+
 static HRESULT d3d12_wg_state_object_compile_pipeline(
         struct d3d12_wg_state_object *object,
         struct d3d12_wg_state_object_data *data,
@@ -3013,18 +3255,8 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     VkSpecializationInfo spec_info;
     uint32_t spec_constant_index;
     bool is_broadcast;
-    unsigned int i, j;
+    HRESULT hr;
     VkResult vr;
-
-    enum
-    {
-        SPEC_IS_ENTRY_POINT = 0,
-        SPEC_IS_INDIRECT_BDA_STRIDE,
-        SPEC_COUNT_NON_BROADCAST,
-        SPEC_IS_STATIC_BROADCAST = SPEC_COUNT_NON_BROADCAST,
-        SPEC_IS_GRID_IS_UPPER_BOUND,
-        SPEC_COUNT_BROADCAST
-    };
 
     /* Already compiled PSO. */
     if (program->pipelines[entry_point_index].vk_non_entry_pipeline != VK_NULL_HANDLE)
@@ -3044,18 +3276,8 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     program->pipelines[entry_point_index].name = vkd3d_dup_entry_point(entry->node_input->node_id);
     program->pipelines[entry_point_index].array_index = entry->node_input->node_array_index;
 
-    /* Set up spec constants for node outputs, etc. This will
-     * have to be expanded a bit to also cover things like sparse array checks, recursion state, etc. */
-    tmp->spec_data_count = entry->node_outputs_count;
-
-    /* Workgroup size is also a spec constant. */
-    if (entry->node_input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_THREAD)
-        tmp->spec_data_count += 1;
-
-    tmp->spec_data_count += is_broadcast ? SPEC_COUNT_BROADCAST : SPEC_COUNT_NON_BROADCAST;
-
-    vkd3d_array_reserve((void **)&tmp->spec_data, &tmp->spec_data_size, tmp->spec_data_count, sizeof(*tmp->spec_data));
-    vkd3d_array_reserve((void **)&tmp->map_entries, &tmp->map_entries_size, tmp->spec_data_count, sizeof(*tmp->map_entries));
+    if (FAILED(hr = d3d12_wg_prepare_spec(program, data, entry_point_index, tmp, &spec_info, &spec_constant_index)))
+        return hr;
 
     pipeline_info.stage.module = object->modules[program->slot_entry[entry_point_index]].vk_module;
     if (object->modules[program->slot_entry[entry_point_index]].mappings)
@@ -3067,110 +3289,13 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     pipeline_info.flags = 0;
     vk_prepend_struct(&pipeline_info, &flags2);
 
-    spec_info.pData = tmp->spec_data;
-    spec_info.dataSize = tmp->spec_data_count * sizeof(uint32_t);
-    spec_info.pMapEntries = tmp->map_entries;
-    spec_info.mapEntryCount = tmp->spec_data_count;
-
-    for (i = 0; i < entry->node_outputs_count; i++)
-    {
-        uint32_t node_array_size = entry->node_outputs[i].node_array_size ?
-                entry->node_outputs[i].node_array_size : 1;
-
-        tmp->map_entries[i].offset = sizeof(uint32_t) * i;
-        tmp->map_entries[i].size = sizeof(uint32_t);
-        tmp->map_entries[i].constantID = entry->node_outputs[i].node_index_spec_constant_id;
-
-        /* If we have sparse nodes, we may have to look through the full array to find something useful. */
-        for (j = 0; j < node_array_size; j++)
-        {
-            tmp->spec_data[i] = d3d12_work_graph_find_node_by_id(
-                    data->entry_points, data->entry_points_count,
-                    entry->node_outputs[i].node_id,
-                    entry->node_outputs[i].node_array_index + j);
-
-            if (tmp->spec_data[i] != UINT32_MAX)
-            {
-                /* The shader will end up offseting, so compensate for that here. */
-                assert(tmp->spec_data[i] >= j);
-                tmp->spec_data[i] -= j;
-                break;
-            }
-        }
-
-        /* This should be impossible since we validated earlier. */
-        assert(tmp->spec_data[i] != UINT32_MAX);
-
-        /* amdgpu-wddm fork: a recursive output goes to the slot of the next depth. At the last depth
-         * the node must not recurse (GetRemainingRecursionLevels() is 0), so the slot stays.
-         * The shader adds the array element to the spec constant. In an output array that holds the node
-         * itself, only the element of the node is a valid target: a node must not target another node of its
-         * own array (WorkGraphs.md, Node array constraints). So the constant is set to put that element on
-         * the depth slot, in uint arithmetic. */
-        if (entry->node_input->recursion_factor)
-        {
-            for (j = 0; j < node_array_size; j++)
-            {
-                if (d3d12_work_graph_find_node_by_id(data->entry_points, data->entry_points_count,
-                        entry->node_outputs[i].node_id, entry->node_outputs[i].node_array_index + j) ==
-                        program->slot_entry[entry_point_index])
-                {
-                    tmp->spec_data[i] = d3d12_wg_state_object_program_depth_slot(program,
-                            program->slot_entry[entry_point_index],
-                            min(program->slot_depth[entry_point_index] + 1,
-                                    entry->node_input->recursion_factor)) - j;
-                    break;
-                }
-            }
-        }
-    }
-
-    spec_constant_index = entry->node_outputs_count;
-
-    if (entry->node_input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_THREAD)
-    {
-        tmp->map_entries[spec_constant_index].offset = sizeof(uint32_t) * spec_constant_index;
-        tmp->map_entries[spec_constant_index].size = sizeof(uint32_t);
-        tmp->map_entries[spec_constant_index].constantID = entry->node_input->thread_group_size_spec_id[0];
-        tmp->spec_data[spec_constant_index] = THREAD_COALESCE_COUNT;
-        spec_constant_index++;
-    }
-
-    /* TODO: node override for workgroup size */
-
-    {
-        const struct
-        {
-            uint32_t spec_offset;
-            uint32_t spec_id;
-        } entries[] = {
-            { SPEC_IS_GRID_IS_UPPER_BOUND, entry->node_input->dispatch_grid_is_upper_bound_spec_id },
-            { SPEC_IS_STATIC_BROADCAST, entry->node_input->is_static_broadcast_node_spec_id },
-            { SPEC_IS_INDIRECT_BDA_STRIDE, entry->node_input->is_indirect_bda_stride_program_entry_spec_id },
-            { SPEC_IS_ENTRY_POINT, entry->node_input->is_entry_point_spec_id },
-        };
-
-        for (i = 0; i < ARRAY_SIZE(entries); i++)
-        {
-            VkSpecializationMapEntry *map_entry = &tmp->map_entries[spec_constant_index + entries[i].spec_offset];
-
-            if (!is_broadcast && entries[i].spec_offset >= SPEC_COUNT_NON_BROADCAST)
-                continue;
-
-            assert(entries[i].spec_id != UINT32_MAX);
-            map_entry->offset = sizeof(uint32_t) * (spec_constant_index + entries[i].spec_offset);
-            map_entry->size = sizeof(uint32_t);
-            map_entry->constantID = entries[i].spec_id;
-        }
-    }
-
     /* CPU node entry, static payload. */
     if (is_broadcast)
     {
-        tmp->spec_data[spec_constant_index + SPEC_IS_ENTRY_POINT] = 1;
-        tmp->spec_data[spec_constant_index + SPEC_IS_INDIRECT_BDA_STRIDE] = 0;
-        tmp->spec_data[spec_constant_index + SPEC_IS_GRID_IS_UPPER_BOUND] = 0;
-        tmp->spec_data[spec_constant_index + SPEC_IS_STATIC_BROADCAST] = 1;
+        tmp->spec_data[spec_constant_index + WG_SPEC_IS_ENTRY_POINT] = 1;
+        tmp->spec_data[spec_constant_index + WG_SPEC_IS_INDIRECT_BDA_STRIDE] = 0;
+        tmp->spec_data[spec_constant_index + WG_SPEC_IS_GRID_IS_UPPER_BOUND] = 0;
+        tmp->spec_data[spec_constant_index + WG_SPEC_IS_STATIC_BROADCAST] = 1;
 
         vr = VK_CALL(vkCreateComputePipelines(object->device->vk_device,
                 VK_NULL_HANDLE, 1, &pipeline_info, NULL,
@@ -3184,14 +3309,14 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     }
 
     /* CPU node entry, multiple payloads. */
-    tmp->spec_data[spec_constant_index + SPEC_IS_INDIRECT_BDA_STRIDE] = 0;
-    tmp->spec_data[spec_constant_index + SPEC_IS_ENTRY_POINT] = 1;
+    tmp->spec_data[spec_constant_index + WG_SPEC_IS_INDIRECT_BDA_STRIDE] = 0;
+    tmp->spec_data[spec_constant_index + WG_SPEC_IS_ENTRY_POINT] = 1;
 
     if (is_broadcast)
     {
         tmp->spec_data[spec_constant_index +
-                SPEC_IS_GRID_IS_UPPER_BOUND] = entry->node_input->dispatch_grid_is_upper_bound;
-        tmp->spec_data[spec_constant_index + SPEC_IS_STATIC_BROADCAST] = 0;
+                WG_SPEC_IS_GRID_IS_UPPER_BOUND] = entry->node_input->dispatch_grid_is_upper_bound;
+        tmp->spec_data[spec_constant_index + WG_SPEC_IS_STATIC_BROADCAST] = 0;
     }
 
     vr = VK_CALL(vkCreateComputePipelines(object->device->vk_device,
@@ -3204,14 +3329,14 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     }
 
     /* GPU entry */
-    tmp->spec_data[spec_constant_index + SPEC_IS_INDIRECT_BDA_STRIDE] = 1;
-    tmp->spec_data[spec_constant_index + SPEC_IS_ENTRY_POINT] = 1;
+    tmp->spec_data[spec_constant_index + WG_SPEC_IS_INDIRECT_BDA_STRIDE] = 1;
+    tmp->spec_data[spec_constant_index + WG_SPEC_IS_ENTRY_POINT] = 1;
 
     if (is_broadcast)
     {
         tmp->spec_data[spec_constant_index +
-                SPEC_IS_GRID_IS_UPPER_BOUND] = entry->node_input->dispatch_grid_is_upper_bound;
-        tmp->spec_data[spec_constant_index + SPEC_IS_STATIC_BROADCAST] = 0;
+                WG_SPEC_IS_GRID_IS_UPPER_BOUND] = entry->node_input->dispatch_grid_is_upper_bound;
+        tmp->spec_data[spec_constant_index + WG_SPEC_IS_STATIC_BROADCAST] = 0;
     }
 
     vr = VK_CALL(vkCreateComputePipelines(object->device->vk_device,
@@ -3224,14 +3349,14 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     }
 
     /* Non-entry node */
-    tmp->spec_data[spec_constant_index + SPEC_IS_ENTRY_POINT] = 0;
-    tmp->spec_data[spec_constant_index + SPEC_IS_INDIRECT_BDA_STRIDE] = 0;
+    tmp->spec_data[spec_constant_index + WG_SPEC_IS_ENTRY_POINT] = 0;
+    tmp->spec_data[spec_constant_index + WG_SPEC_IS_INDIRECT_BDA_STRIDE] = 0;
 
     if (is_broadcast)
     {
         tmp->spec_data[spec_constant_index +
-                SPEC_IS_GRID_IS_UPPER_BOUND] = entry->node_input->dispatch_grid_is_upper_bound;
-        tmp->spec_data[spec_constant_index + SPEC_IS_STATIC_BROADCAST] = 0;
+                WG_SPEC_IS_GRID_IS_UPPER_BOUND] = entry->node_input->dispatch_grid_is_upper_bound;
+        tmp->spec_data[spec_constant_index + WG_SPEC_IS_STATIC_BROADCAST] = 0;
     }
 
     vr = VK_CALL(vkCreateComputePipelines(object->device->vk_device,
@@ -3243,7 +3368,7 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
         return hresult_from_vk_result(vr);
     }
 
-    assert(spec_constant_index + (is_broadcast ? SPEC_COUNT_BROADCAST : SPEC_COUNT_NON_BROADCAST) == tmp->spec_data_count);
+    assert(spec_constant_index + (is_broadcast ? WG_SPEC_COUNT_BROADCAST : WG_SPEC_COUNT_NON_BROADCAST) == tmp->spec_data_count);
 
     return S_OK;
 }
@@ -3298,8 +3423,8 @@ static bool d3d12_wg_add_u64(uint64_t *sum, uint64_t value)
  * payload and no packed entry, but the allocator charges 4 bytes of the payload capacity for each record, so it adds
  * 4 x MaxRecords payload bytes. The distributor counts empty records in the linear offsets of the level, so an empty
  * target also adds MaxRecords unrolled offsets. A recursive output writes into the slot of the next depth, and adds nothing if the
- * slot is at the last depth. The shader metadata has no MaxRecordsSharedWith: such an output has max_records 0, and is
- * charged the largest max_records of the slot's outputs, which is at least the shared budget. Each declaration of a
+ * slot is at the last depth. Use the final program-local budgets. When DXIL alone supplies MaxRecordsSharedWith,
+ * reflection omits its owner, so charge the largest final budget of the slot's outputs. Each declaration of a
  * shared set is counted on its own, which gives a larger W, never a smaller one. Returns false if a sum does not fit in
  * 64 bits. */
 static bool d3d12_wg_state_object_program_item_w(const struct d3d12_wg_state_object_program *program,
@@ -3307,8 +3432,8 @@ static bool d3d12_wg_state_object_program_item_w(const struct d3d12_wg_state_obj
 {
     const struct vkd3d_shader_library_entry_point *entry = &data->entry_points[program->slot_entry[slot]];
     const struct vkd3d_shader_node_input_data *target;
-    const struct vkd3d_shader_node_output_data *output;
-    uint32_t node_array_size, node_index, largest = 0;
+    const struct d3d12_wg_output_range *range;
+    uint32_t node_index, largest = 0;
     uint64_t records, stride, max_stride, payload;
     unsigned int i, j, c;
     bool empty;
@@ -3319,23 +3444,17 @@ static bool d3d12_wg_state_object_program_item_w(const struct d3d12_wg_state_obj
         return true;
 
     for (i = 0; i < entry->node_outputs_count; i++)
-        largest = max(largest, entry->node_outputs[i].max_records);
+        largest = max(largest, program->links[program->slot_entry[slot]].outputs[i].max_records);
 
     for (i = 0; i < entry->node_outputs_count; i++)
     {
-        output = &entry->node_outputs[i];
-        if (output->node_array_size == UINT32_MAX)
-            return false;
-        node_array_size = output->node_array_size ? output->node_array_size : 1;
-
+        range = &program->links[program->slot_entry[slot]].outputs[i];
         max_stride = 0;
         empty = false;
-        for (j = 0; j < node_array_size; j++)
+        for (j = 0; j < range->span; j++)
         {
-            node_index = d3d12_work_graph_find_node_by_id(data->entry_points, data->entry_points_count,
-                    output->node_id, output->node_array_index + j);
-            /* A missing member of a sparse array. The level builder refuses the others. */
-            if (node_index == UINT32_MAX)
+            node_index = range->base + j;
+            if (!program->node_in_graph[node_index])
                 continue;
             target = data->entry_points[node_index].node_input;
             if (node_index == program->slot_entry[slot] && program->slot_depth[slot] >= target->recursion_factor)
@@ -3350,7 +3469,7 @@ static bool d3d12_wg_state_object_program_item_w(const struct d3d12_wg_state_obj
         if (!max_stride && !empty)
             continue;
 
-        records = output->max_records ? output->max_records : largest;
+        records = range->shared_budget && !range->max_records ? largest : range->max_records;
         if (program->pool_test_records)
             records = program->pool_test_records;
         payload = records * (max_stride ? max_stride : D3D12_WG_POOL_EMPTY_RECORD_BYTES);
@@ -4271,19 +4390,41 @@ static HRESULT d3d12_wg_state_object_convert_entry_point(
     return hr;
 }
 
-/* amdgpu-wddm fork: the host-visible struct vkd3d_workgraph_lost_records of the state object, cleared. */
+/* Tables follow the two status counters in the existing coherent state-object allocation.
+ * They are immutable after linking. No upload or descriptor allocation per DispatchGraph. */
+static VkDeviceSize d3d12_wg_presence_bytes(const struct d3d12_wg_state_object_program *program)
+{
+    return program->needs_presence_table ? max(1u, (program->num_nodes + 31) / 32) * sizeof(uint32_t) : 0;
+}
+
+static void d3d12_wg_write_presence(const struct d3d12_wg_state_object_program *program, uint32_t *words)
+{
+    uint32_t i;
+
+    memset(words, 0, d3d12_wg_presence_bytes(program));
+    for (i = 0; i < program->num_nodes; i++)
+        if (program->node_in_graph[i])
+            words[i >> 5] |= 1u << (i & 31);
+}
+
 static HRESULT d3d12_wg_state_object_allocate_lost_records(struct d3d12_wg_state_object *object)
 {
     const struct vkd3d_vk_device_procs *vk_procs = &object->device->vk_procs;
     struct d3d12_wg_state_object_ring *ring = &object->lost_records;
+    VkDeviceSize offset = align64(VKD3D_WORKGRAPH_ABANDONED_OFFSET +
+            sizeof(struct vkd3d_workgraph_abandoned), sizeof(uint32_t));
+    VkDeviceSize size = offset;
+    size_t i;
     void *ptr;
     HRESULT hr;
     VkResult vr;
 
-    /* struct vkd3d_workgraph_abandoned follows struct vkd3d_workgraph_lost_records. */
+    for (i = 0; i < object->programs_count; i++)
+        if (!d3d12_wg_add_u64(&size, d3d12_wg_presence_bytes(&object->programs[i])) || size > SIZE_MAX)
+            return E_OUTOFMEMORY;
     if (FAILED(hr = vkd3d_create_buffer_explicit_usage(object->device,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-            VKD3D_WORKGRAPH_ABANDONED_OFFSET + sizeof(struct vkd3d_workgraph_abandoned), "workgraph-lost-records",
+            size, "workgraph-lost-records",
             &ring->vk_buffer)))
         return hr;
 
@@ -4299,6 +4440,16 @@ static HRESULT d3d12_wg_state_object_allocate_lost_records(struct d3d12_wg_state
     memset(ptr, 0, VKD3D_WORKGRAPH_ABANDONED_OFFSET + sizeof(struct vkd3d_workgraph_abandoned));
     ring->va = vkd3d_get_buffer_device_address(object->device, ring->vk_buffer);
     object->abandoned_va = ring->va + VKD3D_WORKGRAPH_ABANDONED_OFFSET;
+    for (i = 0; i < object->programs_count; i++)
+    {
+        struct d3d12_wg_state_object_program *program = &object->programs[i];
+        if (!program->needs_presence_table)
+            continue;
+        program->presence_va = ring->va + offset;
+        d3d12_wg_write_presence(program, (uint32_t *)((uint8_t *)ptr + offset));
+        offset += d3d12_wg_presence_bytes(program);
+    }
+    assert(offset == size);
     return S_OK;
 }
 
@@ -4324,18 +4475,13 @@ static HRESULT d3d12_wg_state_object_compile_programs(
     {
         struct d3d12_wg_state_object_program *program = &object->programs[i];
 
-        /* TODO: Potential hazard is that each program can have different overrides per node,
-         * meaning we need a local copy of entry point meta. However, ignore this for now. */
-        if (object->programs_count > 1 && program->explicit_defined_nodes_count)
-        {
-            FIXME("More than one program is used and explicitly defined nodes is used. "
-                  "This may not work if there are conflicts in overrides.\n");
-        }
-
-        if (FAILED(hr = d3d12_wg_state_object_apply_node_overrides(data, program)))
-            return hr;
-
+        /* Output links and entry status are program-local. Broadcast grid and
+         * local root overrides are still stored on the shared entry point. */
         if (FAILED(hr = d3d12_wg_state_object_program_init_slots(program, data)))
+            return hr;
+        if (FAILED(hr = d3d12_wg_init_links(data, program)))
+            return hr;
+        if (FAILED(hr = d3d12_wg_state_object_apply_node_overrides(data, program)))
             return hr;
 
         if (FAILED(hr = d3d12_wg_state_object_populate_program(data, program)))
@@ -4373,6 +4519,7 @@ static HRESULT d3d12_wg_state_object_compile_programs(
         struct d3d12_wg_state_object_program *program = &object->programs[i];
         if (FAILED(hr = d3d12_wg_state_object_compile_program(object, data, program)))
             return hr;
+        d3d12_wg_free_links(program);
     }
 
     if (FAILED(hr = d3d12_wg_state_object_allocate_lost_records(object)))
@@ -4648,9 +4795,9 @@ static unsigned int d3d12_command_list_workgraph_remaining_levels(
 {
     const struct vkd3d_shader_node_input_data *node_input;
 
-    node_input = state->entry_points[program->slot_entry[node_index]].node_input;
-    if (!node_input->recursion_factor)
+    if (program->recursion_slot_base[program->slot_entry[node_index]] == UINT32_MAX)
         return 0;
+    node_input = state->entry_points[program->slot_entry[node_index]].node_input;
     return node_input->recursion_factor - program->slot_depth[node_index];
 }
 
@@ -4674,6 +4821,7 @@ static bool d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
      * which clobbers all descriptor state. */
     d3d12_command_list_update_global_descriptor_heap(list);
     push.root_parameter_bda = vk_root_parameter_buffer_va;
+    push.node_presence_bda = program->presence_va;
 
     node_input = state->entry_points[program->slot_entry[node_index]].node_input;
 
@@ -5044,6 +5192,7 @@ static void d3d12_command_list_workgraph_execute_node_gpu(
      * which clobbers all descriptor state. */
     d3d12_command_list_update_global_descriptor_heap(list);
     push.root_parameter_bda = vk_root_parameter_buffer_va;
+    push.node_presence_bda = program->presence_va;
 
     push.node_payload_output_bda = output_va;
     push.node_remaining_recursion_levels = d3d12_command_list_workgraph_remaining_levels(state, program, node_index);
@@ -5334,13 +5483,63 @@ struct d3d12_wg_gpu_input_tables
     VkDeviceAddress entry_point_mapping_va;
 };
 
+static void d3d12_wg_fill_indirect_tables(const struct d3d12_wg_state_object *wg_state,
+        const struct d3d12_wg_state_object_program *program, int32_t *dividers, uint32_t *entries)
+{
+    unsigned int i, j;
+
+    for (i = 0; i < program->num_pipelines; i++)
+    {
+        const struct vkd3d_shader_node_input_data *input;
+        int coalesce_divider_or_amp;
+        uint32_t max_amplification;
+
+        input = wg_state->entry_points[program->slot_entry[i]].node_input;
+        /* Padded NodeID holes and exports of other programs have no GPU input. */
+        if (!input || !program->node_in_graph[program->slot_entry[i]])
+            coalesce_divider_or_amp = 1;
+        else if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_BROADCASTING)
+        {
+            max_amplification = input->broadcast_grid[0] * input->broadcast_grid[1] * input->broadcast_grid[2];
+            max_amplification = min(max_amplification, MAX_AMPLIFICATION_RATE);
+            coalesce_divider_or_amp = -(int)max_amplification;
+        }
+        else if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_COALESCING)
+            coalesce_divider_or_amp = (int)input->coalesce_factor;
+        else
+            coalesce_divider_or_amp = THREAD_COALESCE_COUNT;
+
+        entries[i] = UINT32_MAX;
+        dividers[i] = coalesce_divider_or_amp;
+    }
+
+    for (i = 0; i < program->levels[0].nodes_count; i++)
+    {
+        unsigned int node_index = program->levels[0].nodes[i];
+        entries[node_index] = i;
+    }
+
+    for (i = 0; i < program->levels[0].shared_nodes_count; i++)
+    {
+        unsigned int node_pipeline_index = program->levels[0].shared_nodes[i].node_pipeline_index;
+        unsigned int node_payload_index = program->levels[0].shared_nodes[i].node_payload_index;
+        for (j = 0; j < program->levels[0].nodes_count; j++)
+        {
+            if (node_payload_index == program->levels[0].nodes[j])
+            {
+                entries[node_pipeline_index] = j;
+                break;
+            }
+        }
+    }
+}
+
 static bool d3d12_command_list_workgraph_setup_indirect_tables(
         struct d3d12_command_list *list, struct d3d12_wg_state_object *wg_state,
         const struct d3d12_wg_state_object_program *program, struct d3d12_wg_gpu_input_tables *tables)
 {
     struct vkd3d_scratch_allocation dividers_scratch;
     struct vkd3d_scratch_allocation entry_scratch;
-    unsigned int i, j;
 
     if (!d3d12_command_list_workgraph_allocate_scratch(list,
             VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD,
@@ -5354,48 +5553,7 @@ static bool d3d12_command_list_workgraph_setup_indirect_tables(
             64, &entry_scratch))
         return false;
 
-    for (i = 0; i < program->num_pipelines; i++)
-    {
-        const struct vkd3d_shader_node_input_data *input;
-        int coalesce_divider_or_amp;
-        uint32_t max_amplification;
-
-        input = wg_state->entry_points[program->slot_entry[i]].node_input;
-        if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_BROADCASTING)
-        {
-            max_amplification = input->broadcast_grid[0] * input->broadcast_grid[1] * input->broadcast_grid[2];
-            max_amplification = min(max_amplification, MAX_AMPLIFICATION_RATE);
-            coalesce_divider_or_amp = -(int)max_amplification;
-        }
-        else if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_COALESCING)
-            coalesce_divider_or_amp = (int)input->coalesce_factor;
-        else
-            coalesce_divider_or_amp = THREAD_COALESCE_COUNT;
-
-        ((uint32_t *)entry_scratch.host_ptr)[i] = UINT32_MAX;
-        ((int32_t *)dividers_scratch.host_ptr)[i] = coalesce_divider_or_amp;
-    }
-
-    for (i = 0; i < program->levels[0].nodes_count; i++)
-    {
-        unsigned int node_index = program->levels[0].nodes[i];
-        ((uint32_t *)entry_scratch.host_ptr)[node_index] = i;
-    }
-
-    for (i = 0; i < program->levels[0].shared_nodes_count; i++)
-    {
-        unsigned int node_pipeline_index = program->levels[0].shared_nodes[i].node_pipeline_index;
-        unsigned int node_payload_index = program->levels[0].shared_nodes[i].node_payload_index;
-        for (j = 0; j < program->levels[0].nodes_count; j++)
-        {
-            if (node_payload_index == program->levels[0].nodes[j])
-            {
-                ((uint32_t *)entry_scratch.host_ptr)[node_pipeline_index] = j;
-                break;
-            }
-        }
-    }
-
+    d3d12_wg_fill_indirect_tables(wg_state, program, dividers_scratch.host_ptr, entry_scratch.host_ptr);
     tables->dividers_va = dividers_scratch.va;
     tables->entry_point_mapping_va = entry_scratch.va;
     return true;

@@ -1165,6 +1165,7 @@ struct vkd3d_shader_node_input_push_signature
     uint32_t node_remaining_recursion_levels;
     /* Used by heap path. */
     VkDeviceAddress root_parameter_bda;
+    VkDeviceAddress node_presence_bda;
 };
 
 struct vkd3d_shader_node_input_data
@@ -1201,6 +1202,8 @@ struct vkd3d_shader_node_output_data
     uint32_t node_array_index;
     uint32_t node_array_size; /* If UINT32_MAX, it's unbounded. */
     uint32_t node_index_spec_constant_id;
+    uint32_t node_presence_spec_constant_id;
+    uint32_t node_span_spec_constant_id;
     uint32_t max_records;
     bool sparse_array;
     /* We get the rest of the information from the target entry point's input data.

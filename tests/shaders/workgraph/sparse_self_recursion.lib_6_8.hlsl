@@ -20,6 +20,10 @@ void N1(ThreadNodeInputRecord<Payload> p,
 	uint o;
 	InterlockedAdd(RWBuf[p.Get().depth], GetRemainingRecursionLevels() + 1, o);
 
+	// Check both depths without letting a faulty IsValid recurse past the leaf.
+	if (outputs[0].IsValid() || outputs[1].IsValid() != (GetRemainingRecursionLevels() != 0))
+		InterlockedAdd(RWBuf[2], 1, o);
+
 	if (GetRemainingRecursionLevels() != 0)
 	{
 		ThreadNodeOutputRecords<Payload> r = outputs[1].GetThreadNodeOutputRecords(1);

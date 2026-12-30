@@ -182,11 +182,10 @@ static void check_work_graph_properties(ID3D12StateObject *pso,
     index = ID3D12WorkGraphProperties_GetWorkGraphIndex(props, u"DummyDoesNotExist");
     ok(index == UINT32_MAX, "Unexpected index %u\n", index);
 
-    /* There is supposed to be a stable order of nodes, which of course is not documented ... */
-    id = ID3D12WorkGraphProperties_GetNodeID(props, 0, 0);
-    todo_if(ID3D12WorkGraphProperties_GetNumNodes(props, 0) > 1)
-    ok(export_strequal(id.Name, expected_entry_node), "Unexpected node name.\n");
-    todo_if(ID3D12WorkGraphProperties_GetNumNodes(props, 0) > 1)
+    /* The dispatch uses entry point 0, not node 0. Check the same index even
+     * for a multi-node graph. test_workgraph_node_order covers population order. */
+    id = ID3D12WorkGraphProperties_GetEntrypointID(props, 0, 0);
+    ok(export_strequal(id.Name, expected_entry_node), "Unexpected entry point name.\n");
     ok(id.ArrayIndex == 0, "Unexpected ArrayIndex %u.\n", id.ArrayIndex);
 
     if (expected_leaf_node)
@@ -2212,6 +2211,23 @@ static ID3D12Resource *workgraph_create_backing_memory(struct test_context_workg
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
 }
 
+static ID3D12Resource *workgraph_create_zeroed_output(struct test_context_workgraph *context, size_t size)
+{
+    ID3D12Resource *output;
+    void *zeros;
+
+    output = create_default_buffer(context->context.device, size,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    zeros = calloc(1, size);
+    ok(zeros != NULL, "Failed to allocate zero buffer.\n");
+    upload_buffer_data(output, 0, size, zeros, context->context.queue, context->context.list);
+    free(zeros);
+    reset_command_list(context->context.list, context->context.allocator);
+    transition_resource_state(context->context.list, output,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    return output;
+}
+
 static void workgraph_read_output(struct test_context_workgraph *context, ID3D12Resource *output,
         uint32_t *values, unsigned int count)
 {
@@ -2226,6 +2242,145 @@ static void workgraph_read_output(struct test_context_workgraph *context, ID3D12
     for (i = 0; i < count; i++)
         values[i] = get_readback_uint(&rb, i, 0, 0);
     release_resource_readback(&rb);
+}
+
+void test_workgraph_output_validity(void)
+{
+    /* Launch writes nine words and emits no records. A spurious child would
+     * write 0xbad to word 15. Check all sixteen words in every dispatch. */
+    static const uint32_t expected[][16] =
+    {
+        {10, 2, 0x80000001, 0x80000001, 3, 0x80000001, 0x80000001, 3, 0x80000001},
+        { 8, 2, 0x80000000,          1, 2, 0x80000000,          1, 2, 0x80000000},
+    };
+    static const WCHAR *names[] = {u"Launch", u"Child3", u"Large36", u"Large37", u"Large70"};
+    static const char *modes[] = {"cpu", "multi-cpu", "gpu", "multi-gpu"};
+    static const D3D12_NODE_ID entry = {u"Launch", 0};
+    D3D12_DISPATCH_GRAPH_DESC dispatches[ARRAY_SIZE(modes)];
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs[2];
+    D3D12_EXPORT_DESC exports[ARRAY_SIZE(names)];
+    D3D12_NODE nodes[ARRAY_SIZE(names)];
+    ID3D12StateObject *pso[2] = {NULL, NULL};
+    struct test_context_workgraph context;
+    ID3D12Resource *scratch, *output, *records, *gpu;
+    D3D12_NODE_GPU_INPUT gpu_input;
+    struct workgraph_multi_input multi;
+    D3D12_PROGRAM_IDENTIFIER ident[2];
+    D3D12_WORK_GRAPH_DESC graph;
+    unsigned int mode, i, j, variant;
+    uint32_t values[16], unused = 0;
+    UINT entry_index[2];
+    bool engine;
+    HRESULT hr;
+
+#include "shaders/workgraph/headers/output_validity.h"
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    engine = workgraph_is_vkd3d_proton(context.device);
+    hr = try_create_workgraph_pso(&context, output_validity_dxil, u"Launch", &pso[0]);
+    ok(hr == S_OK && pso[0], "Failed to link all targets, hr %#x.\n", (int)hr);
+    if (FAILED(hr) || !pso[0])
+        goto done;
+
+    memset(&graph, 0, sizeof(graph));
+    graph.ProgramName = u"Dummy";
+    graph.NumEntrypoints = 1;
+    graph.pEntrypoints = &entry;
+    if (engine)
+    {
+        /* Same library, but the DDI final list omits some named exports. */
+        memset(nodes, 0, sizeof(nodes));
+        for (i = 0; i < ARRAY_SIZE(names); i++)
+        {
+            nodes[i].NodeType = D3D12_NODE_TYPE_SHADER;
+            nodes[i].Shader.Shader = names[i];
+            nodes[i].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_NONE;
+        }
+        graph.Flags = (D3D12_WORK_GRAPH_FLAGS)0x80000000u;
+        graph.NumExplicitlyDefinedNodes = ARRAY_SIZE(nodes);
+        graph.pExplicitlyDefinedNodes = nodes;
+        hr = create_workgraph_pso_desc(&context, output_validity_dxil, NULL, 0, &graph, &pso[1]);
+    }
+    else
+    {
+        /* Express the same membership through the public DXIL library export list. */
+        memset(exports, 0, sizeof(exports));
+        for (i = 0; i < ARRAY_SIZE(names); i++)
+            exports[i].Name = names[i];
+        graph.Flags = D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES;
+        hr = create_workgraph_pso_desc(&context, output_validity_dxil, exports, ARRAY_SIZE(exports), &graph, &pso[1]);
+    }
+    ok(hr == S_OK && pso[1], "Failed to link subset, hr %#x.\n", (int)hr);
+    if (FAILED(hr) || !pso[1])
+        goto done;
+
+    /* Launch is the only entry in both programs. All four descriptors can be reused. */
+    for (i = 0; i < ARRAY_SIZE(pso); i++)
+        if (!workgraph_get_program(pso[i], &ident[i], &reqs[i], &entry_index[i], &entry, 1))
+            goto done;
+
+    /* An empty record ignores its data. Keep all strides nonzero, including the
+     * multi-input descriptor strides, to avoid the separate stride-zero cases. */
+    memset(dispatches, 0, sizeof(dispatches));
+    dispatches[0].Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+    dispatches[0].NodeCPUInput.EntrypointIndex = entry_index[0];
+    dispatches[0].NodeCPUInput.NumRecords = 1;
+    dispatches[0].NodeCPUInput.pRecords = &unused;
+    dispatches[0].NodeCPUInput.RecordStrideInBytes = sizeof(unused);
+    dispatches[1].Mode = D3D12_DISPATCH_MODE_MULTI_NODE_CPU_INPUT;
+    dispatches[1].MultiNodeCPUInput.NumNodeInputs = 1;
+    dispatches[1].MultiNodeCPUInput.pNodeInputs = &dispatches[0].NodeCPUInput;
+    dispatches[1].MultiNodeCPUInput.NodeInputStrideInBytes = sizeof(D3D12_NODE_CPU_INPUT);
+
+    records = create_upload_buffer(context.context.device, sizeof(unused), &unused);
+    memset(&gpu_input, 0, sizeof(gpu_input));
+    gpu_input.EntrypointIndex = entry_index[0];
+    gpu_input.NumRecords = 1;
+    gpu_input.Records.StartAddress = ID3D12Resource_GetGPUVirtualAddress(records);
+    gpu_input.Records.StrideInBytes = sizeof(unused);
+    gpu = create_upload_buffer(context.context.device, sizeof(gpu_input), &gpu_input);
+    workgraph_create_multi_input(&context, &gpu_input, 1, 1, 32, &multi);
+    dispatches[2].Mode = D3D12_DISPATCH_MODE_NODE_GPU_INPUT;
+    dispatches[2].NodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(gpu);
+    dispatches[3].Mode = D3D12_DISPATCH_MODE_MULTI_NODE_GPU_INPUT;
+    dispatches[3].MultiNodeGPUInput = multi.va;
+
+    for (mode = 0; mode < ARRAY_SIZE(modes); mode++)
+    {
+        /* A/B/A must not leak membership from another program. */
+        for (i = 0; i < 3; i++)
+        {
+            variant = i & 1;
+            vkd3d_test_set_context("%s run %u", modes[mode], i);
+            scratch = workgraph_create_backing_memory(&context, &reqs[variant]);
+            output = workgraph_create_zeroed_output(&context, 4096);
+            workgraph_record_dispatch(&context, context.context.list, &ident[variant], scratch,
+                    reqs[variant].MinSizeInBytes, output, &dispatches[mode]);
+            workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+            if (scratch)
+                ID3D12Resource_Release(scratch);
+            ID3D12Resource_Release(output);
+            for (j = 0; j < ARRAY_SIZE(values); j++)
+                ok(values[j] == expected[variant][j], "Word %u expected %#x, got %#x.\n",
+                        j, expected[variant][j], values[j]);
+            trace("NodeOutputIsValid route=%s mode=%s run=%u mask=%#x guard=%#x\n",
+                    engine ? "engine" : "system", modes[mode], i, values[0], values[15]);
+        }
+    }
+    vkd3d_test_set_context(NULL);
+    hr = ID3D12Device5_GetDeviceRemovedReason(context.device);
+    ok(hr == S_OK, "Device removed, hr %#x.\n", (int)hr);
+    ID3D12Resource_Release(multi.buffer);
+    ID3D12Resource_Release(gpu);
+    ID3D12Resource_Release(records);
+
+done:
+    for (i = 0; i < ARRAY_SIZE(pso); i++)
+        if (pso[i])
+            ID3D12StateObject_Release(pso[i]);
+    destroy_workgraph_test_context(&context);
 }
 
 /* The records of multi_input_count are 256 bytes. Record i of a buffer has the value (i % 7) + 1 in its first

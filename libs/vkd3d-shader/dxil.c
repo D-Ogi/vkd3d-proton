@@ -2591,7 +2591,14 @@ static VkShaderStageFlagBits convert_stage(dxil_spv_shader_stage stage)
 static void vkd3d_shader_dxil_dup_node_input(struct vkd3d_shader_library_entry_point *entry,
         const dxil_spv_node_input_data *node_input)
 {
-    struct vkd3d_shader_node_input_data *input = vkd3d_calloc(1, sizeof(*input));
+    struct vkd3d_shader_node_input_data *input;
+
+    /* A regular compute export in a mixed library also returns a successful
+     * metadata query, but has no node launch type. */
+    if (node_input->launch_type == DXIL_SPV_NODE_LAUNCH_TYPE_INVALID)
+        return;
+
+    input = vkd3d_calloc(1, sizeof(*input));
     entry->node_input = input;
 
     if (node_input->node_id)
@@ -2620,6 +2627,8 @@ static void vkd3d_shader_dxil_dup_node_input(struct vkd3d_shader_library_entry_p
     input->record_size = node_input->record_size;
 }
 
+STATIC_ASSERT(offsetof(struct vkd3d_shader_node_input_push_signature, node_presence_bda) == DXIL_SPV_NODE_PRESENCE_OFFSET);
+
 static void vkd3d_shader_dxil_dup_node_output(struct vkd3d_shader_library_entry_point *entry,
         const dxil_spv_node_output_data *node_output)
 {
@@ -2633,6 +2642,8 @@ static void vkd3d_shader_dxil_dup_node_output(struct vkd3d_shader_library_entry_
     output->node_array_index = node_output->node_array_index;
     output->node_array_size = node_output->node_array_size;
     output->node_index_spec_constant_id = node_output->node_index_spec_constant_id;
+    output->node_presence_spec_constant_id = DXIL_SPV_NODE_PRESENCE_ID(node_output->node_index_spec_constant_id);
+    output->node_span_spec_constant_id = DXIL_SPV_NODE_SPAN_ID(node_output->node_index_spec_constant_id);
     output->max_records = node_output->max_records;
     output->sparse_array = node_output->sparse_array == DXIL_SPV_TRUE;
 }

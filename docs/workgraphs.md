@@ -294,28 +294,25 @@ if (GROUP_COMPONENTS > 0)
 
 #### Recursion
 
-Recursion is not particularly difficult. The same compute shader will just be invoked at multiple levels.
-`IsValid()` and `GetRemainingRecursionLevels()` can both be implemented by passing down a push constant.
+Each recursion depth has its own pipeline slot. A self-edge targets the next depth.
+At the leaf, specialization clears its presence while unrelated targets stay valid.
+The existing remaining-levels push field supplies `GetRemainingRecursionLevels()`.
 
 #### IsValid
 
-It is possible to pass spec constants and form a spec constant LUT, which can be looked up. E.g.
+Each program resolves output names, start indices and sparse overrides against
+the padded node families. The system DDI list is authoritative. The shader
+module can be shared by programs with different memberships.
 
-```
-layout(constant_id = 0) const bool NODE_0_VALID = false;
-layout(constant_id = 1) const bool NODE_1_VALID = false;
-layout(constant_id = 2) const bool NODE_2_VALID = false;
-layout(constant_id = 3) const bool NODE_3_VALID = false;
-const bool IS_VALID_LUT[] = bool[](NODE_0_VALID, NODE_1_VALID, ...);
-```
-
-This can handle sparse node arrays (some nodes may not be valid).
-We also have to deal with range checking, so that querying unbounded node arrays work, but all
-of this can be handled with spec constants. If we have to consider COLLECTIONs later, we might have to
-make this query dynamic using push UBOs.
-
-For now, IsValid is not really implemented except for recursive nodes.
-It's implementable if a game relies on it.
+For an output with routing SpecId `id`, the ID `id | 0x10000000` holds a relative
+mask for up to 32 targets, including scalar outputs. For larger and unbounded
+arrays it holds the first bit in the per-program table, and `id | 0x20000000`
+holds the accessible span. The span ends at the earlier of the declared end
+and the family end. It can be zero. Out-of-range indices read a safe word
+and return false. The table occupies one bit per padded entry, rounded up
+to whole words. It lives after the status counters for the lifetime of the
+state object. The heap root address is still at byte 64. The table address
+is at byte 72 on CPU and GPU input paths.
 
 #### Local root signatures
 
@@ -359,8 +356,9 @@ struct vkd3d_shader_node_input_push_signature
     VkDeviceAddress node_payload_output_atomic_bda;
     VkDeviceAddress local_root_signature_bda;
     uint32_t node_payload_output_offset;
-    uint32_t node_payload_output_stride;
     uint32_t node_remaining_recursion_levels;
+    VkDeviceAddress root_parameter_bda;
+    VkDeviceAddress node_presence_bda;
 };
 ```
 
