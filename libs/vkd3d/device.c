@@ -11834,6 +11834,12 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
 
     d3d12_device_caps_init(device);
 
+    if (!device->pipeline_query_suspend_procs.cmd_set_pipeline_query_suspended &&
+            device->d3d12_caps.options21.WorkGraphsTier != D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED)
+    {
+        WARN("Work Graph pipeline statistics may include internal scheduler dispatches on this Vulkan driver.\n");
+    }
+
     vkd3d_init_shader_extensions(device);
     vkd3d_compute_shader_interface_key(device);
 

@@ -4628,6 +4628,16 @@ static bool d3d12_command_list_workgraph_prepare_multi_input(
     }
 }
 
+static void d3d12_command_list_workgraph_v1_set_pipeline_query_suspended(
+        struct d3d12_command_list *list, VkBool32 suspended)
+{
+    PFN_bc250_cmd_set_pipeline_query_suspended set_suspended =
+            list->device->pipeline_query_suspend_procs.cmd_set_pipeline_query_suspended;
+
+    if (set_suspended)
+        set_suspended(list->cmd.vk_command_buffer, suspended);
+}
+
 static void d3d12_command_list_workgraph_v1_emit_meta(struct d3d12_command_list *list,
         const struct vkd3d_workgraph_meta_pipeline_info *pipe,
         VkDeviceAddress ctx_va, uint32_t mode, uint32_t arg0, const char *tag)
@@ -4646,7 +4656,9 @@ static void d3d12_command_list_workgraph_v1_emit_meta(struct d3d12_command_list 
     if (list->device->vk_info.EXT_debug_utils)
         d3d12_command_list_debug_mark_label(list, tag, 1.0f, 0.8f, 0.8f, 1.0f);
 
+    d3d12_command_list_workgraph_v1_set_pipeline_query_suspended(list, VK_TRUE);
     VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, 1, 1, 1));
+    d3d12_command_list_workgraph_v1_set_pipeline_query_suspended(list, VK_FALSE);
     VKD3D_BREADCRUMB_TAG(tag);
     VKD3D_BREADCRUMB_COMMAND(WORKGRAPH_META);
 }
@@ -4683,7 +4695,9 @@ static void d3d12_command_list_workgraph_v1_execute_expander(struct d3d12_comman
 
     vk_offset = (layout->base_va - backing->va) + fixed->expander_dispatch_cmds_offset +
             (VkDeviceSize)target_level * 16u;
+    d3d12_command_list_workgraph_v1_set_pipeline_query_suspended(list, VK_TRUE);
     VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, backing->vk_buffer, vk_offset));
+    d3d12_command_list_workgraph_v1_set_pipeline_query_suspended(list, VK_FALSE);
     VKD3D_BREADCRUMB_TAG("v1-expand");
     VKD3D_BREADCRUMB_COMMAND(WORKGRAPH_META);
 }
@@ -4913,7 +4927,9 @@ static void d3d12_command_list_workgraph_v1_emit_loop_body(struct d3d12_command_
         d3d12_command_list_meta_push_data(list, list->cmd.vk_command_buffer,
                 program->v1_l0_admit.vk_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
                 sizeof(l0_args), &l0_args);
+        d3d12_command_list_workgraph_v1_set_pipeline_query_suspended(list, VK_TRUE);
         VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer, backing->vk_buffer, l0_ind_off));
+        d3d12_command_list_workgraph_v1_set_pipeline_query_suspended(list, VK_FALSE);
 
         d3d12_command_list_workgraph_barrier(list,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
