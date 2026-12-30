@@ -333,6 +333,12 @@ uint64_t v1_max_units_fit(SlotMeta m, uint64_t fp, uint64_t fe, uint64_t fo)
 	return best;
 }
 
+bool v1_has_record_defined_grid(SlotMeta m)
+{
+	return m.launch_type == V1_LAUNCH_BROADCASTING &&
+			(m.grid_flags & 1u) != 0u && ((m.grid_flags >> 1u) & 3u) != 0u;
+}
+
 uint v1_read_u16_unaligned(uint64_t addr)
 {
 	uint64_t aligned = addr & ~3ul;
@@ -357,14 +363,13 @@ uint v1_read_u32_unaligned(uint64_t addr)
 
 uint64_t v1_read_broadcast_grid(SlotMeta m, uint64_t record_va)
 {
-	bool is_upper = (m.grid_flags & 1u) != 0u;
 	uint comps = (m.grid_flags >> 1u) & 3u;
 	bool is_u32 = (m.grid_flags & 8u) != 0u;
 	uint gx = m.grid_x;
 	uint gy = m.grid_y;
 	uint gz = m.grid_z;
 
-	if (is_upper && comps != 0u)
+	if (v1_has_record_defined_grid(m))
 	{
 		uint64_t base = record_va + uint64_t(m.grid_offset);
 		gx = is_u32 ? v1_read_u32_unaligned(base) : v1_read_u16_unaligned(base);

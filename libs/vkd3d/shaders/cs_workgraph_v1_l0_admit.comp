@@ -34,9 +34,6 @@ uint v1_l0_balanced_amp(uint64_t max_grid, uint k_rec)
 bool v1_l0_all_readers_fit(V1DispatchCtx ctx, OwnerEntry oe, uint num_recs,
 		uint64_t fp, uint64_t fe, uint64_t fo)
 {
-	if (ctx.num_levels <= 1u)
-		return true;
-
 	SlotMetaArr sm = SlotMetaArr(ctx.slot_meta_va);
 	ReaderEntryArr readers = ReaderEntryArr(ctx.owner_readers_va);
 	uint64_t rp = fp, re = fe, ro = fo;
@@ -45,7 +42,9 @@ bool v1_l0_all_readers_fit(V1DispatchCtx ctx, OwnerEntry oe, uint num_recs,
 	{
 		uint r_slot = (r == 0u) ? oe.slot : readers.data[oe.reader_table_offset + r - 1u].slot;
 		SlotMeta m = sm.data[r_slot];
-		if (!v1_has_demand(m))
+		if (v1_has_record_defined_grid(m))
+			return false;
+		if (ctx.num_levels <= 1u || !v1_has_demand(m))
 			continue;
 
 		uint64_t units = 0ul;
@@ -445,7 +444,8 @@ void main()
 	if (rm.launch_type == V1_LAUNCH_BROADCASTING)
 	{
 		uint64_t max_grid = uint64_t(rm.grid_x) * uint64_t(rm.grid_y) * uint64_t(rm.grid_z);
-		if (ec.group_cursor == 0ul && (!has_dem || (max_grid > 0ul && max_u >= max_grid)))
+		if (!v1_has_record_defined_grid(rm) && ec.group_cursor == 0ul &&
+				(!has_dem || (max_grid > 0ul && max_u >= max_grid)))
 		{
 			uint64_t fit = has_dem ? min(uint64_t(rem_rec), max_u / max_grid) : uint64_t(rem_rec);
 			uint k = uint(min(fit, 0xfffffffful));

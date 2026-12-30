@@ -159,7 +159,8 @@ void main()
 		if (rm.launch_type == V1_LAUNCH_BROADCASTING)
 		{
 			uint64_t max_grid = uint64_t(rm.grid_x) * uint64_t(rm.grid_y) * uint64_t(rm.grid_z);
-			if (cur.group_cursor == 0ul && (!has_dem || (max_grid > 0ul && max_u >= max_grid)))
+			if (!v1_has_record_defined_grid(rm) && cur.group_cursor == 0ul &&
+					(!has_dem || (max_grid > 0ul && max_u >= max_grid)))
 			{
 				uint64_t fit = has_dem ? min(rem_rec, max_u / max_grid) : rem_rec;
 				uint k = uint(min(fit, 0xfffffffful));
