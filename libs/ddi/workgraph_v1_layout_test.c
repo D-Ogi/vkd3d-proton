@@ -36,6 +36,20 @@ STATIC_ASSERT(offsetof(struct vkd3d_wg_v1_sched_header, progress_seq) == 48);
 STATIC_ASSERT(offsetof(struct vkd3d_wg_v1_sched_header, prev_progress_seq) == 56);
 STATIC_ASSERT(sizeof(struct vkd3d_wg_v1_abort_status) == 16);
 
+bool vkd3d_debug_control_is_test_suite(void) { return false; }
+bool vkd3d_debug_control_explode_on_vvl_error(void) { return false; }
+bool vkd3d_debug_control_has_out_of_spec_test_behavior(VKD3D_DEBUG_CONTROL_OUT_OF_SPEC_BEHAVIOR behavior)
+{
+    (void)behavior;
+    return false;
+}
+VKD3D_DEBUG_CONTROL_BEHAVIOR_FLAGS vkd3d_debug_control_get_behavior_flags(void) { return 0; }
+bool vkd3d_debug_control_mute_message_id(const char *vuid)
+{
+    (void)vuid;
+    return false;
+}
+
 static int g_failures;
 
 #define CHECK(cond, fmt, ...) \
@@ -438,9 +452,13 @@ static void test_64bit_broadcast_slice_and_empty_carry(void)
 
 static void test_tier10_capability_gate(void)
 {
-    /* Strict Tier 1.0 gate: native AMDX_shader_enqueue OR BOTH AMDGPU_conditional_loop and
-     * EXT_conditional_rendering. Missing either PM4 loop or conditional rendering must report
-     * D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED (no silent bounded fallback). */
+    struct d3d12_device *dev;
+    D3D12_STATE_OBJECT_DESC so_desc;
+    struct d3d12_wg_state_object *so = NULL;
+    union vkd3d_config_flags saved_config = vkd3d_config_flags;
+    HRESULT hr;
+
+    /* 1. Pure cap helper truth table across all 8 combinations. */
     CHECK(!vkd3d_wg_v1_supports_scheduler_caps(false, false, false), "0,0,0 must be unsupported");
     CHECK(!vkd3d_wg_v1_supports_scheduler_caps(false, false, true),  "cond_render without PM4 loop must be unsupported");
     CHECK(!vkd3d_wg_v1_supports_scheduler_caps(false, true,  false), "PM4 loop without cond_render must be unsupported");
@@ -449,27 +467,92 @@ static void test_tier10_capability_gate(void)
     CHECK( vkd3d_wg_v1_supports_scheduler_caps(true,  false, true),  "native AMDX + cond_render must be supported");
     CHECK( vkd3d_wg_v1_supports_scheduler_caps(true,  true,  false), "native AMDX + PM4 must be supported");
     CHECK( vkd3d_wg_v1_supports_scheduler_caps(true,  true,  true),  "all caps must be supported");
+
+    /* 2. Runtime d3d12_device_supports_workgraphs() + d3d12_wg_state_object_create() refusal. */
+    dev = calloc(1, sizeof(*dev));
+    CHECK(dev != NULL, "alloc synthetic d3d12_device failed");
+    if (!dev)
+        return;
+
+    vkd3d_config_flag_global_add(VKD3D_CONFIG_FLAG(WORKGRAPHS));
+    dev->caps_only = true;
+    dev->bindless_state.flags = VKD3D_BINDLESS_HEAP;
+    dev->device_info.shader_maximal_reconvergence_features.shaderMaximalReconvergence = VK_TRUE;
+    dev->device_info.vulkan_1_2_features.vulkanMemoryModel = VK_TRUE;
+    dev->device_info.vulkan_1_3_features.subgroupSizeControl = VK_TRUE;
+    dev->device_info.vulkan_1_3_properties.requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    dev->device_info.vulkan_1_3_properties.minSubgroupSize = 32;
+
+    memset(&so_desc, 0, sizeof(so_desc));
+    so_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+
+    /* Missing both PM4 loop and conditional rendering -> unsupported & CreateStateObject refused. */
+    dev->vk_info.AMDGPU_conditional_loop = false;
+    dev->vk_info.EXT_conditional_rendering = false;
+    dev->device_info.conditional_rendering_features.conditionalRendering = VK_FALSE;
+    CHECK(!d3d12_device_supports_workgraphs(dev), "missing both must report unsupported");
+    hr = d3d12_wg_state_object_create(dev, &so_desc, &so);
+    CHECK(hr == DXGI_ERROR_UNSUPPORTED && so == NULL,
+            "missing both CreateStateObject hr=%#x != DXGI_ERROR_UNSUPPORTED", (unsigned)hr);
+
+    /* Has EXT_conditional_rendering but missing AMDGPU_conditional_loop -> refused. */
+    dev->vk_info.AMDGPU_conditional_loop = false;
+    dev->vk_info.EXT_conditional_rendering = true;
+    dev->device_info.conditional_rendering_features.conditionalRendering = VK_TRUE;
+    CHECK(!d3d12_device_supports_workgraphs(dev), "missing AMDGPU_conditional_loop must report unsupported");
+    hr = d3d12_wg_state_object_create(dev, &so_desc, &so);
+    CHECK(hr == DXGI_ERROR_UNSUPPORTED && so == NULL,
+            "missing PM4 loop CreateStateObject hr=%#x != DXGI_ERROR_UNSUPPORTED", (unsigned)hr);
+
+    /* Has AMDGPU_conditional_loop but missing EXT_conditional_rendering -> refused. */
+    dev->vk_info.AMDGPU_conditional_loop = true;
+    dev->vk_info.EXT_conditional_rendering = false;
+    dev->device_info.conditional_rendering_features.conditionalRendering = VK_FALSE;
+    CHECK(!d3d12_device_supports_workgraphs(dev), "missing EXT_conditional_rendering must report unsupported");
+    hr = d3d12_wg_state_object_create(dev, &so_desc, &so);
+    CHECK(hr == DXGI_ERROR_UNSUPPORTED && so == NULL,
+            "missing cond_render CreateStateObject hr=%#x != DXGI_ERROR_UNSUPPORTED", (unsigned)hr);
+
+    /* Both AMDGPU_conditional_loop + EXT_conditional_rendering present -> Tier 1.0 advertised. */
+    dev->vk_info.AMDGPU_conditional_loop = true;
+    dev->vk_info.EXT_conditional_rendering = true;
+    dev->device_info.conditional_rendering_features.conditionalRendering = VK_TRUE;
+    CHECK(d3d12_device_supports_workgraphs(dev), "PM4 loop + cond_render must report Tier 1.0 supported");
+
+    vkd3d_config_flags = saved_config;
+    free(dev);
 }
 
 static void test_no_progress_safety_guard(void)
 {
     struct vkd3d_wg_v1_sched_header hdr;
     struct vkd3d_wg_v1_abort_status abort_st;
+    struct d3d12_device *dev;
     uint32_t guard_flags = 0;
     uint32_t r;
     bool cont;
 
-    /* 1. Valid advancing graph across 12,000 rounds (including recursion, empty nodes, and
-     * shallower-node drain): progress_seq advances every round -> zero false aborts. */
+    dev = calloc(1, sizeof(*dev));
+    CHECK(dev != NULL, "alloc synthetic d3d12_device failed");
+    if (!dev)
+        return;
+
+    /* 1. Full-buffer / MinSize progress test across recursive + shallower-node + empty drain
+     * (12,000 rounds): progress_seq advances every round -> 0 no-progress rounds, S_OK. */
     memset(&hdr, 0, sizeof(hdr));
     memset(&abort_st, 0, sizeof(abort_st));
+    dev->removed_reason = S_OK;
+    dev->wg_abort_status_ptr = &abort_st;
     hdr.progress_seq = 1ull;
     hdr.prev_progress_seq = 1ull;
     for (r = 0; r < 12000u; r++)
     {
-        hdr.selected_level = r % 32u;
-        hdr.progress_seq += (r % 3u) + 1ull;
-        cont = vkd3d_wg_v1_step_no_progress_guard(&hdr, &guard_flags, &abort_st, true, 1u << (r % 32u));
+        /* Simulate deepest-first recursion (level 31->1) alternating with shallower drain (level 0). */
+        uint32_t lvl = (r % 5u == 0u) ? 0u : (31u - (r % 31u));
+        uint64_t consumed = (r % 3u == 0u) ? 1ull : 256ull; /* empty or full MinSize chunk */
+        hdr.selected_level = lvl;
+        hdr.progress_seq += consumed;
+        cont = vkd3d_wg_v1_step_no_progress_guard(&hdr, &guard_flags, &abort_st, true, 1u << lvl);
         CHECK(cont, "valid round %u unexpectedly exited", r);
         CHECK(hdr.no_progress_streak == 0u, "valid round %u streak %u != 0", r, hdr.no_progress_streak);
         CHECK(hdr.no_progress_abort == 0u, "valid round %u aborted", r);
@@ -478,24 +561,28 @@ static void test_no_progress_safety_guard(void)
     cont = vkd3d_wg_v1_step_no_progress_guard(&hdr, &guard_flags, &abort_st, false, 0u);
     CHECK(!cont && hdr.pending == 0u && hdr.no_progress_abort == 0u && abort_st.abort_flag == 0u,
             "clean exit after valid rounds failed");
+    CHECK(d3d12_device_removed_reason(dev) == S_OK, "valid rounds must leave device S_OK");
 
-    /* 2. Negative stall test: pending == true with zero progress_seq advance across 2 consecutive
-     * rounds must latch no_progress_abort, set output_guard flag, populate host-visible
-     * abort_status (for DXGI_ERROR_DEVICE_HUNG), and exit cleanly (return false -> exit_va). */
+    /* 2. Negative zero-progress stall test: pending == true with zero progress_seq advance across
+     * 2 consecutive rounds must: (a) exit loop cleanly (exit_va) with no_progress_abort == 1,
+     * and (b) surface DXGI_ERROR_DEVICE_HUNG via d3d12_device_removed_reason() (NEVER silent S_OK). */
     memset(&hdr, 0, sizeof(hdr));
     memset(&abort_st, 0, sizeof(abort_st));
+    dev->removed_reason = S_OK;
+    dev->wg_abort_status_ptr = &abort_st;
     guard_flags = 0u;
     hdr.selected_level = 3u;
     hdr.progress_seq = 42ull;
     hdr.prev_progress_seq = 42ull;
 
-    /* Round 1 with zero progress: streak becomes 1, still allows one retry round. */
+    /* Round 1 with zero progress: streak becomes 1, allows 1 retry, device still S_OK. */
     cont = vkd3d_wg_v1_step_no_progress_guard(&hdr, &guard_flags, &abort_st, true, 0x09u);
     CHECK(cont, "first zero-progress round should still retry once");
     CHECK(hdr.no_progress_streak == 1u, "streak after round 1 %u != 1", hdr.no_progress_streak);
     CHECK(hdr.no_progress_abort == 0u && abort_st.abort_flag == 0u, "round 1 aborted prematurely");
+    CHECK(d3d12_device_removed_reason(dev) == S_OK, "round 1 should not mark device hung yet");
 
-    /* Round 2 with zero progress: streak reaches 2 -> trips abort and exits to exit_va. */
+    /* Round 2 with zero progress: streak reaches 2 -> exits to exit_va AND marks DEVICE_HUNG. */
     cont = vkd3d_wg_v1_step_no_progress_guard(&hdr, &guard_flags, &abort_st, true, 0x09u);
     CHECK(!cont, "second consecutive zero-progress round must exit loop");
     CHECK(hdr.pending == 0u, "aborted round must clear pending");
@@ -508,6 +595,11 @@ static void test_no_progress_safety_guard(void)
     CHECK(abort_st.abort_round == 2u, "abort_round %u != 2", abort_st.abort_round);
     CHECK(abort_st.active_level == 3u, "active_level %u != 3", abort_st.active_level);
     CHECK(abort_st.pending_mask == 0x09u, "pending_mask %#x != 0x09", abort_st.pending_mask);
+    CHECK(d3d12_device_removed_reason(dev) == DXGI_ERROR_DEVICE_HUNG,
+            "GetDeviceRemovedReason %#x != DXGI_ERROR_DEVICE_HUNG",
+            (unsigned)d3d12_device_removed_reason(dev));
+
+    free(dev);
 }
 
 static void test_worst_case_quantitative_model(void)
@@ -588,6 +680,824 @@ static void test_worst_case_quantitative_model(void)
             lay_min.payload[1].size, lay_min.unrolled_offsets[1].size);
 }
 
+struct sim_gpu_input
+{
+    uint32_t entry_point_index;
+    uint32_t num_records;
+    uint32_t payload_id;
+    bool aligned;
+};
+
+struct sim_broadcast_rec
+{
+    uint32_t gx, gy, gz;
+    uint32_t tag;
+};
+
+static uint64_t sim_broadcast_groups(struct sim_broadcast_rec r)
+{
+    if (!r.gx || !r.gy || !r.gz)
+        return 0ull;
+    return (uint64_t)r.gx * (uint64_t)r.gy * (uint64_t)r.gz;
+}
+
+static void test_bounded_sparse_tail_scans(void)
+{
+    const uint32_t max_scan = VKD3D_WG_V1_MAX_SCAN_PER_PASS;
+    const uint32_t owner_count = 1u;
+    struct vkd3d_wg_v1_sched_header hdr;
+    struct vkd3d_wg_v1_entry_cursor ec;
+    struct vkd3d_wg_v1_level_cursor lcur;
+    struct vkd3d_wg_v1_abort_status abort_st;
+    uint32_t guard_flags = 0u;
+    uint32_t i;
+
+    CHECK(max_scan == 4096u, "VKD3D_WG_V1_MAX_SCAN_PER_PASS %u != 4096", max_scan);
+
+    /* (0) Pure all-empty tail (NO valid records at all): 4095 / 4096 / 4097 boundary + 13,000.
+     * Mirrors cs_workgraph_v1_l0_admit.comp initial skip loop + prologue/PM4 loop_tail. */
+    {
+        static const struct { uint32_t count; uint32_t exp_rounds; } cases[] = {
+            { 4095u,  0u },
+            { 4096u,  0u },
+            { 4097u,  1u },
+            { 13000u, 3u },
+        };
+        size_t c;
+
+        for (c = 0; c < ARRAY_SIZE(cases); c++)
+        {
+            const uint32_t num_inputs = cases[c].count;
+            struct sim_gpu_input *inputs = calloc(num_inputs, sizeof(*inputs));
+            bool in_prologue = true, cont = true;
+
+            CHECK(inputs != NULL, "OOM alloc pure-empty inputs");
+            if (!inputs)
+                continue;
+
+            for (i = 0u; i < num_inputs; i++)
+            {
+                inputs[i].entry_point_index = (i & 1u) ? 0u : owner_count + 5u;
+                inputs[i].num_records = (i & 1u) ? 0u : 7u;
+            }
+
+            memset(&hdr, 0, sizeof(hdr));
+            memset(&ec, 0, sizeof(ec));
+            memset(&abort_st, 0, sizeof(abort_st));
+            guard_flags = 0u;
+
+            while (cont)
+            {
+                uint32_t idx = ec.next_input;
+                uint64_t rec_off = ec.next_record;
+                uint32_t skipped = 0u;
+                uint64_t prev_seq = hdr.progress_seq;
+                bool pending;
+
+                while (idx < num_inputs && skipped < max_scan)
+                {
+                    if (inputs[idx].entry_point_index < owner_count &&
+                            (uint64_t)inputs[idx].num_records > rec_off)
+                        break;
+                    idx += 1u;
+                    rec_off = 0ull;
+                    skipped += 1u;
+                }
+                CHECK(skipped <= max_scan, "pure-empty skipped %u > %u", skipped, max_scan);
+                ec.next_input = idx;
+                ec.next_record = rec_off;
+                if (skipped != 0u)
+                    hdr.progress_seq += (uint64_t)skipped;
+                CHECK(hdr.progress_seq > prev_seq, "pure-empty pass made zero progress");
+
+                pending = (ec.flags != 0u) || (ec.next_input < num_inputs);
+                if (in_prologue)
+                {
+                    hdr.pending = pending ? 1u : 0u;
+                    hdr.prev_progress_seq = hdr.progress_seq;
+                    hdr.no_progress_streak = 0u;
+                    hdr.no_progress_abort = 0u;
+                    cont = pending;
+                    in_prologue = false;
+                }
+                else
+                {
+                    cont = vkd3d_wg_v1_step_no_progress_guard(&hdr, &guard_flags, &abort_st,
+                            pending, pending ? 1u : 0u);
+                }
+            }
+
+            CHECK(hdr.rounds_executed == cases[c].exp_rounds,
+                    "pure-empty count=%u rounds=%u != expected %u",
+                    num_inputs, hdr.rounds_executed, cases[c].exp_rounds);
+            CHECK(hdr.pending == 0u && hdr.no_progress_streak == 0u &&
+                    hdr.no_progress_abort == 0u && abort_st.abort_flag == 0u,
+                    "pure-empty count=%u dirty exit state", num_inputs);
+            free(inputs);
+        }
+    }
+
+    /* (1) L0 zero-payload coalescing (Loop 1): 4095 / 4096 / 4097 boundary + 13,000 with AND
+     * without a trailing valid record. */
+    {
+        static const struct
+        {
+            uint32_t tail_zeros;
+            bool trailing_valid;
+            uint32_t exp_rounds;
+            uint64_t exp_dispatched;
+        } cases[] = {
+            { 4095u,  true,  0u, 8ull },
+            { 4096u,  true,  1u, 8ull },
+            { 4097u,  true,  1u, 8ull },
+            { 13000u, true,  3u, 8ull },
+            { 13000u, false, 3u, 3ull },
+        };
+        size_t c;
+
+        for (c = 0; c < ARRAY_SIZE(cases); c++)
+        {
+            const uint32_t num_inputs = 1u + cases[c].tail_zeros + (cases[c].trailing_valid ? 1u : 0u);
+            struct sim_gpu_input *inputs = calloc(num_inputs, sizeof(*inputs));
+            uint64_t total_dispatched = 0ull;
+            bool in_prologue = true, cont = true;
+
+            CHECK(inputs != NULL, "OOM alloc zero-payload inputs");
+            if (!inputs)
+                continue;
+
+            inputs[0].entry_point_index = 0u;
+            inputs[0].num_records = 3u;
+            for (i = 1u; i <= cases[c].tail_zeros; i++)
+            {
+                inputs[i].entry_point_index = (i & 1u) ? 0u : owner_count + 5u;
+                inputs[i].num_records = (i & 1u) ? 0u : 7u;
+            }
+            if (cases[c].trailing_valid)
+            {
+                inputs[num_inputs - 1u].entry_point_index = 0u;
+                inputs[num_inputs - 1u].num_records = 5u;
+            }
+
+            memset(&hdr, 0, sizeof(hdr));
+            memset(&ec, 0, sizeof(ec));
+            memset(&abort_st, 0, sizeof(abort_st));
+            guard_flags = 0u;
+
+            while (cont)
+            {
+                uint32_t examined = 0u;
+                uint64_t prev_seq = hdr.progress_seq;
+                bool pending;
+
+                if (ec.flags == 0u)
+                {
+                    uint32_t idx = ec.next_input;
+                    uint64_t rec_off = ec.next_record;
+                    uint32_t skipped = 0u;
+
+                    while (idx < num_inputs && skipped < max_scan)
+                    {
+                        if (inputs[idx].entry_point_index < owner_count &&
+                                (uint64_t)inputs[idx].num_records > rec_off)
+                            break;
+                        idx += 1u;
+                        rec_off = 0ull;
+                        skipped += 1u;
+                    }
+                    examined += skipped;
+                    ec.next_input = idx;
+                    ec.next_record = rec_off;
+                    if (skipped != 0u)
+                        hdr.progress_seq += (uint64_t)skipped;
+
+                    if (idx < num_inputs && inputs[idx].entry_point_index < owner_count &&
+                            (uint64_t)inputs[idx].num_records > rec_off)
+                    {
+                        uint32_t e = inputs[idx].entry_point_index;
+                        uint64_t sum = (uint64_t)inputs[idx].num_records - rec_off;
+                        uint32_t k = idx + 1u;
+                        uint32_t scanned = 0u, skipped_empty = 0u;
+                        uint64_t done_rec = 0ull;
+
+                        while (k < num_inputs && sum < 0xffffffffull && scanned < max_scan)
+                        {
+                            scanned += 1u;
+                            if (inputs[k].entry_point_index >= owner_count || inputs[k].num_records == 0u)
+                            {
+                                k += 1u;
+                                skipped_empty += 1u;
+                                continue;
+                            }
+                            if (inputs[k].entry_point_index != e)
+                                break;
+                            sum += inputs[k].num_records;
+                            k += 1u;
+                        }
+                        examined += scanned;
+                        if (skipped_empty != 0u)
+                            hdr.progress_seq += (uint64_t)skipped_empty;
+
+                        ec.active_entry = e;
+                        ec.flags = 1u;
+                        ec.batch_num_records = (uint32_t)sum;
+                        ec.batch_done_input = k;
+                        ec.batch_done_record = done_rec;
+                    }
+                }
+
+                if (ec.flags != 0u)
+                {
+                    uint32_t idx = ec.batch_done_input;
+                    uint64_t rec_off = ec.batch_done_record;
+                    uint32_t skipped = 0u;
+
+                    total_dispatched += ec.batch_num_records;
+                    while (idx < num_inputs && skipped < 256u)
+                    {
+                        if (inputs[idx].entry_point_index < owner_count &&
+                                (uint64_t)inputs[idx].num_records > rec_off)
+                            break;
+                        idx += 1u;
+                        rec_off = 0ull;
+                        skipped += 1u;
+                    }
+                    ec.next_input = idx;
+                    ec.next_record = rec_off;
+                    ec.flags = 0u;
+                    hdr.progress_seq += (ec.batch_num_records ? (uint64_t)ec.batch_num_records : 1ull) +
+                            (uint64_t)skipped;
+                }
+
+                CHECK(examined <= max_scan, "L0 zero-payload case %zu examined %u > %u",
+                        c, examined, max_scan);
+                CHECK(hdr.progress_seq > prev_seq, "L0 zero-payload case %zu made zero progress", c);
+
+                pending = (ec.flags != 0u) || (ec.next_input < num_inputs);
+                if (in_prologue)
+                {
+                    hdr.pending = pending ? 1u : 0u;
+                    hdr.prev_progress_seq = hdr.progress_seq;
+                    hdr.no_progress_streak = 0u;
+                    hdr.no_progress_abort = 0u;
+                    cont = pending;
+                    in_prologue = false;
+                }
+                else
+                {
+                    cont = vkd3d_wg_v1_step_no_progress_guard(&hdr, &guard_flags, &abort_st,
+                            pending, pending ? 1u : 0u);
+                }
+            }
+
+            CHECK(total_dispatched == cases[c].exp_dispatched,
+                    "L0 zero-payload case %zu dispatched %"PRIu64" != %"PRIu64,
+                    c, total_dispatched, cases[c].exp_dispatched);
+            CHECK(hdr.rounds_executed == cases[c].exp_rounds,
+                    "L0 zero-payload case %zu (tail=%u, valid=%d) rounds=%u != expected %u",
+                    c, cases[c].tail_zeros, (int)cases[c].trailing_valid,
+                    hdr.rounds_executed, cases[c].exp_rounds);
+            CHECK(hdr.pending == 0u && hdr.no_progress_streak == 0u &&
+                    hdr.no_progress_abort == 0u && abort_st.abort_flag == 0u,
+                    "L0 zero-payload case %zu dirty exit state", c);
+            free(inputs);
+        }
+    }
+
+    /* (2) L0 staging pack (Loop 2): 4093 / 4094 / 4095 / 4096 / 4097 boundary + 13,000 with AND
+     * without a trailing valid input (pack_scanned tracked outside the 64-entry sub-batch loop). */
+    {
+        static const struct
+        {
+            uint32_t tail_zeros;
+            bool trailing_valid;
+            uint32_t exp_rounds;
+            uint64_t exp_dispatched;
+            uint64_t exp_sum;
+        } cases[] = {
+            { 4093u,  true,  0u, 3ull, 66ull },
+            { 4094u,  true,  1u, 3ull, 66ull },
+            { 4095u,  true,  1u, 3ull, 66ull },
+            { 4096u,  true,  1u, 3ull, 66ull },
+            { 4097u,  true,  1u, 3ull, 66ull },
+            { 13000u, true,  3u, 3ull, 66ull },
+            { 13000u, false, 3u, 2ull, 33ull },
+        };
+        size_t c;
+
+        for (c = 0; c < ARRAY_SIZE(cases); c++)
+        {
+            const uint32_t num_inputs = 2u + cases[c].tail_zeros + (cases[c].trailing_valid ? 1u : 0u);
+            struct sim_gpu_input *inputs = calloc(num_inputs, sizeof(*inputs));
+            uint64_t total_dispatched = 0ull, payload_sum = 0ull;
+            uint32_t staging_passes = 0u, staging_examined = 0u;
+            bool in_prologue = true, cont = true;
+
+            CHECK(inputs != NULL, "OOM alloc staging inputs");
+            if (!inputs)
+                continue;
+
+            inputs[0].entry_point_index = 0u;
+            inputs[0].num_records = 1u;
+            inputs[0].payload_id = 11u;
+            inputs[0].aligned = true;
+            inputs[1].entry_point_index = 0u;
+            inputs[1].num_records = 1u;
+            inputs[1].payload_id = 22u;
+            inputs[1].aligned = true;
+            for (i = 2u; i < 2u + cases[c].tail_zeros; i++)
+            {
+                inputs[i].entry_point_index = (i & 1u) ? 0u : owner_count + 3u;
+                inputs[i].num_records = (i & 1u) ? 0u : 4u;
+                inputs[i].aligned = true;
+            }
+            if (cases[c].trailing_valid)
+            {
+                inputs[num_inputs - 1u].entry_point_index = 0u;
+                inputs[num_inputs - 1u].num_records = 1u;
+                inputs[num_inputs - 1u].payload_id = 33u;
+                inputs[num_inputs - 1u].aligned = true;
+            }
+
+            memset(&hdr, 0, sizeof(hdr));
+            memset(&ec, 0, sizeof(ec));
+            memset(&abort_st, 0, sizeof(abort_st));
+            guard_flags = 0u;
+
+            while (cont)
+            {
+                uint32_t staged_sum = 0u;
+                uint64_t prev_seq = hdr.progress_seq;
+                bool pending;
+
+                if (ec.flags == 0u)
+                {
+                    uint32_t idx = ec.next_input;
+                    uint64_t rec_off = ec.next_record;
+                    uint32_t skipped = 0u;
+
+                    while (idx < num_inputs && skipped < max_scan)
+                    {
+                        if (inputs[idx].entry_point_index < owner_count &&
+                                (uint64_t)inputs[idx].num_records > rec_off)
+                            break;
+                        idx += 1u;
+                        rec_off = 0ull;
+                        skipped += 1u;
+                    }
+                    ec.next_input = idx;
+                    ec.next_record = rec_off;
+                    if (skipped != 0u)
+                        hdr.progress_seq += (uint64_t)skipped;
+
+                    if (idx < num_inputs && inputs[idx].entry_point_index < owner_count &&
+                            (uint64_t)inputs[idx].num_records > rec_off)
+                    {
+                        uint32_t e = inputs[idx].entry_point_index;
+                        bool can_stage = inputs[idx].aligned && rec_off == 0ull && (idx + 1u < num_inputs) &&
+                                inputs[idx + 1u].entry_point_index == e &&
+                                inputs[idx + 1u].num_records != 0u &&
+                                inputs[idx + 1u].aligned;
+
+                        if (can_stage)
+                        {
+                            uint32_t pack_scan_idx = idx;
+                            uint32_t pack_total_recs = 0u;
+                            uint32_t pack_scanned = 0u;
+                            uint32_t pack_skipped = 0u;
+                            bool copy_done = false;
+
+                            staging_passes++;
+                            while (!copy_done)
+                            {
+                                uint32_t bcnt = 0u;
+                                while (pack_scan_idx < num_inputs && bcnt < 64u &&
+                                        pack_total_recs < 65536u && pack_scanned < max_scan)
+                                {
+                                    const struct sim_gpu_input *in = &inputs[pack_scan_idx];
+                                    pack_scanned += 1u;
+                                    if (in->entry_point_index >= owner_count || in->num_records == 0u)
+                                    {
+                                        pack_scan_idx += 1u;
+                                        pack_skipped += 1u;
+                                        continue;
+                                    }
+                                    if (in->entry_point_index != e || !in->aligned)
+                                        break;
+                                    staged_sum += in->payload_id;
+                                    pack_total_recs += in->num_records;
+                                    pack_scan_idx += 1u;
+                                    bcnt += 1u;
+                                }
+                                if (bcnt == 0u)
+                                {
+                                    copy_done = true;
+                                    CHECK(pack_total_recs >= 2u, "staging committed < 2 records (%u)",
+                                            pack_total_recs);
+                                    ec.active_entry = e;
+                                    ec.flags = 1u;
+                                    ec.batch_num_records = pack_total_recs;
+                                    ec.batch_done_input = pack_scan_idx;
+                                    ec.batch_done_record = 0ull;
+                                    if (pack_skipped != 0u)
+                                        hdr.progress_seq += (uint64_t)pack_skipped;
+                                }
+                            }
+                            staging_examined = pack_scanned;
+                            CHECK(pack_scanned <= max_scan, "staging examined %u > %u", pack_scanned, max_scan);
+                        }
+                        else
+                        {
+                            staged_sum = inputs[idx].payload_id;
+                            ec.active_entry = e;
+                            ec.flags = 1u;
+                            ec.batch_num_records = inputs[idx].num_records;
+                            ec.batch_done_input = idx + 1u;
+                            ec.batch_done_record = 0ull;
+                        }
+                    }
+                }
+
+                if (ec.flags != 0u)
+                {
+                    uint32_t idx = ec.batch_done_input;
+                    uint64_t rec_off = ec.batch_done_record;
+                    uint32_t skipped = 0u;
+
+                    total_dispatched += ec.batch_num_records;
+                    payload_sum += staged_sum;
+                    while (idx < num_inputs && skipped < 256u)
+                    {
+                        if (inputs[idx].entry_point_index < owner_count &&
+                                (uint64_t)inputs[idx].num_records > rec_off)
+                            break;
+                        idx += 1u;
+                        rec_off = 0ull;
+                        skipped += 1u;
+                    }
+                    ec.next_input = idx;
+                    ec.next_record = rec_off;
+                    ec.flags = 0u;
+                    hdr.progress_seq += (ec.batch_num_records ? (uint64_t)ec.batch_num_records : 1ull) +
+                            (uint64_t)skipped;
+                }
+
+                CHECK(hdr.progress_seq > prev_seq, "L0 staging case %zu made zero progress", c);
+                pending = (ec.flags != 0u) || (ec.next_input < num_inputs);
+                if (in_prologue)
+                {
+                    hdr.pending = pending ? 1u : 0u;
+                    hdr.prev_progress_seq = hdr.progress_seq;
+                    hdr.no_progress_streak = 0u;
+                    hdr.no_progress_abort = 0u;
+                    cont = pending;
+                    in_prologue = false;
+                }
+                else
+                {
+                    cont = vkd3d_wg_v1_step_no_progress_guard(&hdr, &guard_flags, &abort_st,
+                            pending, pending ? 1u : 0u);
+                }
+            }
+
+            CHECK(staging_passes == 1u && staging_examined == max_scan,
+                    "L0 staging case %zu pass=%u examined=%u expected 1/%u",
+                    c, staging_passes, staging_examined, max_scan);
+            CHECK(total_dispatched == cases[c].exp_dispatched && payload_sum == cases[c].exp_sum,
+                    "L0 staging case %zu got recs=%"PRIu64" sum=%"PRIu64", expected %"PRIu64"/%"PRIu64,
+                    c, total_dispatched, payload_sum, cases[c].exp_dispatched, cases[c].exp_sum);
+            CHECK(hdr.rounds_executed == cases[c].exp_rounds,
+                    "L0 staging case %zu (tail=%u, valid=%d) rounds=%u != expected %u",
+                    c, cases[c].tail_zeros, (int)cases[c].trailing_valid,
+                    hdr.rounds_executed, cases[c].exp_rounds);
+            CHECK(hdr.pending == 0u && hdr.no_progress_streak == 0u &&
+                    hdr.no_progress_abort == 0u && abort_st.abort_flag == 0u,
+                    "L0 staging case %zu dirty exit state", c);
+            free(inputs);
+        }
+    }
+
+    /* (3) Level-0 dynamic broadcast (Loop 3): 4095 / 4096 / 4097 boundary + 13,000, both pure
+     * zero-grid (NO trailing valid) and with a trailing valid broadcast record. */
+    {
+        static const struct
+        {
+            uint32_t tail_zeros;
+            bool trailing_valid;
+            uint32_t exp_rounds;
+        } cases[] = {
+            { 4095u,  false, 0u },
+            { 4096u,  false, 0u },
+            { 4097u,  false, 1u },
+            { 13000u, false, 3u },
+            { 4095u,  true,  0u },
+            { 4096u,  true,  1u },
+            { 4097u,  true,  1u },
+            { 13000u, true,  3u },
+        };
+        size_t c;
+
+        for (c = 0; c < ARRAY_SIZE(cases); c++)
+        {
+            const uint32_t num_recs = cases[c].tail_zeros + (cases[c].trailing_valid ? 1u : 0u);
+            struct sim_broadcast_rec *recs = calloc(num_recs, sizeof(*recs));
+            uint64_t dispatched_groups = 0ull, bad_dispatches = 0ull;
+            uint32_t zero_dispatch_passes = 0u;
+            bool in_prologue = true, cont = true;
+
+            CHECK(recs != NULL, "OOM alloc L0 broadcast records");
+            if (!recs)
+                continue;
+
+            for (i = 0u; i < cases[c].tail_zeros; i++)
+            {
+                uint32_t pat = i & 3u;
+                recs[i].gx = (pat == 2u || pat == 3u) ? 1u : 0u;
+                recs[i].gy = (pat == 1u || pat == 3u) ? 1u : 0u;
+                recs[i].gz = (pat == 1u || pat == 2u) ? 1u : 0u;
+                recs[i].tag = 0xbadu;
+            }
+            if (cases[c].trailing_valid)
+            {
+                recs[cases[c].tail_zeros].gx = 3u;
+                recs[cases[c].tail_zeros].gy = 2u;
+                recs[cases[c].tail_zeros].gz = 1u;
+                recs[cases[c].tail_zeros].tag = 7u;
+            }
+
+            memset(&hdr, 0, sizeof(hdr));
+            memset(&ec, 0, sizeof(ec));
+            memset(&abort_st, 0, sizeof(abort_st));
+            guard_flags = 0u;
+
+            ec.flags = 1u;
+            ec.batch_num_records = num_recs;
+            ec.batch_done_input = 1u;
+            ec.batch_done_record = 0ull;
+
+            while (cont)
+            {
+                uint32_t cur_rec = ec.batch_record_cursor;
+                uint64_t gcur = ec.group_cursor;
+                uint64_t rec_groups = 0ull, l0_prog = 0ull;
+                uint32_t zero_grid_scanned = 0u;
+                bool found_nonzero = false, pending;
+                uint64_t prev_seq = hdr.progress_seq;
+
+                while (cur_rec < ec.batch_num_records && zero_grid_scanned < max_scan)
+                {
+                    rec_groups = sim_broadcast_groups(recs[cur_rec]);
+                    zero_grid_scanned += 1u;
+                    if (rec_groups > gcur)
+                    {
+                        found_nonzero = true;
+                        break;
+                    }
+                    cur_rec += 1u;
+                    gcur = 0ull;
+                    l0_prog += 1ull;
+                }
+                CHECK(zero_grid_scanned <= max_scan, "L0 broadcast examined %u > %u",
+                        zero_grid_scanned, max_scan);
+
+                if (found_nonzero)
+                {
+                    uint64_t rem_g = rec_groups - gcur;
+                    uint64_t kg = rem_g < 1024ull ? rem_g : 1024ull;
+
+                    if (recs[cur_rec].tag == 0xbadu)
+                        bad_dispatches += kg;
+                    dispatched_groups += kg;
+                    gcur += kg;
+                    l0_prog += kg;
+                    if (gcur >= rec_groups)
+                    {
+                        gcur = 0ull;
+                        cur_rec += 1u;
+                    }
+                }
+                else
+                {
+                    zero_dispatch_passes++;
+                }
+
+                ec.group_cursor = gcur;
+                ec.batch_record_cursor = cur_rec;
+                if (cur_rec >= ec.batch_num_records)
+                {
+                    ec.batch_record_cursor = 0u;
+                    ec.group_cursor = 0ull;
+                    ec.next_input = ec.batch_done_input;
+                    ec.next_record = ec.batch_done_record;
+                    ec.flags = 0u;
+                    l0_prog += 1ull;
+                }
+                if (l0_prog != 0ull)
+                    hdr.progress_seq += l0_prog;
+
+                CHECK(hdr.progress_seq > prev_seq, "L0 broadcast case %zu made zero progress", c);
+                pending = (ec.flags != 0u) || (ec.next_input < 1u);
+                if (in_prologue)
+                {
+                    hdr.pending = pending ? 1u : 0u;
+                    hdr.prev_progress_seq = hdr.progress_seq;
+                    hdr.no_progress_streak = 0u;
+                    hdr.no_progress_abort = 0u;
+                    cont = pending;
+                    in_prologue = false;
+                }
+                else
+                {
+                    cont = vkd3d_wg_v1_step_no_progress_guard(&hdr, &guard_flags, &abort_st,
+                            pending, pending ? 1u : 0u);
+                }
+            }
+
+            CHECK(bad_dispatches == 0ull, "L0 broadcast case %zu ran %"PRIu64" zero-grid records",
+                    c, bad_dispatches);
+            CHECK(dispatched_groups == (cases[c].trailing_valid ? 6ull : 0ull),
+                    "L0 broadcast case %zu groups %"PRIu64" != %u",
+                    c, dispatched_groups, cases[c].trailing_valid ? 6u : 0u);
+            CHECK(hdr.rounds_executed == cases[c].exp_rounds,
+                    "L0 broadcast case %zu (tail=%u, valid=%d) rounds=%u != expected %u",
+                    c, cases[c].tail_zeros, (int)cases[c].trailing_valid,
+                    hdr.rounds_executed, cases[c].exp_rounds);
+            if (cases[c].tail_zeros >= 13000u)
+                CHECK(zero_dispatch_passes >= 3u, "L0 broadcast 13k skip passes %u < 3", zero_dispatch_passes);
+            CHECK(hdr.pending == 0u && hdr.no_progress_streak == 0u &&
+                    hdr.no_progress_abort == 0u && abort_st.abort_flag == 0u,
+                    "L0 broadcast case %zu dirty exit state", c);
+            free(recs);
+        }
+    }
+
+    /* (4) Interior-level (L >= 1) dynamic broadcast (Loop 4): 4095 / 4096 / 4097 boundary +
+     * 13,000 pure zero-grid (NO trailing valid) + 13,000 with trailing valid + multi-owner span. */
+    {
+        static const struct
+        {
+            uint32_t owner0_zeros;
+            bool owner0_valid;
+            uint32_t owner1_zeros;
+            uint32_t exp_rounds;
+        } cases[] = {
+            { 4095u,  false, 0u,    0u },
+            { 4096u,  false, 0u,    0u },
+            { 4097u,  false, 0u,    1u },
+            { 13000u, false, 0u,    3u },
+            { 13000u, true,  0u,    3u },
+            { 10000u, true,  3000u, 3u },
+        };
+        size_t c;
+
+        for (c = 0; c < ARRAY_SIZE(cases); c++)
+        {
+            const uint32_t owner_cnt = cases[c].owner1_zeros ? 2u : 1u;
+            const uint32_t owner_totals[2] = {
+                cases[c].owner0_zeros + (cases[c].owner0_valid ? 1u : 0u),
+                cases[c].owner1_zeros,
+            };
+            const uint32_t total_pool = owner_totals[0] + owner_totals[1];
+            struct sim_broadcast_rec *pool_recs = calloc(total_pool, sizeof(*pool_recs));
+            uint64_t dispatched_groups = 0ull, bad_dispatches = 0ull;
+            bool in_prologue = true, cont = true;
+
+            CHECK(pool_recs != NULL, "OOM alloc L1 broadcast records");
+            if (!pool_recs)
+                continue;
+
+            for (i = 0u; i < total_pool; i++)
+            {
+                uint32_t pat = i & 3u;
+                pool_recs[i].gx = (pat == 2u || pat == 3u) ? 1u : 0u;
+                pool_recs[i].gy = (pat == 1u || pat == 3u) ? 1u : 0u;
+                pool_recs[i].gz = (pat == 1u || pat == 2u) ? 1u : 0u;
+                pool_recs[i].tag = 0xbadu;
+            }
+            if (cases[c].owner0_valid)
+            {
+                pool_recs[cases[c].owner0_zeros].gx = 4u;
+                pool_recs[cases[c].owner0_zeros].gy = 2u;
+                pool_recs[cases[c].owner0_zeros].gz = 1u;
+                pool_recs[cases[c].owner0_zeros].tag = 9u;
+            }
+
+            memset(&hdr, 0, sizeof(hdr));
+            memset(&lcur, 0, sizeof(lcur));
+            memset(&abort_st, 0, sizeof(abort_st));
+            guard_flags = 0u;
+            lcur.active = 1u;
+            hdr.selected_level = 1u;
+
+            while (cont)
+            {
+                uint64_t lvl_prog = 0ull;
+                uint32_t zero_grid_scanned = 0u;
+                uint64_t prev_seq = hdr.progress_seq;
+                bool pending;
+
+                while (lcur.node_idx < owner_cnt)
+                {
+                    uint32_t linear_base = (lcur.node_idx == 0u) ? 0u : owner_totals[0];
+                    uint64_t total_records = owner_totals[lcur.node_idx];
+                    uint64_t rec_groups = 0ull;
+                    bool found_nonzero = false;
+                    bool partial = false;
+
+                    while (lcur.record_cursor < total_records && zero_grid_scanned < max_scan)
+                    {
+                        rec_groups = sim_broadcast_groups(pool_recs[linear_base + (uint32_t)lcur.record_cursor]);
+                        zero_grid_scanned += 1u;
+                        if (rec_groups > lcur.group_cursor)
+                        {
+                            found_nonzero = true;
+                            break;
+                        }
+                        lcur.record_cursor += 1ull;
+                        lcur.group_cursor = 0ull;
+                        lvl_prog += 1ull;
+                    }
+
+                    if (found_nonzero)
+                    {
+                        uint64_t rem_g = rec_groups - lcur.group_cursor;
+                        uint64_t kg = rem_g < 1024ull ? rem_g : 1024ull;
+                        const struct sim_broadcast_rec *r =
+                                &pool_recs[linear_base + (uint32_t)lcur.record_cursor];
+
+                        if (r->tag == 0xbadu)
+                            bad_dispatches += kg;
+                        dispatched_groups += kg;
+                        lcur.group_cursor += kg;
+                        lvl_prog += kg;
+                        if (lcur.group_cursor >= rec_groups)
+                        {
+                            lcur.group_cursor = 0ull;
+                            lcur.record_cursor += 1ull;
+                        }
+                        partial = true;
+                    }
+                    else if (lcur.record_cursor < total_records)
+                    {
+                        partial = true;
+                    }
+
+                    if (lcur.record_cursor >= total_records)
+                    {
+                        lcur.record_cursor = 0ull;
+                        lcur.group_cursor = 0ull;
+                        lcur.node_idx += 1u;
+                        lvl_prog += 1ull;
+                    }
+                    if (partial || zero_grid_scanned >= max_scan)
+                        break;
+                }
+
+                if (lcur.node_idx >= owner_cnt)
+                {
+                    lcur.active = 0u;
+                    lvl_prog += 1ull;
+                }
+                if (lvl_prog != 0ull)
+                    hdr.progress_seq += lvl_prog;
+
+                CHECK(zero_grid_scanned <= max_scan, "L1 broadcast case %zu examined %u > %u",
+                        c, zero_grid_scanned, max_scan);
+                CHECK(hdr.progress_seq > prev_seq, "L1 broadcast case %zu made zero progress", c);
+
+                pending = (lcur.active != 0u);
+                if (in_prologue)
+                {
+                    hdr.pending = pending ? 1u : 0u;
+                    hdr.prev_progress_seq = hdr.progress_seq;
+                    hdr.no_progress_streak = 0u;
+                    hdr.no_progress_abort = 0u;
+                    cont = pending;
+                    in_prologue = false;
+                }
+                else
+                {
+                    cont = vkd3d_wg_v1_step_no_progress_guard(&hdr, &guard_flags, &abort_st,
+                            pending, pending ? (1u << 1) : 0u);
+                }
+            }
+
+            CHECK(bad_dispatches == 0ull, "L1 broadcast case %zu ran %"PRIu64" zero-grid records",
+                    c, bad_dispatches);
+            CHECK(dispatched_groups == (cases[c].owner0_valid ? 8ull : 0ull),
+                    "L1 broadcast case %zu dispatched %"PRIu64" != %u groups",
+                    c, dispatched_groups, cases[c].owner0_valid ? 8u : 0u);
+            CHECK(hdr.rounds_executed == cases[c].exp_rounds,
+                    "L1 broadcast case %zu rounds=%u != expected %u",
+                    c, hdr.rounds_executed, cases[c].exp_rounds);
+            CHECK(hdr.pending == 0u && hdr.no_progress_streak == 0u &&
+                    hdr.no_progress_abort == 0u && abort_st.abort_flag == 0u,
+                    "L1 broadcast case %zu dirty exit state", c);
+            free(pool_recs);
+        }
+    }
+}
+
 int main(void)
 {
     test_abi_constants();
@@ -599,6 +1509,7 @@ int main(void)
     test_tier10_capability_gate();
     test_no_progress_safety_guard();
     test_worst_case_quantitative_model();
+    test_bounded_sparse_tail_scans();
 
     if (g_failures)
     {

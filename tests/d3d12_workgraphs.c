@@ -9213,3 +9213,1498 @@ done:
         ID3D12StateObject_Release(pso);
     destroy_workgraph_test_context(&context);
 }
+
+static ID3D12StateObject *workgraph_v1_create_program_pso(struct test_context_workgraph *context,
+        D3D12_SHADER_BYTECODE code, LPCWSTR program_name,
+        const D3D12_NODE_ID *entry, bool include_all)
+{
+    D3D12_GLOBAL_ROOT_SIGNATURE grs_desc;
+    D3D12_STATE_SUBOBJECT subobjects[3];
+    D3D12_STATE_OBJECT_DESC pso_desc;
+    D3D12_WORK_GRAPH_DESC wg_desc;
+    D3D12_DXIL_LIBRARY_DESC dxil;
+    ID3D12StateObject *pso = NULL;
+    HRESULT hr;
+
+    memset(&pso_desc, 0, sizeof(pso_desc));
+    memset(subobjects, 0, sizeof(subobjects));
+    memset(&dxil, 0, sizeof(dxil));
+    memset(&wg_desc, 0, sizeof(wg_desc));
+
+    dxil.DXILLibrary = code;
+    grs_desc.pGlobalRootSignature = context->default_root_uav_rs;
+    wg_desc.ProgramName = program_name;
+    wg_desc.Flags = include_all ? D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES
+            : D3D12_WORK_GRAPH_FLAG_NONE;
+    if (entry)
+    {
+        wg_desc.NumEntrypoints = 1;
+        wg_desc.pEntrypoints = entry;
+    }
+
+    subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subobjects[0].pDesc = &dxil;
+    subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+    subobjects[1].pDesc = &wg_desc;
+    subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subobjects[2].pDesc = &grs_desc;
+
+    pso_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+    pso_desc.NumSubobjects = ARRAY_SIZE(subobjects);
+    pso_desc.pSubobjects = subobjects;
+
+    hr = ID3D12Device5_CreateStateObject(context->device, &pso_desc, &IID_ID3D12StateObject, (void **)&pso);
+    ok(SUCCEEDED(hr) && pso, "Failed to create work graph PSO, hr #%x.\n", (int)hr);
+    return pso;
+}
+
+static bool workgraph_v1_query_program(ID3D12StateObject *pso, LPCWSTR program_name,
+        D3D12_PROGRAM_IDENTIFIER *ident, D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS *reqs,
+        ID3D12WorkGraphProperties **out_wg_props, UINT *out_wg_idx)
+{
+    ID3D12StateObjectProperties1 *props1 = NULL;
+    ID3D12WorkGraphProperties *wg_props = NULL;
+    UINT wg_idx;
+    HRESULT hr;
+
+    hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12StateObjectProperties1, (void **)&props1);
+    ok(SUCCEEDED(hr), "Failed to query ID3D12StateObjectProperties1, hr #%x.\n", (int)hr);
+    hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12WorkGraphProperties, (void **)&wg_props);
+    ok(SUCCEEDED(hr), "Failed to query ID3D12WorkGraphProperties, hr #%x.\n", (int)hr);
+    if (!props1 || !wg_props)
+    {
+        if (props1)
+            ID3D12StateObjectProperties1_Release(props1);
+        if (wg_props)
+            ID3D12WorkGraphProperties_Release(wg_props);
+        return false;
+    }
+
+    wg_idx = ID3D12WorkGraphProperties_GetWorkGraphIndex(wg_props, program_name);
+    ok(wg_idx != UINT32_MAX, "Work graph program not found.\n");
+    *ident = ID3D12StateObjectProperties1_GetProgramIdentifier(props1, program_name);
+    memset(reqs, 0, sizeof(*reqs));
+    ID3D12WorkGraphProperties_GetWorkGraphMemoryRequirements(wg_props, wg_idx, reqs);
+    ok(reqs->MaxSizeInBytes >= reqs->MinSizeInBytes, "MinSize > MaxSize.\n");
+
+    ID3D12StateObjectProperties1_Release(props1);
+    if (out_wg_props)
+        *out_wg_props = wg_props;
+    else
+        ID3D12WorkGraphProperties_Release(wg_props);
+    if (out_wg_idx)
+        *out_wg_idx = wg_idx;
+    return wg_idx != UINT32_MAX;
+}
+
+static void workgraph_v1_record_dispatch_va(struct test_context_workgraph *context,
+        ID3D12GraphicsCommandList *list, const D3D12_PROGRAM_IDENTIFIER *ident,
+        D3D12_GPU_VIRTUAL_ADDRESS backing_va, UINT64 backing_size,
+        ID3D12Resource *output, const D3D12_DISPATCH_GRAPH_DESC *dispatch_desc)
+{
+    ID3D12GraphicsCommandList10 *list10;
+    D3D12_SET_PROGRAM_DESC program_desc;
+    HRESULT hr;
+
+    hr = ID3D12GraphicsCommandList_QueryInterface(list, &IID_ID3D12GraphicsCommandList10, (void **)&list10);
+    ok(SUCCEEDED(hr), "Failed to query ID3D12GraphicsCommandList10, hr #%x.\n", (int)hr);
+    if (FAILED(hr))
+        return;
+
+    ID3D12GraphicsCommandList_SetComputeRootSignature(list, context->default_root_uav_rs);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(output));
+
+    memset(&program_desc, 0, sizeof(program_desc));
+    program_desc.Type = D3D12_PROGRAM_TYPE_WORK_GRAPH;
+    program_desc.WorkGraph.ProgramIdentifier = *ident;
+    program_desc.WorkGraph.Flags = D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE;
+    program_desc.WorkGraph.BackingMemory.StartAddress = backing_va;
+    program_desc.WorkGraph.BackingMemory.SizeInBytes = backing_size;
+
+    ID3D12GraphicsCommandList10_SetProgram(list10, &program_desc);
+    ID3D12GraphicsCommandList10_DispatchGraph(list10, dispatch_desc);
+    ID3D12GraphicsCommandList10_Release(list10);
+}
+
+void test_workgraph_v1_wg01_entry_overflow(void)
+{
+#include "shaders/workgraph/headers/v1_wg01_overflow.h"
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+    D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+    struct test_context_workgraph context;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    ID3D12Resource *backing = NULL;
+    ID3D12Resource *output = NULL;
+    ID3D12StateObject *pso = NULL;
+    uint32_t values[4], expected_sum = 0;
+    unsigned int g, i;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    pso = workgraph_v1_create_program_pso(&context, v1_wg01_overflow_dxil, u"WG01Overflow", NULL, true);
+    if (!pso || !workgraph_v1_query_program(pso, u"WG01Overflow", &ident, &reqs, NULL, NULL))
+        goto done;
+
+    for (g = 0; g < 4097; g++)
+        for (i = 0; i < 256; i++)
+            expected_sum += (g & 0xffu) + i;
+
+    backing = workgraph_create_backing_memory(&context, &reqs);
+    output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+    dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+    dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+    dispatch_desc.NodeCPUInput.NumRecords = 1;
+
+    workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+            reqs.MinSizeInBytes, output, &dispatch_desc);
+    workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+    ok(values[0] == 4097u * 256u, "Got %u records, expected %u.\n", values[0], 4097u * 256u);
+    ok(values[1] == expected_sum, "Got checksum %u, expected %u.\n", values[1], expected_sum);
+    ok(values[2] == 4097u, "Got %u producer groups, expected 4097.\n", values[2]);
+
+done:
+    if (output)
+        ID3D12Resource_Release(output);
+    if (backing)
+        ID3D12Resource_Release(backing);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
+
+void test_workgraph_v1_wg02_multi_gpu_staging(void)
+{
+#include "shaders/workgraph/headers/v1_wg02_multi_gpu.h"
+    static const D3D12_NODE_ID id_256 = { u"Entry256", 0 };
+    static const D3D12_NODE_ID id_16 = { u"Entry16", 0 };
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+    ID3D12WorkGraphProperties *wg_props = NULL;
+    struct test_context_workgraph context;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    ID3D12Resource *backing = NULL;
+    ID3D12Resource *buf_2048 = NULL;
+    ID3D12Resource *buf_8192 = NULL;
+    ID3D12Resource *buf_16 = NULL;
+    ID3D12StateObject *pso = NULL;
+    UINT wg_idx, idx_256, idx_16;
+    uint32_t sum_2048 = 0, sum_8192 = 0;
+    unsigned int i;
+
+    struct rec256
+    {
+        uint32_t id;
+        uint32_t tag;
+        uint32_t pad[62];
+    };
+    struct rec16
+    {
+        uint32_t id;
+        uint32_t pad[3];
+    };
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    pso = workgraph_v1_create_program_pso(&context, v1_wg02_multi_gpu_dxil, u"WG02MultiGPU", NULL, true);
+    if (!pso || !workgraph_v1_query_program(pso, u"WG02MultiGPU", &ident, &reqs, &wg_props, &wg_idx))
+        goto done;
+
+    idx_256 = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, wg_idx, id_256);
+    idx_16 = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, wg_idx, id_16);
+    ok(idx_256 != UINT32_MAX && idx_16 != UINT32_MAX, "Missing entry points.\n");
+
+    backing = workgraph_create_backing_memory(&context, &reqs);
+
+    {
+        struct rec256 *recs = calloc(2048, sizeof(*recs));
+        ok(recs != NULL, "OOM allocating 2048 Rec256.\n");
+        for (i = 0; i < 2048; i++)
+        {
+            recs[i].id = i + 1u;
+            recs[i].tag = 3u;
+            sum_2048 += recs[i].id + recs[i].tag;
+        }
+        buf_2048 = create_upload_buffer(context.context.device, 2048 * sizeof(*recs), recs);
+        free(recs);
+    }
+
+    {
+        struct rec256 *recs = calloc(8192, sizeof(*recs));
+        ok(recs != NULL, "OOM allocating 8192 Rec256.\n");
+        for (i = 0; i < 8192; i++)
+        {
+            recs[i].id = (i & 0xffu) + 1u;
+            recs[i].tag = 7u;
+            sum_8192 += recs[i].id + recs[i].tag;
+        }
+        buf_8192 = create_upload_buffer(context.context.device, 8192 * sizeof(*recs), recs);
+        free(recs);
+    }
+
+    {
+        struct rec16 recs[16];
+        memset(recs, 0, sizeof(recs));
+        for (i = 0; i < 16; i++)
+            recs[i].id = i + 1u;
+        buf_16 = create_upload_buffer(context.context.device, sizeof(recs), recs);
+    }
+
+    /* Case 1 (65 x 2048 x 256 B) and Case 2 (513 x 2048 x 256 B). */
+    {
+        static const unsigned int node_counts[] = { 65, 513 };
+        unsigned int c;
+
+        for (c = 0; c < ARRAY_SIZE(node_counts); c++)
+        {
+            unsigned int n = node_counts[c];
+            D3D12_MULTI_NODE_GPU_INPUT hdr;
+            D3D12_NODE_GPU_INPUT *nodes;
+            D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+            ID3D12Resource *nodes_buf, *hdr_buf, *output;
+            uint32_t values[4];
+
+            vkd3d_test_set_context("multi-gpu %u x 2048 x 256 B", n);
+            nodes = calloc(n, sizeof(*nodes));
+            ok(nodes != NULL, "OOM allocating node inputs.\n");
+            for (i = 0; i < n; i++)
+            {
+                nodes[i].EntrypointIndex = idx_256;
+                nodes[i].NumRecords = 2048;
+                nodes[i].Records.StartAddress = ID3D12Resource_GetGPUVirtualAddress(buf_2048);
+                nodes[i].Records.StrideInBytes = sizeof(struct rec256);
+            }
+            nodes_buf = create_upload_buffer(context.context.device, n * sizeof(*nodes), nodes);
+            free(nodes);
+
+            hdr.NumNodeInputs = n;
+            hdr.NodeInputs.StartAddress = ID3D12Resource_GetGPUVirtualAddress(nodes_buf);
+            hdr.NodeInputs.StrideInBytes = sizeof(D3D12_NODE_GPU_INPUT);
+            hdr_buf = create_upload_buffer(context.context.device, sizeof(hdr), &hdr);
+
+            output = workgraph_create_zeroed_output(&context, sizeof(values));
+            memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+            dispatch_desc.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_GPU_INPUT;
+            dispatch_desc.MultiNodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(hdr_buf);
+
+            workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                    reqs.MinSizeInBytes, output, &dispatch_desc);
+            workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+            ok(values[0] == n * 2048u, "Got %u records, expected %u.\n", values[0], n * 2048u);
+            ok(values[1] == n * sum_2048, "Got sum %u, expected %u.\n", values[1], n * sum_2048);
+
+            ID3D12Resource_Release(output);
+            ID3D12Resource_Release(hdr_buf);
+            ID3D12Resource_Release(nodes_buf);
+        }
+    }
+
+    /* Case 3: 100,000 x 1 small 16 B records. */
+    {
+        const unsigned int n = 100000u;
+        D3D12_MULTI_NODE_GPU_INPUT hdr;
+        D3D12_NODE_GPU_INPUT *nodes;
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        ID3D12Resource *nodes_buf, *hdr_buf, *output;
+        D3D12_GPU_VIRTUAL_ADDRESS base16 = ID3D12Resource_GetGPUVirtualAddress(buf_16);
+        uint32_t values[4], expected_sum = 0;
+
+        vkd3d_test_set_context("multi-gpu 100000 x 1 x 16 B");
+        nodes = calloc(n, sizeof(*nodes));
+        ok(nodes != NULL, "OOM allocating 100k node inputs.\n");
+        for (i = 0; i < n; i++)
+        {
+            unsigned int slot = i & 15u;
+            nodes[i].EntrypointIndex = idx_16;
+            nodes[i].NumRecords = 1;
+            nodes[i].Records.StartAddress = base16 + (UINT64)slot * sizeof(struct rec16);
+            nodes[i].Records.StrideInBytes = sizeof(struct rec16);
+            expected_sum += slot + 1u;
+        }
+        nodes_buf = create_upload_buffer(context.context.device, (size_t)n * sizeof(*nodes), nodes);
+        free(nodes);
+
+        hdr.NumNodeInputs = n;
+        hdr.NodeInputs.StartAddress = ID3D12Resource_GetGPUVirtualAddress(nodes_buf);
+        hdr.NodeInputs.StrideInBytes = sizeof(D3D12_NODE_GPU_INPUT);
+        hdr_buf = create_upload_buffer(context.context.device, sizeof(hdr), &hdr);
+
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_GPU_INPUT;
+        dispatch_desc.MultiNodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(hdr_buf);
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[2] == n, "Got %u records, expected %u.\n", values[2], n);
+        ok(values[3] == expected_sum, "Got sum %u, expected %u.\n", values[3], expected_sum);
+
+        ID3D12Resource_Release(output);
+        ID3D12Resource_Release(hdr_buf);
+        ID3D12Resource_Release(nodes_buf);
+    }
+
+    /* Case 4: 10 x 2 MiB (10 x 8192 x 256 B). */
+    {
+        const unsigned int n = 10u;
+        D3D12_MULTI_NODE_GPU_INPUT hdr;
+        D3D12_NODE_GPU_INPUT nodes[10];
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        ID3D12Resource *nodes_buf, *hdr_buf, *output;
+        uint32_t values[4];
+
+        vkd3d_test_set_context("multi-gpu 10 x 2 MiB");
+        memset(nodes, 0, sizeof(nodes));
+        for (i = 0; i < n; i++)
+        {
+            nodes[i].EntrypointIndex = idx_256;
+            nodes[i].NumRecords = 8192;
+            nodes[i].Records.StartAddress = ID3D12Resource_GetGPUVirtualAddress(buf_8192);
+            nodes[i].Records.StrideInBytes = sizeof(struct rec256);
+        }
+        nodes_buf = create_upload_buffer(context.context.device, sizeof(nodes), nodes);
+        hdr.NumNodeInputs = n;
+        hdr.NodeInputs.StartAddress = ID3D12Resource_GetGPUVirtualAddress(nodes_buf);
+        hdr.NodeInputs.StrideInBytes = sizeof(D3D12_NODE_GPU_INPUT);
+        hdr_buf = create_upload_buffer(context.context.device, sizeof(hdr), &hdr);
+
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_GPU_INPUT;
+        dispatch_desc.MultiNodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(hdr_buf);
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[0] == n * 8192u, "Got %u records, expected %u.\n", values[0], n * 8192u);
+        ok(values[1] == n * sum_8192, "Got sum %u, expected %u.\n", values[1], n * sum_8192);
+
+        ID3D12Resource_Release(output);
+        ID3D12Resource_Release(hdr_buf);
+        ID3D12Resource_Release(nodes_buf);
+    }
+
+    vkd3d_test_set_context(NULL);
+
+done:
+    if (buf_16)
+        ID3D12Resource_Release(buf_16);
+    if (buf_8192)
+        ID3D12Resource_Release(buf_8192);
+    if (buf_2048)
+        ID3D12Resource_Release(buf_2048);
+    if (backing)
+        ID3D12Resource_Release(backing);
+    if (wg_props)
+        ID3D12WorkGraphProperties_Release(wg_props);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
+
+void test_workgraph_v1_deep_rounds(void)
+{
+#include "shaders/workgraph/headers/v1_deep_rounds.h"
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+    D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+    struct test_context_workgraph context;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    ID3D12Resource *backing = NULL;
+    ID3D12Resource *scaled_backing = NULL;
+    ID3D12Resource *output = NULL;
+    ID3D12StateObject *pso = NULL;
+    uint32_t values[4], expected_sum = 0;
+    unsigned int g, i;
+
+    if (!init_workgraph_test_context(&context))
+    {
+        /* Negative capability check on devices without Work Graphs Tier 1.0:
+         * CreateStateObject for an EXECUTABLE work graph must fail cleanly. */
+        struct test_context basic;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS21 opts21;
+        ID3D12Device5 *device5 = NULL;
+
+        if (init_compute_test_context(&basic))
+        {
+            memset(&opts21, 0, sizeof(opts21));
+            if (SUCCEEDED(ID3D12Device_CheckFeatureSupport(basic.device,
+                    D3D12_FEATURE_D3D12_OPTIONS21, &opts21, sizeof(opts21))) &&
+                    opts21.WorkGraphsTier == D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED &&
+                    SUCCEEDED(ID3D12Device_QueryInterface(basic.device, &IID_ID3D12Device5, (void **)&device5)))
+            {
+                D3D12_STATE_OBJECT_DESC empty_exec;
+                ID3D12StateObject *bad_pso = NULL;
+                HRESULT hr;
+
+                memset(&empty_exec, 0, sizeof(empty_exec));
+                empty_exec.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+                hr = ID3D12Device5_CreateStateObject(device5, &empty_exec, &IID_ID3D12StateObject, (void **)&bad_pso);
+                ok(FAILED(hr) && bad_pso == NULL,
+                        "Unsupported device unexpectedly created work graph state object (hr=%#x).\n",
+                        (unsigned)hr);
+                if (bad_pso)
+                    ID3D12StateObject_Release(bad_pso);
+                ID3D12Device5_Release(device5);
+            }
+            destroy_test_context(&basic);
+        }
+        return;
+    }
+
+    pso = workgraph_v1_create_program_pso(&context, v1_deep_rounds_dxil, u"DeepRounds", NULL, true);
+    if (!pso || !workgraph_v1_query_program(pso, u"DeepRounds", &ident, &reqs, NULL, NULL))
+        goto done;
+
+    for (g = 0; g < 512; g++)
+        for (i = 0; i < 256; i++)
+            expected_sum += (g ^ i) & 0xffu;
+
+    /* Primary >200-round stress at MinSizeInBytes (~512 rounds on RADV PM4 loop). */
+    backing = workgraph_create_backing_memory(&context, &reqs);
+    output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+    dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+    dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+    dispatch_desc.NodeCPUInput.NumRecords = 1;
+
+    workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+            reqs.MinSizeInBytes, output, &dispatch_desc);
+    workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+    ok(values[0] == 512u * 256u, "Got %u records, expected %u.\n", values[0], 512u * 256u);
+    ok(values[1] == 512u, "Got %u producer groups, expected 512.\n", values[1]);
+    ok(values[2] == expected_sum, "Got checksum %u, expected %u.\n", values[2], expected_sum);
+    ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
+            "Deep rounds at MinSize unexpectedly triggered device removal.\n");
+
+    ID3D12Resource_Release(output);
+    output = NULL;
+
+    /* Scaled 2 MiB backing check on the same PM4 loop (fewer rounds, identical result). */
+    {
+        UINT64 scaled_size = max(reqs.MinSizeInBytes, (UINT64)(2 * 1024 * 1024));
+
+        scaled_backing = create_default_buffer(context.context.device, scaled_size,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, scaled_backing,
+                scaled_size, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[0] == 512u * 256u, "Scaled got %u records, expected %u.\n", values[0], 512u * 256u);
+        ok(values[1] == 512u, "Scaled got %u producer groups, expected 512.\n", values[1]);
+        ok(values[2] == expected_sum, "Scaled got checksum %u, expected %u.\n", values[2], expected_sum);
+        ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
+                "Scaled PM4 pass unexpectedly triggered device removal.\n");
+    }
+
+done:
+    if (output)
+        ID3D12Resource_Release(output);
+    if (scaled_backing)
+        ID3D12Resource_Release(scaled_backing);
+    if (backing)
+        ID3D12Resource_Release(backing);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
+
+void test_workgraph_v1_broadcast_slice_sharing(void)
+{
+#include "shaders/workgraph/headers/v1_broadcast_slice.h"
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+    D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+    struct test_context_workgraph context;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    ID3D12Resource *backing = NULL;
+    ID3D12Resource *output = NULL;
+    ID3D12StateObject *pso = NULL;
+    uint32_t values[4];
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    pso = workgraph_v1_create_program_pso(&context, v1_broadcast_slice_dxil, u"BroadcastSlice", NULL, true);
+    if (!pso || !workgraph_v1_query_program(pso, u"BroadcastSlice", &ident, &reqs, NULL, NULL))
+        goto done;
+
+    backing = workgraph_create_backing_memory(&context, &reqs);
+    output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+    dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+    dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+    dispatch_desc.NodeCPUInput.NumRecords = 1;
+
+    workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+            reqs.MinSizeInBytes, output, &dispatch_desc);
+    workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+    ok(values[0] == 65535u * 4u, "Got %u broadcast groups, expected %u.\n", values[0], 65535u * 4u);
+    ok(values[1] == 1u, "Got %u FinishedCrossGroupSharing hits, expected 1.\n", values[1]);
+    ok(values[2] == 65535u * 4u, "Got %u sink records, expected %u.\n", values[2], 65535u * 4u);
+    ok(values[3] == 0u, "Got %u invocations on empty (0,4,1) grid, expected 0.\n", values[3]);
+
+done:
+    if (output)
+        ID3D12Resource_Release(output);
+    if (backing)
+        ID3D12Resource_Release(backing);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
+
+void test_workgraph_v1_empty_records(void)
+{
+#include "shaders/workgraph/headers/v1_empty_records.h"
+    static const D3D12_NODE_ID huge_entry = { u"EntryHugeEmpty", 0 };
+    static const D3D12_NODE_ID shared_entry = { u"EntrySharedEmpty", 0 };
+    struct test_context_workgraph context;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    /* Graph A: [MaxRecords(1<<30)] EmptyNodeOutput -> MinSizeInBytes < 1 MiB, 0 drops. */
+    {
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12StateObject *pso;
+        ID3D12Resource *backing = NULL, *output = NULL;
+        uint32_t values[4];
+
+        pso = workgraph_v1_create_program_pso(&context, v1_empty_records_dxil, u"HugeEmpty", &huge_entry, false);
+        if (pso && workgraph_v1_query_program(pso, u"HugeEmpty", &ident, &reqs, NULL, NULL))
+        {
+            ok(reqs.MinSizeInBytes < 1024ull * 1024ull,
+                    "HugeEmpty MinSizeInBytes %"PRIu64" exceeds 1 MiB.\n", (uint64_t)reqs.MinSizeInBytes);
+
+            backing = workgraph_create_backing_memory(&context, &reqs);
+            output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+            memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+            dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+            dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+            dispatch_desc.NodeCPUInput.NumRecords = 1;
+
+            workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                    reqs.MinSizeInBytes, output, &dispatch_desc);
+            workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+            ok(values[0] == 1024u, "HugeEmpty got %u, expected 1024.\n", values[0]);
+        }
+        if (output)
+            ID3D12Resource_Release(output);
+        if (backing)
+            ID3D12Resource_Release(backing);
+        if (pso)
+            ID3D12StateObject_Release(pso);
+    }
+
+    /* Graph B: MaxRecordsSharedWith of two EmptyNodeOutputs (MaxRecords(65536)). */
+    {
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12StateObject *pso;
+        ID3D12Resource *backing = NULL, *output = NULL;
+        uint32_t values[4];
+
+        pso = workgraph_v1_create_program_pso(&context, v1_empty_records_dxil, u"SharedEmpty", &shared_entry, false);
+        if (pso && workgraph_v1_query_program(pso, u"SharedEmpty", &ident, &reqs, NULL, NULL))
+        {
+            ok(reqs.MinSizeInBytes < 1024ull * 1024ull,
+                    "SharedEmpty MinSizeInBytes %"PRIu64" exceeds 1 MiB.\n", (uint64_t)reqs.MinSizeInBytes);
+
+            backing = workgraph_create_backing_memory(&context, &reqs);
+            output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+            memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+            dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+            dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+            dispatch_desc.NodeCPUInput.NumRecords = 1;
+
+            workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                    reqs.MinSizeInBytes, output, &dispatch_desc);
+            workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+            ok(values[0] == 64u * 300u, "SharedEmpty A got %u, expected %u.\n", values[0], 64u * 300u);
+            ok(values[1] == 64u * 700u, "SharedEmpty B got %u, expected %u.\n", values[1], 64u * 700u);
+        }
+        if (output)
+            ID3D12Resource_Release(output);
+        if (backing)
+            ID3D12Resource_Release(backing);
+        if (pso)
+            ID3D12StateObject_Release(pso);
+    }
+
+    destroy_workgraph_test_context(&context);
+}
+
+void test_workgraph_v1_edge_matrix(void)
+{
+#include "shaders/workgraph/headers/v1_edge_matrix.h"
+    static const D3D12_NODE_ID id_rec31 = { u"Rec31", 0 };
+    static const D3D12_NODE_ID id_shared = { u"SharedProd", 0 };
+    static const D3D12_NODE_ID id_stride5 = { u"Stride5Entry", 0 };
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+    ID3D12WorkGraphProperties *wg_props = NULL;
+    struct test_context_workgraph context;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    ID3D12Resource *backing = NULL;
+    ID3D12StateObject *pso = NULL;
+    UINT wg_idx, idx_rec31, idx_shared, idx_stride5;
+    unsigned int i;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    pso = workgraph_v1_create_program_pso(&context, v1_edge_matrix_dxil, u"EdgeMatrix", NULL, true);
+    if (!pso || !workgraph_v1_query_program(pso, u"EdgeMatrix", &ident, &reqs, &wg_props, &wg_idx))
+        goto done;
+
+    idx_rec31 = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, wg_idx, id_rec31);
+    idx_shared = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, wg_idx, id_shared);
+    idx_stride5 = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, wg_idx, id_stride5);
+    ok(idx_rec31 != UINT32_MAX && idx_shared != UINT32_MAX && idx_stride5 != UINT32_MAX,
+            "Missing edge matrix entry points.\n");
+
+    /* Allocate +64 B so we can test 8-byte aligned BackingMemory.StartAddress (va + 8). */
+    backing = create_default_buffer(context.context.device, reqs.MinSizeInBytes + 64ull,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+    /* Case A: Recursion depth 31 + 8-byte StartAddress. */
+    {
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        ID3D12Resource *output;
+        uint32_t rec = 1u, values[8];
+
+        vkd3d_test_set_context("recursion-31 + 8B StartAddress");
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = idx_rec31;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+        dispatch_desc.NodeCPUInput.pRecords = &rec;
+        dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(rec);
+
+        workgraph_v1_record_dispatch_va(&context, context.context.list, &ident,
+                ID3D12Resource_GetGPUVirtualAddress(backing) + 8ull, reqs.MinSizeInBytes,
+                output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[0] == 32u, "Rec31 got %u invocations, expected 32.\n", values[0]);
+        ID3D12Resource_Release(output);
+    }
+
+    /* Case B: Coalescing partial tail (37 into 16) + NodeShareInputOf + MaxRecordsSharedWith. */
+    {
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        ID3D12Resource *output;
+        uint32_t values[8];
+
+        vkd3d_test_set_context("coalesce-tail + share-input + shared-max-records");
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = idx_shared;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[1] == 703u, "CoalOwner sum got %u, expected 703.\n", values[1]);
+        ok(values[2] == 703u, "SharedTap sum got %u, expected 703.\n", values[2]);
+        ok(values[3] == 3u, "EmptySide count got %u, expected 3.\n", values[3]);
+        ok(values[4] == 1u, "Coalescing partial tail count got %u, expected 1.\n", values[4]);
+        ID3D12Resource_Release(output);
+    }
+
+    /* Case C: 5-byte record stride (CPU input and GPU input). */
+    {
+        uint8_t packed[20 * 5];
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        D3D12_NODE_GPU_INPUT gpu_in;
+        ID3D12Resource *rec_buf, *in_buf, *output;
+        uint32_t values[8];
+
+        vkd3d_test_set_context("5-byte stride");
+        for (i = 0; i < 20; i++)
+        {
+            uint32_t v = i + 1u;
+            memcpy(&packed[i * 5], &v, sizeof(v));
+            packed[i * 5 + 4] = 0xaau;
+        }
+
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = idx_stride5;
+        dispatch_desc.NodeCPUInput.NumRecords = 20;
+        dispatch_desc.NodeCPUInput.pRecords = packed;
+        dispatch_desc.NodeCPUInput.RecordStrideInBytes = 5;
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+        ok(values[5] == 210u, "5-byte CPU stride got %u, expected 210.\n", values[5]);
+        ID3D12Resource_Release(output);
+
+        rec_buf = create_upload_buffer(context.context.device, sizeof(packed), packed);
+        gpu_in.EntrypointIndex = idx_stride5;
+        gpu_in.NumRecords = 20;
+        gpu_in.Records.StartAddress = ID3D12Resource_GetGPUVirtualAddress(rec_buf);
+        gpu_in.Records.StrideInBytes = 5;
+        in_buf = create_upload_buffer(context.context.device, sizeof(gpu_in), &gpu_in);
+
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_GPU_INPUT;
+        dispatch_desc.NodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(in_buf);
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+        ok(values[5] == 210u, "5-byte GPU stride got %u, expected 210.\n", values[5]);
+
+        ID3D12Resource_Release(output);
+        ID3D12Resource_Release(in_buf);
+        ID3D12Resource_Release(rec_buf);
+    }
+
+    /* Case D: Double-submit command list reuse without re-recording. */
+    {
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        ID3D12CommandList *cmd_list = (ID3D12CommandList *)context.context.list;
+        ID3D12Resource *output;
+        uint32_t rec = 1u, values[8];
+        HRESULT hr;
+
+        vkd3d_test_set_context("double-submit cmdlist reuse");
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = idx_rec31;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+        dispatch_desc.NodeCPUInput.pRecords = &rec;
+        dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(rec);
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                reqs.MinSizeInBytes, output, &dispatch_desc);
+        hr = ID3D12GraphicsCommandList_Close(context.context.list);
+        ok(SUCCEEDED(hr), "Failed to close cmdlist, hr #%x.\n", (int)hr);
+
+        ID3D12CommandQueue_ExecuteCommandLists(context.context.queue, 1, &cmd_list);
+        wait_queue_idle(context.context.device, context.context.queue);
+        ID3D12CommandQueue_ExecuteCommandLists(context.context.queue, 1, &cmd_list);
+        wait_queue_idle(context.context.device, context.context.queue);
+
+        reset_command_list(context.context.list, context.context.allocator);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+        ok(values[0] == 64u, "Double-submit got %u invocations, expected 64.\n", values[0]);
+        ID3D12Resource_Release(output);
+    }
+
+    /* Case E: SetPredication(0) suppresses DispatchGraph without hanging. */
+    {
+        static const uint64_t zero_pred[8] = { 0 };
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        ID3D12Resource *pred_buf, *output;
+        uint32_t rec = 1u, values[8];
+
+        vkd3d_test_set_context("SetPredication(0)");
+        pred_buf = create_default_buffer(context.context.device, sizeof(zero_pred),
+                D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        upload_buffer_data(pred_buf, 0, sizeof(zero_pred), zero_pred,
+                context.context.queue, context.context.list);
+        reset_command_list(context.context.list, context.context.allocator);
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+        transition_resource_state(context.context.list, pred_buf,
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PREDICATION);
+
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = idx_rec31;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+        dispatch_desc.NodeCPUInput.pRecords = &rec;
+        dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(rec);
+
+        ID3D12GraphicsCommandList_SetPredication(context.context.list, pred_buf, 0,
+                D3D12_PREDICATION_OP_EQUAL_ZERO);
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                reqs.MinSizeInBytes, output, &dispatch_desc);
+        ID3D12GraphicsCommandList_SetPredication(context.context.list, NULL, 0,
+                D3D12_PREDICATION_OP_EQUAL_ZERO);
+
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+        ok(values[0] == 0u, "Predicated dispatch got %u invocations, expected 0.\n", values[0]);
+
+        ID3D12Resource_Release(output);
+        ID3D12Resource_Release(pred_buf);
+    }
+
+    vkd3d_test_set_context(NULL);
+
+done:
+    if (backing)
+        ID3D12Resource_Release(backing);
+    if (wg_props)
+        ID3D12WorkGraphProperties_Release(wg_props);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
+
+void test_workgraph_v1_cpu_divider_and_fastpath(void)
+{
+#include "shaders/workgraph/headers/v1_cpu_divider.h"
+    static const unsigned int divider_counts[] = { 32767u, 32768u, 32769u };
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+    struct test_context_workgraph context;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    ID3D12Resource *backing_min = NULL;
+    ID3D12Resource *backing_fast = NULL;
+    ID3D12StateObject *pso = NULL;
+    uint32_t *recs = NULL;
+    unsigned int i, c;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    pso = workgraph_v1_create_program_pso(&context, v1_cpu_divider_dxil, u"CpuDivider", NULL, true);
+    if (!pso || !workgraph_v1_query_program(pso, u"CpuDivider", &ident, &reqs, NULL, NULL))
+        goto done;
+
+    recs = malloc(32769u * sizeof(*recs));
+    ok(recs != NULL, "OOM allocating CPU divider records.\n");
+    for (i = 0; i < 32769u; i++)
+        recs[i] = 1u;
+
+    backing_min = workgraph_create_backing_memory(&context, &reqs);
+
+    /* Case A: CPU divider boundary at 32767, 32768, 32769 records. */
+    for (c = 0; c < ARRAY_SIZE(divider_counts); c++)
+    {
+        unsigned int n = divider_counts[c];
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        ID3D12Resource *output;
+        uint32_t values[4];
+
+        vkd3d_test_set_context("cpu-divider %u", n);
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+        dispatch_desc.NodeCPUInput.NumRecords = n;
+        dispatch_desc.NodeCPUInput.pRecords = recs;
+        dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(*recs);
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing_min,
+                reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[0] == n && values[1] == n,
+                "Divider %u: got broadcast=%u leaf=%u, expected %u/%u.\n",
+                n, values[0], values[1], n, n);
+        ID3D12Resource_Release(output);
+    }
+
+    /* Case B: Fast-path single-prologue dispatch at generous backing size and MinSizeInBytes. */
+    {
+        UINT64 fast_size = max(reqs.MinSizeInBytes, min(reqs.MaxSizeInBytes, (UINT64)(4 * 1024 * 1024)));
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        ID3D12Resource *output;
+        uint32_t values[4];
+
+        vkd3d_test_set_context("fastpath");
+        backing_fast = create_default_buffer(context.context.device, fast_size,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+        dispatch_desc.NodeCPUInput.NumRecords = 16;
+        dispatch_desc.NodeCPUInput.pRecords = recs;
+        dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(*recs);
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing_fast,
+                fast_size, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[0] == 16u && values[1] == 16u,
+                "Fastpath got broadcast=%u leaf=%u, expected 16/16.\n", values[0], values[1]);
+        ID3D12Resource_Release(output);
+    }
+
+    vkd3d_test_set_context(NULL);
+
+done:
+    free(recs);
+    if (backing_fast)
+        ID3D12Resource_Release(backing_fast);
+    if (backing_min)
+        ID3D12Resource_Release(backing_min);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
+
+struct workgraph_v1_sched_header_rb
+{
+    uint32_t pending;
+    uint32_t selected_level;
+    uint32_t l0_admit_indirect[3];
+    uint32_t pad0;
+    uint32_t rounds_executed;
+    uint32_t flags;
+    uint32_t expander_target_level;
+    uint32_t no_progress_streak;
+    uint32_t no_progress_abort;
+    uint32_t pad1;
+    uint64_t progress_seq;
+    uint64_t prev_progress_seq;
+};
+
+static bool workgraph_v1_read_sched_header(struct test_context_workgraph *context,
+        ID3D12Resource *backing, unsigned int num_pipelines,
+        struct workgraph_v1_sched_header_rb *out_hdr)
+{
+    UINT64 counters_size = (2ull + num_pipelines) * 4ull;
+    UINT64 empty_off = (counters_size + 63ull) & ~63ull;
+    UINT64 trailer_off = (empty_off + 2ull * num_pipelines * 4ull + 31ull) & ~31ull;
+    UINT64 sched_off = (trailer_off + 32ull + 63ull) & ~63ull;
+    ID3D12CommandList *cmd_list = (ID3D12CommandList *)context->context.list;
+    ID3D12Resource *rb_buf;
+    D3D12_RANGE range;
+    void *ptr = NULL;
+    HRESULT hr;
+
+    memset(out_hdr, 0, sizeof(*out_hdr));
+    if (!workgraph_is_vkd3d_proton(context->device))
+        return false;
+
+    rb_buf = create_readback_buffer(context->context.device, sizeof(*out_hdr));
+    ID3D12GraphicsCommandList_CopyBufferRegion(context->context.list,
+            rb_buf, 0, backing, sched_off, sizeof(*out_hdr));
+    hr = ID3D12GraphicsCommandList_Close(context->context.list);
+    ok(SUCCEEDED(hr), "Failed to close sched_header readback cmdlist, hr #%x.\n", (int)hr);
+    ID3D12CommandQueue_ExecuteCommandLists(context->context.queue, 1, &cmd_list);
+    wait_queue_idle(context->context.device, context->context.queue);
+    reset_command_list(context->context.list, context->context.allocator);
+
+    range.Begin = 0;
+    range.End = sizeof(*out_hdr);
+    hr = ID3D12Resource_Map(rb_buf, 0, &range, &ptr);
+    ok(SUCCEEDED(hr) && ptr != NULL, "Failed to map sched_header readback, hr #%x.\n", (int)hr);
+    if (SUCCEEDED(hr) && ptr)
+    {
+        memcpy(out_hdr, ptr, sizeof(*out_hdr));
+        range.End = 0;
+        ID3D12Resource_Unmap(rb_buf, 0, &range);
+    }
+    ID3D12Resource_Release(rb_buf);
+    return true;
+}
+
+static void workgraph_v1_check_clean_sched(const struct workgraph_v1_sched_header_rb *hdr,
+        const char *tag, uint32_t expected_rounds, bool min_bound_only)
+{
+    ok(hdr->pending == 0u, "%s: pending=%u != 0.\n", tag, hdr->pending);
+    ok(hdr->no_progress_abort == 0u, "%s: no_progress_abort=%u != 0.\n", tag, hdr->no_progress_abort);
+    ok(hdr->no_progress_streak == 0u, "%s: no_progress_streak=%u != 0.\n", tag, hdr->no_progress_streak);
+    if (min_bound_only)
+        ok(hdr->rounds_executed >= expected_rounds, "%s: rounds_executed=%u < %u.\n",
+                tag, hdr->rounds_executed, expected_rounds);
+    else
+        ok(hdr->rounds_executed == expected_rounds, "%s: rounds_executed=%u != expected %u.\n",
+                tag, hdr->rounds_executed, expected_rounds);
+}
+
+void test_workgraph_v1_sparse_tails(void)
+{
+#include "shaders/workgraph/headers/v1_sparse_tails.h"
+    static const D3D12_NODE_ID id_empty = { u"EntryEmpty", 0 };
+    static const D3D12_NODE_ID id_stage = { u"EntryStage", 0 };
+    static const D3D12_NODE_ID id_broad_l0 = { u"EntryBroadL0", 0 };
+    static const D3D12_NODE_ID id_prod_l1 = { u"EntryProdL1", 0 };
+    struct test_context_workgraph context;
+    struct rec16
+    {
+        uint32_t id;
+        uint32_t pad[3];
+    };
+    struct broad_rec
+    {
+        uint32_t gx, gy, gz;
+        uint32_t tag;
+    };
+    struct prod_cfg
+    {
+        uint32_t zero_count;
+        uint32_t has_valid;
+    };
+    struct workgraph_v1_sched_header_rb shdr;
+    unsigned int i;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    /* Case 1: Pure empty tail (4095/4096/4097/13000) + L0 zero-payload coalescing (Loop 1)
+     * across 4095/4096/4097/13000 with AND without a trailing valid record. */
+    {
+        static const struct
+        {
+            unsigned int leading;
+            unsigned int tail_zeros;
+            unsigned int trailing;
+            uint32_t exp_rounds;
+        } cases[] = {
+            { 0u, 4095u,  0u, 0u },
+            { 0u, 4096u,  0u, 0u },
+            { 0u, 4097u,  0u, 1u },
+            { 0u, 13000u, 0u, 3u },
+            { 3u, 4095u,  5u, 0u },
+            { 3u, 4096u,  5u, 1u },
+            { 3u, 4097u,  5u, 1u },
+            { 3u, 13000u, 5u, 3u },
+            { 3u, 13000u, 0u, 3u },
+        };
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12StateObject *pso;
+        ID3D12Resource *backing = NULL;
+        size_t c;
+
+        pso = workgraph_v1_create_program_pso(&context, v1_sparse_tails_dxil,
+                u"SparseEmpty", &id_empty, false);
+        if (pso && workgraph_v1_query_program(pso, u"SparseEmpty", &ident, &reqs, NULL, NULL))
+        {
+            backing = workgraph_create_backing_memory(&context, &reqs);
+            for (c = 0; c < ARRAY_SIZE(cases); c++)
+            {
+                unsigned int has_lead = cases[c].leading ? 1u : 0u;
+                unsigned int has_trail = cases[c].trailing ? 1u : 0u;
+                unsigned int n = has_lead + cases[c].tail_zeros + has_trail;
+                D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+                D3D12_MULTI_NODE_GPU_INPUT hdr;
+                D3D12_NODE_GPU_INPUT *nodes;
+                ID3D12Resource *nodes_buf = NULL, *hdr_buf = NULL, *output = NULL;
+                uint32_t values[16];
+
+                vkd3d_test_set_context("sparse-l0-empty lead=%u tail=%u trail=%u",
+                        cases[c].leading, cases[c].tail_zeros, cases[c].trailing);
+                nodes = calloc(n, sizeof(*nodes));
+                ok(nodes != NULL, "OOM allocating sparse empty inputs.\n");
+                if (nodes)
+                {
+                    if (has_lead)
+                    {
+                        nodes[0].EntrypointIndex = 0;
+                        nodes[0].NumRecords = cases[c].leading;
+                    }
+                    for (i = has_lead; i < has_lead + cases[c].tail_zeros; i++)
+                    {
+                        nodes[i].EntrypointIndex = (i & 1u) ? 0u : 0xdeadbeefu;
+                        nodes[i].NumRecords = (i & 1u) ? 0u : 5u;
+                    }
+                    if (has_trail)
+                    {
+                        nodes[n - 1u].EntrypointIndex = 0;
+                        nodes[n - 1u].NumRecords = cases[c].trailing;
+                    }
+                    nodes_buf = create_upload_buffer(context.context.device, (size_t)n * sizeof(*nodes), nodes);
+                    free(nodes);
+
+                    hdr.NumNodeInputs = n;
+                    hdr.NodeInputs.StartAddress = ID3D12Resource_GetGPUVirtualAddress(nodes_buf);
+                    hdr.NodeInputs.StrideInBytes = sizeof(D3D12_NODE_GPU_INPUT);
+                    hdr_buf = create_upload_buffer(context.context.device, sizeof(hdr), &hdr);
+                    output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+                    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+                    dispatch_desc.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_GPU_INPUT;
+                    dispatch_desc.MultiNodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(hdr_buf);
+
+                    workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                            reqs.MinSizeInBytes, output, &dispatch_desc);
+                    workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+                    ok(values[0] == cases[c].leading + cases[c].trailing,
+                            "SparseEmpty got %u records, expected %u.\n",
+                            values[0], cases[c].leading + cases[c].trailing);
+                    ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
+                            "SparseEmpty triggered device removal.\n");
+                    if (workgraph_v1_read_sched_header(&context, backing, 1u, &shdr))
+                        workgraph_v1_check_clean_sched(&shdr, "SparseEmpty", cases[c].exp_rounds, false);
+                }
+                if (output)
+                    ID3D12Resource_Release(output);
+                if (hdr_buf)
+                    ID3D12Resource_Release(hdr_buf);
+                if (nodes_buf)
+                    ID3D12Resource_Release(nodes_buf);
+            }
+        }
+        if (backing)
+            ID3D12Resource_Release(backing);
+        if (pso)
+            ID3D12StateObject_Release(pso);
+    }
+
+    /* Case 2: L0 staging pack (Loop 2) across 4093/4094/4095/4096/4097/13000 with AND without
+     * a trailing valid record. */
+    {
+        static const struct
+        {
+            unsigned int tail_zeros;
+            bool trailing_valid;
+            uint32_t exp_rounds;
+        } cases[] = {
+            { 4093u,  true,  0u },
+            { 4094u,  true,  1u },
+            { 4095u,  true,  1u },
+            { 4096u,  true,  1u },
+            { 4097u,  true,  1u },
+            { 13000u, true,  3u },
+            { 13000u, false, 3u },
+        };
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12StateObject *pso;
+        ID3D12Resource *backing = NULL, *rec_buf = NULL;
+        struct rec16 recs[3];
+        size_t c;
+
+        memset(recs, 0, sizeof(recs));
+        recs[0].id = 11u;
+        recs[1].id = 22u;
+        recs[2].id = 33u;
+
+        pso = workgraph_v1_create_program_pso(&context, v1_sparse_tails_dxil,
+                u"SparseStage", &id_stage, false);
+        if (pso && workgraph_v1_query_program(pso, u"SparseStage", &ident, &reqs, NULL, NULL))
+        {
+            D3D12_GPU_VIRTUAL_ADDRESS rec_va;
+
+            backing = workgraph_create_backing_memory(&context, &reqs);
+            rec_buf = create_upload_buffer(context.context.device, sizeof(recs), recs);
+            rec_va = ID3D12Resource_GetGPUVirtualAddress(rec_buf);
+
+            for (c = 0; c < ARRAY_SIZE(cases); c++)
+            {
+                unsigned int n = 2u + cases[c].tail_zeros + (cases[c].trailing_valid ? 1u : 0u);
+                D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+                D3D12_MULTI_NODE_GPU_INPUT hdr;
+                D3D12_NODE_GPU_INPUT *nodes;
+                ID3D12Resource *nodes_buf = NULL, *hdr_buf = NULL, *output = NULL;
+                uint32_t values[16];
+
+                vkd3d_test_set_context("sparse-l0-staging tail=%u valid=%u",
+                        cases[c].tail_zeros, (unsigned)cases[c].trailing_valid);
+                nodes = calloc(n, sizeof(*nodes));
+                ok(nodes != NULL, "OOM allocating sparse staging inputs.\n");
+                if (nodes)
+                {
+                    nodes[0].EntrypointIndex = 0;
+                    nodes[0].NumRecords = 1;
+                    nodes[0].Records.StartAddress = rec_va;
+                    nodes[0].Records.StrideInBytes = sizeof(struct rec16);
+                    nodes[1].EntrypointIndex = 0;
+                    nodes[1].NumRecords = 1;
+                    nodes[1].Records.StartAddress = rec_va + sizeof(struct rec16);
+                    nodes[1].Records.StrideInBytes = sizeof(struct rec16);
+                    for (i = 2; i < 2u + cases[c].tail_zeros; i++)
+                    {
+                        nodes[i].EntrypointIndex = (i & 1u) ? 0u : 0xdeadbeefu;
+                        nodes[i].NumRecords = (i & 1u) ? 0u : 3u;
+                        nodes[i].Records.StartAddress = rec_va;
+                        nodes[i].Records.StrideInBytes = sizeof(struct rec16);
+                    }
+                    if (cases[c].trailing_valid)
+                    {
+                        nodes[n - 1u].EntrypointIndex = 0;
+                        nodes[n - 1u].NumRecords = 1;
+                        nodes[n - 1u].Records.StartAddress = rec_va + 2u * sizeof(struct rec16);
+                        nodes[n - 1u].Records.StrideInBytes = sizeof(struct rec16);
+                    }
+
+                    nodes_buf = create_upload_buffer(context.context.device, (size_t)n * sizeof(*nodes), nodes);
+                    free(nodes);
+
+                    hdr.NumNodeInputs = n;
+                    hdr.NodeInputs.StartAddress = ID3D12Resource_GetGPUVirtualAddress(nodes_buf);
+                    hdr.NodeInputs.StrideInBytes = sizeof(D3D12_NODE_GPU_INPUT);
+                    hdr_buf = create_upload_buffer(context.context.device, sizeof(hdr), &hdr);
+                    output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+                    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+                    dispatch_desc.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_GPU_INPUT;
+                    dispatch_desc.MultiNodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(hdr_buf);
+
+                    workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                            reqs.MinSizeInBytes, output, &dispatch_desc);
+                    workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+                    ok(values[1] == (cases[c].trailing_valid ? 3u : 2u),
+                            "SparseStage got %u records, expected %u.\n",
+                            values[1], cases[c].trailing_valid ? 3u : 2u);
+                    ok(values[2] == (cases[c].trailing_valid ? 66u : 33u),
+                            "SparseStage got payload sum %u, expected %u.\n",
+                            values[2], cases[c].trailing_valid ? 66u : 33u);
+                    ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
+                            "SparseStage triggered device removal.\n");
+                    if (workgraph_v1_read_sched_header(&context, backing, 1u, &shdr))
+                        workgraph_v1_check_clean_sched(&shdr, "SparseStage", cases[c].exp_rounds, false);
+                }
+                if (output)
+                    ID3D12Resource_Release(output);
+                if (hdr_buf)
+                    ID3D12Resource_Release(hdr_buf);
+                if (nodes_buf)
+                    ID3D12Resource_Release(nodes_buf);
+            }
+        }
+        if (rec_buf)
+            ID3D12Resource_Release(rec_buf);
+        if (backing)
+            ID3D12Resource_Release(backing);
+        if (pso)
+            ID3D12StateObject_Release(pso);
+    }
+
+    /* Case 3: Level-0 dynamic broadcast (Loop 3) across 4095/4096/4097/13000 with AND without
+     * a trailing valid broadcast record. */
+    {
+        static const struct
+        {
+            unsigned int tail_zeros;
+            bool trailing_valid;
+            uint32_t exp_rounds;
+        } cases[] = {
+            { 4095u,  false, 0u },
+            { 4096u,  false, 0u },
+            { 4097u,  false, 1u },
+            { 13000u, false, 3u },
+            { 4095u,  true,  0u },
+            { 4096u,  true,  2u },
+            { 4097u,  true,  2u },
+            { 13000u, true,  4u },
+        };
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12StateObject *pso;
+        ID3D12Resource *backing = NULL;
+        size_t c;
+
+        pso = workgraph_v1_create_program_pso(&context, v1_sparse_tails_dxil,
+                u"SparseBroadL0", &id_broad_l0, false);
+        if (pso && workgraph_v1_query_program(pso, u"SparseBroadL0", &ident, &reqs, NULL, NULL))
+        {
+            backing = workgraph_create_backing_memory(&context, &reqs);
+            for (c = 0; c < ARRAY_SIZE(cases); c++)
+            {
+                unsigned int n = cases[c].tail_zeros + (cases[c].trailing_valid ? 1u : 0u);
+                D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+                D3D12_NODE_GPU_INPUT gpu_in;
+                ID3D12Resource *rec_buf = NULL, *in_buf = NULL, *output = NULL;
+                struct broad_rec *recs;
+                uint32_t values[16];
+
+                vkd3d_test_set_context("sparse-l0-broadcast tail=%u valid=%u",
+                        cases[c].tail_zeros, (unsigned)cases[c].trailing_valid);
+                recs = calloc(n, sizeof(*recs));
+                ok(recs != NULL, "OOM allocating L0 broadcast records.\n");
+                if (recs)
+                {
+                    for (i = 0; i < cases[c].tail_zeros; i++)
+                    {
+                        unsigned int pat = i & 3u;
+                        recs[i].gx = (pat == 2u || pat == 3u) ? 1u : 0u;
+                        recs[i].gy = (pat == 1u || pat == 3u) ? 1u : 0u;
+                        recs[i].gz = (pat == 1u || pat == 2u) ? 1u : 0u;
+                        recs[i].tag = 0xbadu;
+                    }
+                    if (cases[c].trailing_valid)
+                    {
+                        recs[cases[c].tail_zeros].gx = 3u;
+                        recs[cases[c].tail_zeros].gy = 2u;
+                        recs[cases[c].tail_zeros].gz = 1u;
+                        recs[cases[c].tail_zeros].tag = 7u;
+                    }
+
+                    rec_buf = create_upload_buffer(context.context.device, (size_t)n * sizeof(*recs), recs);
+                    free(recs);
+
+                    gpu_in.EntrypointIndex = 0;
+                    gpu_in.NumRecords = n;
+                    gpu_in.Records.StartAddress = ID3D12Resource_GetGPUVirtualAddress(rec_buf);
+                    gpu_in.Records.StrideInBytes = sizeof(struct broad_rec);
+                    in_buf = create_upload_buffer(context.context.device, sizeof(gpu_in), &gpu_in);
+                    output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+                    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+                    dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_GPU_INPUT;
+                    dispatch_desc.NodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(in_buf);
+
+                    workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                            reqs.MinSizeInBytes, output, &dispatch_desc);
+                    workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+                    ok(values[3] == 0u, "SparseBroadL0 ran %u zero-grid invocations, expected 0.\n", values[3]);
+                    ok(values[4] == (cases[c].trailing_valid ? 6u : 0u),
+                            "SparseBroadL0 ran %u valid groups, expected %u.\n",
+                            values[4], cases[c].trailing_valid ? 6u : 0u);
+                    ok(values[5] == (cases[c].trailing_valid ? 42u : 0u),
+                            "SparseBroadL0 leaf sum %u, expected %u.\n",
+                            values[5], cases[c].trailing_valid ? 42u : 0u);
+                    ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
+                            "SparseBroadL0 triggered device removal.\n");
+                    if (workgraph_v1_read_sched_header(&context, backing, 2u, &shdr))
+                        workgraph_v1_check_clean_sched(&shdr, "SparseBroadL0", cases[c].exp_rounds, false);
+                }
+                if (output)
+                    ID3D12Resource_Release(output);
+                if (in_buf)
+                    ID3D12Resource_Release(in_buf);
+                if (rec_buf)
+                    ID3D12Resource_Release(rec_buf);
+            }
+        }
+        if (backing)
+            ID3D12Resource_Release(backing);
+        if (pso)
+            ID3D12StateObject_Release(pso);
+    }
+
+    /* Case 4: Interior-level (L >= 1) dynamic broadcast (Loop 4) across 4095/4096/4097/13000
+     * pure zero-grid (NO trailing valid) + 13,000 with trailing valid (at 4 MiB single-pool
+     * and at MinSizeInBytes). */
+    {
+        static const struct
+        {
+            uint32_t zero_count;
+            uint32_t has_valid;
+            uint32_t exp_rounds;
+            bool min_bound_only;
+        } cases[] = {
+            { 4095u,  0u, 0u, false },
+            { 4096u,  0u, 0u, false },
+            { 4097u,  0u, 1u, false },
+            { 13000u, 0u, 3u, false },
+            { 13000u, 1u, 3u, true  },
+        };
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12StateObject *pso;
+        ID3D12Resource *backing_min = NULL, *backing_4m = NULL;
+        size_t c;
+
+        pso = workgraph_v1_create_program_pso(&context, v1_sparse_tails_dxil,
+                u"SparseBroadL1", &id_prod_l1, false);
+        if (pso && workgraph_v1_query_program(pso, u"SparseBroadL1", &ident, &reqs, NULL, NULL))
+        {
+            UINT64 size_4m = max(reqs.MinSizeInBytes, (UINT64)(4 * 1024 * 1024));
+
+            backing_min = workgraph_create_backing_memory(&context, &reqs);
+            backing_4m = create_default_buffer(context.context.device, size_4m,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+            for (c = 0; c < ARRAY_SIZE(cases); c++)
+            {
+                D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+                struct prod_cfg cfg;
+                ID3D12Resource *output;
+                uint32_t values[16];
+
+                vkd3d_test_set_context("sparse-l1-broadcast(4M) zeros=%u valid=%u",
+                        cases[c].zero_count, cases[c].has_valid);
+                cfg.zero_count = cases[c].zero_count;
+                cfg.has_valid = cases[c].has_valid;
+
+                memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+                dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+                dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+                dispatch_desc.NodeCPUInput.NumRecords = 1;
+                dispatch_desc.NodeCPUInput.pRecords = &cfg;
+                dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(cfg);
+
+                output = workgraph_create_zeroed_output(&context, sizeof(values));
+                workgraph_record_dispatch(&context, context.context.list, &ident, backing_4m,
+                        size_4m, output, &dispatch_desc);
+                workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+                ok(values[6] == 0u, "SparseBroadL1(4M) ran %u zero-grid invocations, expected 0.\n", values[6]);
+                ok(values[7] == (cases[c].has_valid ? 8u : 0u),
+                        "SparseBroadL1(4M) ran %u valid groups, expected %u.\n",
+                        values[7], cases[c].has_valid ? 8u : 0u);
+                ok(values[8] == (cases[c].has_valid ? 72u : 0u),
+                        "SparseBroadL1(4M) leaf sum %u, expected %u.\n",
+                        values[8], cases[c].has_valid ? 72u : 0u);
+                ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
+                        "SparseBroadL1(4M) triggered device removal.\n");
+                if (workgraph_v1_read_sched_header(&context, backing_4m, 3u, &shdr))
+                    workgraph_v1_check_clean_sched(&shdr, "SparseBroadL1(4M)",
+                            cases[c].exp_rounds, cases[c].min_bound_only);
+                ID3D12Resource_Release(output);
+            }
+
+            /* Subcase 4b: MinSizeInBytes chunked producer -> interior broadcast (13,000 + valid). */
+            {
+                D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+                struct prod_cfg cfg = { 13000u, 1u };
+                ID3D12Resource *output;
+                uint32_t values[16];
+
+                vkd3d_test_set_context("sparse-l1-broadcast(Min)");
+                memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+                dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+                dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+                dispatch_desc.NodeCPUInput.NumRecords = 1;
+                dispatch_desc.NodeCPUInput.pRecords = &cfg;
+                dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(cfg);
+
+                output = workgraph_create_zeroed_output(&context, sizeof(values));
+                workgraph_record_dispatch(&context, context.context.list, &ident, backing_min,
+                        reqs.MinSizeInBytes, output, &dispatch_desc);
+                workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+                ok(values[6] == 0u, "SparseBroadL1(Min) ran %u zero-grid invocations, expected 0.\n", values[6]);
+                ok(values[7] == 8u, "SparseBroadL1(Min) ran %u valid groups, expected 8.\n", values[7]);
+                ok(values[8] == 72u, "SparseBroadL1(Min) leaf sum %u, expected 72.\n", values[8]);
+                ok(ID3D12Device_GetDeviceRemovedReason(context.context.device) == S_OK,
+                        "SparseBroadL1(Min) triggered device removal.\n");
+                if (workgraph_v1_read_sched_header(&context, backing_min, 3u, &shdr))
+                    workgraph_v1_check_clean_sched(&shdr, "SparseBroadL1(Min)", 3u, true);
+                ID3D12Resource_Release(output);
+            }
+        }
+        if (backing_4m)
+            ID3D12Resource_Release(backing_4m);
+        if (backing_min)
+            ID3D12Resource_Release(backing_min);
+        if (pso)
+            ID3D12StateObject_Release(pso);
+    }
+
+    vkd3d_test_set_context(NULL);
+    destroy_workgraph_test_context(&context);
+}
