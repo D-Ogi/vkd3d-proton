@@ -9035,3 +9035,116 @@ done:
         ID3D12StateObject_Release(pso);
     destroy_workgraph_test_context(&context);
 }
+
+void test_workgraph_entry_shared_input(void)
+{
+#include "shaders/workgraph/headers/entry_shared_input.h"
+    static const D3D12_NODE_ID launch_id = { u"Launch", 0 };
+    D3D12_NODE nodes[2];
+    D3D12_WORK_GRAPH_DESC wg_desc;
+    D3D12_STATE_SUBOBJECT subobjects[3];
+    D3D12_GLOBAL_ROOT_SIGNATURE grs_desc;
+    D3D12_DXIL_LIBRARY_DESC dxil_desc;
+    D3D12_STATE_OBJECT_DESC pso_desc;
+    ID3D12StateObjectProperties1 *props1 = NULL;
+    ID3D12WorkGraphProperties *wg_props = NULL;
+    struct test_context_workgraph context;
+    ID3D12StateObject *pso = NULL;
+    HRESULT hr;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    memset(nodes, 0, sizeof(nodes));
+    memset(&wg_desc, 0, sizeof(wg_desc));
+    memset(subobjects, 0, sizeof(subobjects));
+    memset(&dxil_desc, 0, sizeof(dxil_desc));
+    memset(&pso_desc, 0, sizeof(pso_desc));
+
+    dxil_desc.DXILLibrary = entry_shared_input_dxil;
+    grs_desc.pGlobalRootSignature = context.default_root_uav_rs;
+
+    nodes[0].NodeType = D3D12_NODE_TYPE_SHADER;
+    nodes[0].Shader.Shader = u"Launch";
+    nodes[0].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_NONE;
+    nodes[1].NodeType = D3D12_NODE_TYPE_SHADER;
+    nodes[1].Shader.Shader = u"Tap";
+    nodes[1].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_NONE;
+
+    wg_desc.ProgramName = u"EntryShared";
+    wg_desc.Flags = D3D12_WORK_GRAPH_FLAG_NONE;
+    wg_desc.NumEntrypoints = 1;
+    wg_desc.pEntrypoints = &launch_id;
+    wg_desc.NumExplicitlyDefinedNodes = ARRAY_SIZE(nodes);
+    wg_desc.pExplicitlyDefinedNodes = nodes;
+
+    subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subobjects[0].pDesc = &dxil_desc;
+    subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subobjects[1].pDesc = &grs_desc;
+    subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+    subobjects[2].pDesc = &wg_desc;
+
+    pso_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+    pso_desc.NumSubobjects = ARRAY_SIZE(subobjects);
+    pso_desc.pSubobjects = subobjects;
+
+    hr = ID3D12Device5_CreateStateObject(context.device, &pso_desc, &IID_ID3D12StateObject, (void **)&pso);
+    ok(hr == S_OK && pso, "Failed to create state object, hr %#x.\n", (int)hr);
+    if (FAILED(hr) || !pso)
+        goto done;
+
+    hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12StateObjectProperties1, (void **)&props1);
+    ok(hr == S_OK, "Failed to query ID3D12StateObjectProperties1, hr %#x.\n", (int)hr);
+    hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12WorkGraphProperties, (void **)&wg_props);
+    ok(hr == S_OK, "Failed to query ID3D12WorkGraphProperties, hr %#x.\n", (int)hr);
+    if (!props1 || !wg_props)
+        goto done;
+
+    {
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12Resource *backing, *output;
+        UINT wg_idx, entry_index, num_entries;
+        uint32_t rec = 77, values[4];
+
+        ident = ID3D12StateObjectProperties1_GetProgramIdentifier(props1, u"EntryShared");
+        wg_idx = ID3D12WorkGraphProperties_GetWorkGraphIndex(wg_props, u"EntryShared");
+        ID3D12WorkGraphProperties_GetWorkGraphMemoryRequirements(wg_props, wg_idx, &wg_reqs);
+        num_entries = ID3D12WorkGraphProperties_GetNumEntrypoints(wg_props, wg_idx);
+        entry_index = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, wg_idx, launch_id);
+        ok(num_entries == 1, "Expected 1 entry point, got %u.\n", num_entries);
+        ok(entry_index == 0, "Expected Launch entry index 0, got %u.\n", entry_index);
+
+        backing = workgraph_create_backing_memory(&context, &wg_reqs);
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = entry_index;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+        dispatch_desc.NodeCPUInput.pRecords = &rec;
+        dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(rec);
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                wg_reqs.MinSizeInBytes, output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[0] == 77 && values[1] == 77,
+                "Got Launch=%u Tap=%u, expected 77/77.\n", values[0], values[1]);
+
+        ID3D12Resource_Release(output);
+        if (backing)
+            ID3D12Resource_Release(backing);
+    }
+
+done:
+    if (wg_props)
+        ID3D12WorkGraphProperties_Release(wg_props);
+    if (props1)
+        ID3D12StateObjectProperties1_Release(props1);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}

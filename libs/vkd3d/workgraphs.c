@@ -2039,7 +2039,8 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
         }
     }
 
-    /* A node that shares the input of another node gets its records from the writers of that node. */
+    /* A node that shares the input of another node receives records whenever its owner does:
+     * from upstream writers, or as a graph entry point. */
     for (i = 0; i < count; i++)
     {
         const struct vkd3d_shader_node_input_data *owner_input;
@@ -2124,7 +2125,9 @@ static HRESULT d3d12_wg_state_object_populate_program(struct d3d12_wg_state_obje
             goto out;
         }
 
-        written[i] = written[node_index];
+        written[i] = written[node_index] || listed[node_index] ||
+                program->links[node_index].is_entry ||
+                (!ddi && (program->flags & D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES));
     }
 
     /* amdgpu-wddm fork: a graph of the DDI has the entry points of pEntrypoints, in that order (the entry point
