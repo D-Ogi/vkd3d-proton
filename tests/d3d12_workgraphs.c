@@ -51,13 +51,21 @@ static bool export_strequal(LPCWSTR a, LPCWSTR b)
     return *a == *b;
 }
 
-static bool init_workgraph_test_context(struct test_context_workgraph *context)
+static bool init_workgraph_test_context_with_type(struct test_context_workgraph *context,
+        D3D12_COMMAND_LIST_TYPE command_list_type)
 {
     D3D12_FEATURE_DATA_D3D12_OPTIONS21 options21;
     D3D12_ROOT_SIGNATURE_DESC rs_desc;
     D3D12_ROOT_PARAMETER rs_param[2];
+    struct test_context_desc desc = {0};
 
-    if (!init_compute_test_context(&context->context))
+    if (command_list_type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+    {
+        desc.no_render_target = true;
+        if (!init_test_context(&context->context, &desc))
+            return false;
+    }
+    else if (!init_compute_test_context(&context->context))
         return false;
 
     options21.WorkGraphsTier = D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED;
@@ -91,6 +99,11 @@ static bool init_workgraph_test_context(struct test_context_workgraph *context)
     ID3D12Device_QueryInterface(context->context.device, &IID_ID3D12Device5, (void **)&context->device);
 
     return true;
+}
+
+static bool init_workgraph_test_context(struct test_context_workgraph *context)
+{
+    return init_workgraph_test_context_with_type(context, D3D12_COMMAND_LIST_TYPE_COMPUTE);
 }
 
 static void destroy_workgraph_test_context(struct test_context_workgraph *context)
@@ -5894,6 +5907,644 @@ void test_workgraph_two_level_broadcast(void)
 
     for (i = 0; i < ARRAY_SIZE(pso); i++)
         ID3D12StateObject_Release(pso[i]);
+    destroy_workgraph_test_context(&context);
+}
+
+void test_workgraph_pipeline_statistics(void)
+{
+    D3D12_QUERY_DATA_PIPELINE_STATISTICS *cpu_stats, *gpu_stats, *stats, *baseline_stats, *loop_stats, *tail_stats;
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS control_reqs;
+    D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+    D3D12_NODE_GPU_INPUT gpu_entry;
+    D3D12_NODE_GPU_INPUT *sparse_entries = NULL;
+    D3D12_MULTI_NODE_GPU_INPUT sparse_header;
+    D3D12_MULTI_NODE_GPU_INPUT tail_header;
+    D3D12_MULTI_NODE_GPU_INPUT baseline_header;
+    D3D12_SET_PROGRAM_DESC program_desc;
+    D3D12_QUERY_HEAP_DESC heap_desc;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    D3D12_PROGRAM_IDENTIFIER control_ident;
+    struct test_context_workgraph context;
+    struct resource_readback control_rb;
+    struct resource_readback output_rb;
+    struct resource_readback query_rb;
+    ID3D12Resource *output_copy = NULL;
+    ID3D12Resource *control_copy[5] = { NULL };
+    ID3D12Resource *zero_upload = NULL;
+    ID3D12Resource *query_result = NULL;
+    ID3D12Resource *gpu_entry_buffer = NULL;
+    ID3D12Resource *gpu_payload = NULL;
+    ID3D12Resource *sparse_entries_buffer = NULL;
+    ID3D12Resource *tail_entries_buffer = NULL;
+    ID3D12Resource *sparse_header_buffer = NULL;
+    ID3D12Resource *tail_header_buffer = NULL;
+    ID3D12Resource *baseline_header_buffer = NULL;
+    ID3D12Resource *control_output[5] = { NULL };
+    ID3D12Resource *control_scratch = NULL;
+    ID3D12Resource *scratch = NULL;
+    ID3D12Resource *output[2] = { NULL };
+    ID3D12QueryHeap *query_heap = NULL;
+    ID3D12StateObject *control_pso;
+    ID3D12StateObject *pso;
+    unsigned int i, j;
+    HRESULT hr;
+
+    struct entry_data
+    {
+        uint32_t grid;
+        uint32_t node_idx;
+        uint32_t size;
+        uint32_t offset;
+        uint32_t increment;
+    };
+
+    static const struct entry_data entry = { 1, 0, 1, 0, 1 };
+    static const uint32_t control_entry[] = { 1, 1, 1 };
+    static const uint32_t zeros[1024] = { 0 };
+    uint32_t baseline_words[ARRAY_SIZE(zeros)] = { 0 };
+    enum { SPARSE_EMPTY_COUNT = 10000, SPARSE_INPUT_COUNT = SPARSE_EMPTY_COUNT + 2 };
+
+#include "shaders/workgraph/headers/two_level_broadcast.h"
+
+    if (!init_workgraph_test_context_with_type(&context, D3D12_COMMAND_LIST_TYPE_DIRECT))
+        return;
+
+    pso = create_workgraph_pso(&context, two_level_broadcast_dxil, u"Dummy", context.default_root_uav_rs);
+    if (!pso)
+    {
+        destroy_workgraph_test_context(&context);
+        return;
+    }
+    check_work_graph_properties(pso, u"Dummy", u"EntryNode", NULL, sizeof(entry), &ident, &wg_reqs);
+    control_pso = create_workgraph_pso(&context, basic_dxil, u"Dummy", context.default_root_uav_rs);
+    if (!control_pso)
+    {
+        ID3D12StateObject_Release(pso);
+        destroy_workgraph_test_context(&context);
+        return;
+    }
+    check_work_graph_properties(control_pso, u"Dummy", u"BroadcastNode", NULL,
+            sizeof(control_entry), &control_ident, &control_reqs);
+
+    scratch = wg_reqs.MinSizeInBytes ? create_default_buffer(context.context.device, wg_reqs.MinSizeInBytes,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON) : NULL;
+    control_scratch = control_reqs.MinSizeInBytes ? create_default_buffer(context.context.device,
+            control_reqs.MinSizeInBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COMMON) : NULL;
+    ok(!wg_reqs.MinSizeInBytes || scratch != NULL, "Failed to create graph backing.\n");
+    ok(!control_reqs.MinSizeInBytes || control_scratch != NULL, "Failed to create control backing.\n");
+    if ((wg_reqs.MinSizeInBytes && !scratch) || (control_reqs.MinSizeInBytes && !control_scratch))
+        goto out;
+    for (i = 0; i < ARRAY_SIZE(output); i++)
+    {
+        output[i] = create_default_buffer(context.context.device, 64 * sizeof(uint32_t),
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        ok(output[i] != NULL, "Failed to create output %u.\n", i);
+        if (!output[i])
+            goto out;
+    }
+    for (i = 0; i < ARRAY_SIZE(control_output); i++)
+    {
+        control_output[i] = create_default_buffer(context.context.device, sizeof(zeros),
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        ok(control_output[i] != NULL, "Failed to create control output %u.\n", i);
+        if (!control_output[i])
+            goto out;
+    }
+    zero_upload = create_upload_buffer(context.context.device, sizeof(zeros), zeros);
+    output_copy = create_readback_buffer(context.context.device, 2 * 64 * sizeof(uint32_t));
+    ok(zero_upload != NULL && output_copy != NULL, "Failed to create output transfer buffers.\n");
+    if (!zero_upload || !output_copy)
+        goto out;
+    for (i = 0; i < ARRAY_SIZE(control_copy); i++)
+    {
+        control_copy[i] = create_readback_buffer(context.context.device, sizeof(zeros));
+        ok(control_copy[i] != NULL, "Failed to create control readback %u.\n", i);
+        if (!control_copy[i])
+            goto out;
+    }
+    query_result = create_readback_buffer(context.context.device, 6 * sizeof(*stats));
+    gpu_payload = create_upload_buffer(context.context.device, sizeof(control_entry), control_entry);
+    ok(query_result != NULL && gpu_payload != NULL, "Failed to create query or GPU input buffer.\n");
+    if (!query_result || !gpu_payload)
+        goto out;
+    memset(&gpu_entry, 0, sizeof(gpu_entry));
+    gpu_entry.EntrypointIndex = 0;
+    gpu_entry.NumRecords = 1;
+    gpu_entry.Records.StartAddress = ID3D12Resource_GetGPUVirtualAddress(gpu_payload);
+    gpu_entry.Records.StrideInBytes = sizeof(control_entry);
+    gpu_entry_buffer = create_upload_buffer(context.context.device, sizeof(gpu_entry), &gpu_entry);
+    ok(gpu_entry_buffer != NULL, "Failed to create GPU entry buffer.\n");
+    if (!gpu_entry_buffer)
+        goto out;
+    memset(&baseline_header, 0, sizeof(baseline_header));
+    baseline_header.NumNodeInputs = 1;
+    baseline_header.NodeInputs.StartAddress = ID3D12Resource_GetGPUVirtualAddress(gpu_entry_buffer);
+    baseline_header.NodeInputs.StrideInBytes = sizeof(gpu_entry);
+    baseline_header_buffer = create_upload_buffer(context.context.device,
+            sizeof(baseline_header), &baseline_header);
+    ok(baseline_header_buffer != NULL, "Failed to create baseline input header.\n");
+    if (!baseline_header_buffer)
+        goto out;
+
+    /* Keep a valid record at each end. The >4096 empty inputs force the
+     * level-0 admission in the PM4 loop to execute real work. The tail-only
+     * copy proves that the last record executes without help from the first. */
+    sparse_entries = calloc(SPARSE_INPUT_COUNT, sizeof(*sparse_entries));
+    ok(sparse_entries != NULL, "OOM allocating sparse work graph inputs.\n");
+    if (!sparse_entries)
+        goto out;
+    sparse_entries[0] = gpu_entry;
+    sparse_entries[SPARSE_INPUT_COUNT - 1] = gpu_entry;
+    sparse_entries_buffer = create_upload_buffer(context.context.device,
+            sizeof(*sparse_entries) * SPARSE_INPUT_COUNT, sparse_entries);
+    ok(sparse_entries_buffer != NULL, "Failed to create sparse input buffer.\n");
+    if (!sparse_entries_buffer)
+        goto out;
+    memset(&sparse_entries[0], 0, sizeof(sparse_entries[0]));
+    tail_entries_buffer = create_upload_buffer(context.context.device,
+            sizeof(*sparse_entries) * SPARSE_INPUT_COUNT, sparse_entries);
+    free(sparse_entries);
+    sparse_entries = NULL;
+    ok(tail_entries_buffer != NULL, "Failed to create tail-only input buffer.\n");
+    if (!tail_entries_buffer)
+        goto out;
+    memset(&sparse_header, 0, sizeof(sparse_header));
+    sparse_header.NumNodeInputs = SPARSE_INPUT_COUNT;
+    sparse_header.NodeInputs.StartAddress = ID3D12Resource_GetGPUVirtualAddress(sparse_entries_buffer);
+    sparse_header.NodeInputs.StrideInBytes = sizeof(gpu_entry);
+    sparse_header_buffer = create_upload_buffer(context.context.device,
+            sizeof(sparse_header), &sparse_header);
+    ok(sparse_header_buffer != NULL, "Failed to create sparse input header.\n");
+    if (!sparse_header_buffer)
+        goto out;
+    tail_header = sparse_header;
+    tail_header.NodeInputs.StartAddress = ID3D12Resource_GetGPUVirtualAddress(tail_entries_buffer);
+    tail_header_buffer = create_upload_buffer(context.context.device,
+            sizeof(tail_header), &tail_header);
+    ok(tail_header_buffer != NULL, "Failed to create tail-only input header.\n");
+    if (!tail_header_buffer)
+        goto out;
+
+    transition_resource_state(context.context.list, output[0],
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, output[0], 0,
+            zero_upload, 0, 64 * sizeof(uint32_t));
+    transition_resource_state(context.context.list, output[0],
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition_resource_state(context.context.list, output[1],
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, output[1], 0,
+            zero_upload, 0, 64 * sizeof(uint32_t));
+    transition_resource_state(context.context.list, output[1],
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    for (i = 0; i < ARRAY_SIZE(control_output); i++)
+    {
+        transition_resource_state(context.context.list, control_output[i],
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, control_output[i], 0,
+                zero_upload, 0, sizeof(zeros));
+        transition_resource_state(context.context.list, control_output[i],
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    memset(&heap_desc, 0, sizeof(heap_desc));
+    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+    heap_desc.Count = 6;
+    hr = ID3D12Device_CreateQueryHeap(context.context.device, &heap_desc,
+            &IID_ID3D12QueryHeap, (void **)&query_heap);
+    ok(SUCCEEDED(hr), "Failed to create a pipeline statistics query heap, hr %#x.\n", (int)hr);
+    if (FAILED(hr))
+        goto out;
+
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.context.list, context.default_root_uav_rs);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(control_output[0]));
+
+    memset(&program_desc, 0, sizeof(program_desc));
+    program_desc.Type = D3D12_PROGRAM_TYPE_WORK_GRAPH;
+    program_desc.WorkGraph.ProgramIdentifier = control_ident;
+    program_desc.WorkGraph.Flags = D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE;
+    if (control_scratch)
+    {
+        program_desc.WorkGraph.BackingMemory.StartAddress = ID3D12Resource_GetGPUVirtualAddress(control_scratch);
+        program_desc.WorkGraph.BackingMemory.SizeInBytes = control_reqs.MinSizeInBytes;
+    }
+    ID3D12GraphicsCommandList10_SetProgram(context.list, &program_desc);
+
+    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+    dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+    dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+    dispatch_desc.NodeCPUInput.NumRecords = 1;
+    dispatch_desc.NodeCPUInput.pRecords = (void *)control_entry;
+    dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(control_entry);
+
+    /* A one-level CPU entry has no graph scheduling pass. Its 2 * 3 * 4 threads
+     * provide a same-device check of the pipeline statistics counter. */
+    ID3D12GraphicsCommandList_BeginQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+    ID3D12GraphicsCommandList10_DispatchGraph(context.list, &dispatch_desc);
+    ID3D12GraphicsCommandList_EndQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+
+    dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_GPU_INPUT;
+    dispatch_desc.NodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(gpu_entry_buffer);
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(control_output[1]));
+    ID3D12GraphicsCommandList_BeginQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 1);
+    ID3D12GraphicsCommandList10_DispatchGraph(context.list, &dispatch_desc);
+    ID3D12GraphicsCommandList_EndQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 1);
+
+    for (i = 0; i < ARRAY_SIZE(output); i++)
+        ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.context.list, i,
+                ID3D12Resource_GetGPUVirtualAddress(output[i]));
+
+    memset(&program_desc, 0, sizeof(program_desc));
+    program_desc.Type = D3D12_PROGRAM_TYPE_WORK_GRAPH;
+    program_desc.WorkGraph.ProgramIdentifier = ident;
+    program_desc.WorkGraph.Flags = D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE;
+    if (scratch)
+    {
+        program_desc.WorkGraph.BackingMemory.StartAddress = ID3D12Resource_GetGPUVirtualAddress(scratch);
+        program_desc.WorkGraph.BackingMemory.SizeInBytes = wg_reqs.MinSizeInBytes;
+    }
+    ID3D12GraphicsCommandList10_SetProgram(context.list, &program_desc);
+
+    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+    dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+    dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+    dispatch_desc.NodeCPUInput.NumRecords = 1;
+    dispatch_desc.NodeCPUInput.pRecords = (void *)&entry;
+    dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(entry);
+
+    /* EntryNode has 8 threads. Each thread emits one Broadcast0 record with an 8-thread grid:
+     * 8 entry invocations plus 8 * 8 child invocations. Internal graph dispatches must not count. */
+    ID3D12GraphicsCommandList_BeginQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 2);
+    ID3D12GraphicsCommandList10_DispatchGraph(context.list, &dispatch_desc);
+    ID3D12GraphicsCommandList_EndQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 2);
+
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(control_output[2]));
+    memset(&program_desc, 0, sizeof(program_desc));
+    program_desc.Type = D3D12_PROGRAM_TYPE_WORK_GRAPH;
+    program_desc.WorkGraph.ProgramIdentifier = control_ident;
+    program_desc.WorkGraph.Flags = D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE;
+    if (control_scratch)
+    {
+        program_desc.WorkGraph.BackingMemory.StartAddress = ID3D12Resource_GetGPUVirtualAddress(control_scratch);
+        program_desc.WorkGraph.BackingMemory.SizeInBytes = control_reqs.MinSizeInBytes;
+    }
+    ID3D12GraphicsCommandList10_SetProgram(context.list, &program_desc);
+    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+    /* Same program and input mode, with no sparse tail, calibrate physical
+     * application-node invocations before checking the loop case. */
+    dispatch_desc.Mode = D3D12_DISPATCH_MODE_MULTI_NODE_GPU_INPUT;
+    dispatch_desc.MultiNodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(baseline_header_buffer);
+    ID3D12GraphicsCommandList_BeginQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 3);
+    ID3D12GraphicsCommandList10_DispatchGraph(context.list, &dispatch_desc);
+    ID3D12GraphicsCommandList_EndQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 3);
+
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(control_output[3]));
+    ID3D12GraphicsCommandList10_SetProgram(context.list, &program_desc);
+    dispatch_desc.MultiNodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(sparse_header_buffer);
+    ID3D12GraphicsCommandList_BeginQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 4);
+    ID3D12GraphicsCommandList10_DispatchGraph(context.list, &dispatch_desc);
+    ID3D12GraphicsCommandList_EndQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 4);
+
+    ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.context.list, 0,
+            ID3D12Resource_GetGPUVirtualAddress(control_output[4]));
+    ID3D12GraphicsCommandList10_SetProgram(context.list, &program_desc);
+    dispatch_desc.MultiNodeGPUInput = ID3D12Resource_GetGPUVirtualAddress(tail_header_buffer);
+    ID3D12GraphicsCommandList_BeginQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 5);
+    ID3D12GraphicsCommandList10_DispatchGraph(context.list, &dispatch_desc);
+    ID3D12GraphicsCommandList_EndQuery(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 5);
+    ID3D12GraphicsCommandList_ResolveQueryData(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 6, query_result, 0);
+
+    transition_resource_state(context.context.list, output[0],
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, output_copy, 0,
+            output[0], 0, 64 * sizeof(uint32_t));
+    transition_resource_state(context.context.list, output[1],
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, output_copy, 64 * sizeof(uint32_t),
+            output[1], 0, 64 * sizeof(uint32_t));
+    for (i = 0; i < ARRAY_SIZE(control_output); i++)
+    {
+        transition_resource_state(context.context.list, control_output[i],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, control_copy[i], 0,
+                control_output[i], 0, sizeof(zeros));
+    }
+    hr = ID3D12GraphicsCommandList_Close(context.context.list);
+    ok(SUCCEEDED(hr), "Failed to close command list, hr %#x.\n", (int)hr);
+    if (FAILED(hr))
+        goto out;
+    exec_command_list(context.context.queue, context.context.list);
+    wait_queue_idle(context.context.device, context.context.queue);
+
+    init_readback(&query_rb, query_result, 6 * sizeof(*stats), 6, 1, 1, 6 * sizeof(*stats));
+    if (!query_rb.data)
+    {
+        ID3D12Resource_Release(query_rb.resource);
+        goto out;
+    }
+    cpu_stats = get_readback_data(&query_rb, 0, 0, 0, sizeof(*stats));
+    gpu_stats = get_readback_data(&query_rb, 1, 0, 0, sizeof(*stats));
+    stats = get_readback_data(&query_rb, 2, 0, 0, sizeof(*stats));
+    baseline_stats = get_readback_data(&query_rb, 3, 0, 0, sizeof(*stats));
+    loop_stats = get_readback_data(&query_rb, 4, 0, 0, sizeof(*stats));
+    tail_stats = get_readback_data(&query_rb, 5, 0, 0, sizeof(*stats));
+    trace("CSInvocations: CPU %"PRIu64", GPU %"PRIu64", two-level %"PRIu64
+            ", multi baseline %"PRIu64", sparse loop %"PRIu64", tail-only %"PRIu64".\n",
+            cpu_stats->CSInvocations, gpu_stats->CSInvocations, stats->CSInvocations,
+            baseline_stats->CSInvocations, loop_stats->CSInvocations, tail_stats->CSInvocations);
+    ok(cpu_stats->CSInvocations == 24, "CPU input got %"PRIu64" invocations, expected 24.\n",
+            cpu_stats->CSInvocations);
+    ok(gpu_stats->CSInvocations == 24, "GPU input got %"PRIu64" invocations, expected 24.\n",
+            gpu_stats->CSInvocations);
+    ok(stats->CSInvocations == 72, "Two-level graph got %"PRIu64" invocations, expected 72.\n",
+            stats->CSInvocations);
+    ok(baseline_stats->CSInvocations >= 24,
+            "Multi-GPU baseline got %"PRIu64" invocations, expected at least 24.\n",
+            baseline_stats->CSInvocations);
+    ok(baseline_stats->CSInvocations <= UINT64_MAX / 2,
+            "Multi-GPU baseline got %"PRIu64" invocations, too large for the sparse comparison.\n",
+            baseline_stats->CSInvocations);
+    if (baseline_stats->CSInvocations <= UINT64_MAX / 2)
+        ok(loop_stats->CSInvocations == 2 * baseline_stats->CSInvocations,
+                "Sparse loop got %"PRIu64" invocations, expected twice baseline %"PRIu64".\n",
+                loop_stats->CSInvocations, baseline_stats->CSInvocations);
+    ok(tail_stats->CSInvocations == baseline_stats->CSInvocations,
+            "Tail-only loop got %"PRIu64" invocations, expected baseline %"PRIu64".\n",
+            tail_stats->CSInvocations, baseline_stats->CSInvocations);
+    release_resource_readback(&query_rb);
+
+    for (i = 0; i < ARRAY_SIZE(control_copy); i++)
+    {
+        init_readback(&control_rb, control_copy[i], sizeof(zeros), ARRAY_SIZE(zeros), 1, 1, sizeof(zeros));
+        if (!control_rb.data)
+        {
+            ID3D12Resource_Release(control_rb.resource);
+            goto out;
+        }
+        for (j = 0; j < ARRAY_SIZE(zeros); j++)
+        {
+            unsigned int expected = j % 10 < 2 && (j / 10) % 10 < 3 && j / 100 < 4 ?
+                    (i == 3 ? 2 : 1) : 0;
+            unsigned int actual = get_readback_uint(&control_rb, j, 0, 0);
+            ok(actual == expected,
+                    "Control %u output[%u]: got %u, expected %u.\n",
+                    i, j, actual, expected);
+            if (i == 2)
+                baseline_words[j] = actual;
+            else if (i == 4)
+                ok(actual == baseline_words[j],
+                        "Tail-only output[%u]: got %u, baseline %u.\n",
+                        j, actual, baseline_words[j]);
+        }
+        release_resource_readback(&control_rb);
+    }
+
+    init_readback(&output_rb, output_copy, 2 * 64 * sizeof(uint32_t), 128, 1, 1, 128 * sizeof(uint32_t));
+    if (!output_rb.data)
+    {
+        ID3D12Resource_Release(output_rb.resource);
+        goto out;
+    }
+    for (i = 0; i < 64; i++)
+    {
+        ok(get_readback_uint(&output_rb, i, 0, 0) == 1,
+                "Output[%u]: got %u, expected 1.\n", i, get_readback_uint(&output_rb, i, 0, 0));
+        ok(get_readback_uint(&output_rb, 64 + i, 0, 0) == 0,
+                "Inactive output[%u]: got %u, expected 0.\n", i,
+                get_readback_uint(&output_rb, 64 + i, 0, 0));
+    }
+    release_resource_readback(&output_rb);
+
+out:
+    if (query_heap)
+        ID3D12QueryHeap_Release(query_heap);
+    if (output_copy)
+        ID3D12Resource_Release(output_copy);
+    for (i = 0; i < ARRAY_SIZE(control_copy); i++)
+        if (control_copy[i])
+            ID3D12Resource_Release(control_copy[i]);
+    if (zero_upload)
+        ID3D12Resource_Release(zero_upload);
+    if (query_result)
+        ID3D12Resource_Release(query_result);
+    if (gpu_entry_buffer)
+        ID3D12Resource_Release(gpu_entry_buffer);
+    if (gpu_payload)
+        ID3D12Resource_Release(gpu_payload);
+    if (sparse_header_buffer)
+        ID3D12Resource_Release(sparse_header_buffer);
+    if (tail_header_buffer)
+        ID3D12Resource_Release(tail_header_buffer);
+    if (baseline_header_buffer)
+        ID3D12Resource_Release(baseline_header_buffer);
+    if (sparse_entries_buffer)
+        ID3D12Resource_Release(sparse_entries_buffer);
+    if (tail_entries_buffer)
+        ID3D12Resource_Release(tail_entries_buffer);
+    free(sparse_entries);
+    for (i = 0; i < ARRAY_SIZE(output); i++)
+        if (output[i])
+            ID3D12Resource_Release(output[i]);
+    for (i = 0; i < ARRAY_SIZE(control_output); i++)
+        if (control_output[i])
+            ID3D12Resource_Release(control_output[i]);
+    if (scratch)
+        ID3D12Resource_Release(scratch);
+    if (control_scratch)
+        ID3D12Resource_Release(control_scratch);
+    ID3D12StateObject_Release(control_pso);
+    ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
+
+void test_workgraph_pipeline_statistics_exact(void)
+{
+    D3D12_QUERY_DATA_PIPELINE_STATISTICS *stats;
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS reqs[2];
+    D3D12_DISPATCH_GRAPH_DESC dispatch_desc = {0};
+    D3D12_SET_PROGRAM_DESC program_desc = {0};
+    D3D12_QUERY_HEAP_DESC heap_desc = {0};
+    D3D12_PROGRAM_IDENTIFIER ident[2];
+    struct test_context_workgraph context;
+    struct resource_readback rb;
+    ID3D12Resource *output[2] = { NULL };
+    ID3D12Resource *scratch[2] = { NULL };
+    ID3D12Resource *output_copy = NULL;
+    ID3D12Resource *query_result = NULL;
+    ID3D12Resource *zero_upload = NULL;
+    ID3D12QueryHeap *query_heap = NULL;
+    ID3D12StateObject *pso[2] = { NULL };
+    static const uint32_t input[] = { 1, 1, 1 };
+    static const uint32_t zeros[128] = { 0 };
+    static const uint64_t expected_invocations[] = { 24, 72 };
+    uint32_t actual, expected;
+    unsigned int i, j;
+    HRESULT hr;
+
+#include "shaders/workgraph/headers/exact_one.h"
+#include "shaders/workgraph/headers/exact_two.h"
+
+    if (!init_workgraph_test_context_with_type(&context, D3D12_COMMAND_LIST_TYPE_DIRECT))
+        return;
+
+    pso[0] = create_workgraph_pso(&context, exact_one_dxil, u"Dummy", context.default_root_uav_rs);
+    pso[1] = create_workgraph_pso(&context, exact_two_dxil, u"Dummy", context.default_root_uav_rs);
+    if (!pso[0] || !pso[1])
+        goto out;
+    check_work_graph_properties(pso[0], u"Dummy", u"ExactOne", NULL,
+            sizeof(input), &ident[0], &reqs[0]);
+    check_work_graph_properties(pso[1], u"Dummy", u"ExactEntry", NULL,
+            sizeof(input), &ident[1], &reqs[1]);
+
+    for (i = 0; i < ARRAY_SIZE(pso); i++)
+    {
+        if (reqs[i].MinSizeInBytes)
+            scratch[i] = create_default_buffer(context.context.device, reqs[i].MinSizeInBytes,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        ok(!reqs[i].MinSizeInBytes || scratch[i] != NULL, "Failed to create graph %u backing.\n", i);
+        if (reqs[i].MinSizeInBytes && !scratch[i])
+            goto out;
+
+        output[i] = create_default_buffer(context.context.device, sizeof(zeros),
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        ok(output[i] != NULL, "Failed to create graph %u output.\n", i);
+        if (!output[i])
+            goto out;
+    }
+    zero_upload = create_upload_buffer(context.context.device, sizeof(zeros), zeros);
+    output_copy = create_readback_buffer(context.context.device, 2 * sizeof(zeros));
+    query_result = create_readback_buffer(context.context.device, 2 * sizeof(*stats));
+    ok(zero_upload && output_copy && query_result, "Failed to create transfer buffers.\n");
+    if (!zero_upload || !output_copy || !query_result)
+        goto out;
+
+    for (i = 0; i < ARRAY_SIZE(output); i++)
+    {
+        transition_resource_state(context.context.list, output[i],
+                D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, output[i], 0,
+                zero_upload, 0, sizeof(zeros));
+        transition_resource_state(context.context.list, output[i],
+                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    heap_desc.Type = D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS;
+    heap_desc.Count = ARRAY_SIZE(pso);
+    hr = ID3D12Device_CreateQueryHeap(context.context.device, &heap_desc,
+            &IID_ID3D12QueryHeap, (void **)&query_heap);
+    ok(SUCCEEDED(hr), "Failed to create query heap, hr %#x.\n", (int)hr);
+    if (FAILED(hr))
+        goto out;
+
+    dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+    dispatch_desc.NodeCPUInput.EntrypointIndex = 0;
+    dispatch_desc.NodeCPUInput.NumRecords = 1;
+    dispatch_desc.NodeCPUInput.pRecords = (void *)input;
+    dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(input);
+    ID3D12GraphicsCommandList_SetComputeRootSignature(context.context.list, context.default_root_uav_rs);
+    program_desc.Type = D3D12_PROGRAM_TYPE_WORK_GRAPH;
+    for (i = 0; i < ARRAY_SIZE(pso); i++)
+    {
+        ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(context.context.list, 0,
+                ID3D12Resource_GetGPUVirtualAddress(output[i]));
+        program_desc.WorkGraph.ProgramIdentifier = ident[i];
+        program_desc.WorkGraph.Flags = D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE;
+        program_desc.WorkGraph.BackingMemory.StartAddress = scratch[i] ?
+                ID3D12Resource_GetGPUVirtualAddress(scratch[i]) : 0;
+        program_desc.WorkGraph.BackingMemory.SizeInBytes = reqs[i].MinSizeInBytes;
+        ID3D12GraphicsCommandList10_SetProgram(context.list, &program_desc);
+        ID3D12GraphicsCommandList_BeginQuery(context.context.list, query_heap,
+                D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
+        ID3D12GraphicsCommandList10_DispatchGraph(context.list, &dispatch_desc);
+        ID3D12GraphicsCommandList_EndQuery(context.context.list, query_heap,
+                D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
+    }
+    ID3D12GraphicsCommandList_ResolveQueryData(context.context.list, query_heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, ARRAY_SIZE(pso), query_result, 0);
+    for (i = 0; i < ARRAY_SIZE(output); i++)
+    {
+        transition_resource_state(context.context.list, output[i],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        ID3D12GraphicsCommandList_CopyBufferRegion(context.context.list, output_copy,
+                i * sizeof(zeros), output[i], 0, sizeof(zeros));
+    }
+    hr = ID3D12GraphicsCommandList_Close(context.context.list);
+    ok(SUCCEEDED(hr), "Failed to close command list, hr %#x.\n", (int)hr);
+    if (FAILED(hr))
+        goto out;
+    exec_command_list(context.context.queue, context.context.list);
+    wait_queue_idle(context.context.device, context.context.queue);
+
+    init_readback(&rb, query_result, 2 * sizeof(*stats), 2, 1, 1, 2 * sizeof(*stats));
+    if (!rb.data)
+    {
+        ID3D12Resource_Release(rb.resource);
+        goto out;
+    }
+    for (i = 0; i < ARRAY_SIZE(pso); i++)
+    {
+        stats = get_readback_data(&rb, i, 0, 0, sizeof(*stats));
+        ok(stats->CSInvocations == expected_invocations[i],
+                "Exact graph %u got %"PRIu64" invocations, expected %"PRIu64".\n",
+                i, stats->CSInvocations, expected_invocations[i]);
+    }
+    release_resource_readback(&rb);
+
+    init_readback(&rb, output_copy, 2 * sizeof(zeros), 2 * ARRAY_SIZE(zeros), 1, 1, 2 * sizeof(zeros));
+    if (!rb.data)
+    {
+        ID3D12Resource_Release(rb.resource);
+        goto out;
+    }
+    for (i = 0; i < ARRAY_SIZE(output); i++)
+    {
+        for (j = 0; j < ARRAY_SIZE(zeros); j++)
+        {
+            expected = j < expected_invocations[i] ? 1 : 0;
+            actual = get_readback_uint(&rb, i * ARRAY_SIZE(zeros) + j, 0, 0);
+            ok(actual == expected, "Exact graph %u output[%u]: got %u, expected %u.\n",
+                    i, j, actual, expected);
+        }
+    }
+    release_resource_readback(&rb);
+
+out:
+    if (query_heap)
+        ID3D12QueryHeap_Release(query_heap);
+    if (query_result)
+        ID3D12Resource_Release(query_result);
+    if (output_copy)
+        ID3D12Resource_Release(output_copy);
+    if (zero_upload)
+        ID3D12Resource_Release(zero_upload);
+    for (i = 0; i < ARRAY_SIZE(pso); i++)
+    {
+        if (output[i])
+            ID3D12Resource_Release(output[i]);
+        if (scratch[i])
+            ID3D12Resource_Release(scratch[i]);
+        if (pso[i])
+            ID3D12StateObject_Release(pso[i]);
+    }
     destroy_workgraph_test_context(&context);
 }
 
