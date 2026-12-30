@@ -57,6 +57,7 @@ enum vkd3d_meta_copy_mode
 #include <cs_copy_emulated_d24_to_buffer.h>
 #include <cs_atomic_copy_buffer_u32.h>
 #include <cs_atomic_copy_buffer_u64.h>
+#include <cs_convert_linear_algebra_matrix.h>
 #include <vs_fullscreen_layer.h>
 #include <vs_fullscreen.h>
 #include <gs_fullscreen.h>

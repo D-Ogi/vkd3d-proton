@@ -6168,6 +6168,37 @@ struct vkd3d_atomic_copy_ops
     VkPipeline vk_pipeline_u64;
 };
 
+struct vkd3d_linear_algebra_convert_args
+{
+    VkDeviceAddress dst_va;
+    VkDeviceAddress src_va;
+    uint32_t num_rows;
+    uint32_t num_cols;
+    uint32_t src_stride;
+    uint32_t dst_stride;
+    uint32_t src_layout;
+    uint32_t dst_layout;
+    uint32_t src_type;
+    uint32_t dst_type;
+    uint32_t src_size;
+    uint32_t dst_size;
+    uint32_t src_byte_bias;
+    uint32_t total_dst_words;
+};
+
+struct vkd3d_linear_algebra_convert_info
+{
+    VkPipelineLayout vk_pipeline_layout;
+    VkPipeline vk_pipeline;
+};
+
+struct vkd3d_linear_algebra_convert_ops
+{
+    pthread_mutex_t mutex;
+    VkPipelineLayout vk_pipeline_layout;
+    VkPipeline vk_pipeline;
+};
+
 struct vkd3d_execute_indirect_args
 {
     VkDeviceAddress template_va;
@@ -6615,6 +6646,7 @@ struct vkd3d_meta_ops
     struct vkd3d_execute_indirect_ops execute_indirect;
     struct vkd3d_multi_dispatch_indirect_ops multi_dispatch_indirect;
     struct vkd3d_atomic_copy_ops atomic_copy;
+    struct vkd3d_linear_algebra_convert_ops linear_algebra_convert;
     struct vkd3d_dstorage_ops dstorage;
     struct vkd3d_sampler_feedback_resolve_ops sampler_feedback_heap;
     struct vkd3d_sampler_feedback_resolve_ops sampler_feedback_legacy;
@@ -6667,6 +6699,9 @@ HRESULT vkd3d_meta_get_multi_trace_rays_indirect_pipeline(struct vkd3d_meta_ops 
 void vkd3d_meta_get_atomic_copy_buffer_spirv(bool is_u64, const uint32_t **code, size_t *size);
 HRESULT vkd3d_meta_get_atomic_copy_buffer_pipeline(struct vkd3d_meta_ops *meta_ops,
         bool is_u64, struct vkd3d_atomic_copy_buffer_info *info);
+void vkd3d_meta_get_linear_algebra_convert_spirv(const uint32_t **code, size_t *size);
+HRESULT vkd3d_meta_get_linear_algebra_convert_pipeline(struct vkd3d_meta_ops *meta_ops,
+        struct vkd3d_linear_algebra_convert_info *info);
 
 static inline uint32_t vkd3d_meta_get_multi_dispatch_indirect_workgroup_size(void)
 {
@@ -7844,6 +7879,8 @@ HRESULT d3d12_device_check_linear_algebra_operation_enumeration(struct d3d12_dev
         D3D12_FEATURE_DATA_LINEAR_ALGEBRA_OPERATION_ENUMERATION *data);
 void d3d12_device_get_linear_algebra_matrix_conversion_destination_info(struct d3d12_device *device,
         D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_DEST_INFO *desc);
+HRESULT d3d12_command_list_convert_linear_algebra_matrix(struct d3d12_command_list *list,
+        const D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO *descs, UINT desc_count);
 void d3d12_device_caps_init_feature_uav_of_depth_stencil(struct d3d12_device *device);
 HRESULT d3d12_device_check_feature_support(struct d3d12_device *device,
         D3D12_FEATURE feature, void *feature_data, UINT feature_data_size);

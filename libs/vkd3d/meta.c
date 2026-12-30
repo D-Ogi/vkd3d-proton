@@ -2083,6 +2083,83 @@ HRESULT vkd3d_meta_get_atomic_copy_buffer_pipeline(struct vkd3d_meta_ops *meta_o
     return hr;
 }
 
+void vkd3d_meta_get_linear_algebra_convert_spirv(const uint32_t **code, size_t *size)
+{
+    *code = cs_convert_linear_algebra_matrix;
+    *size = sizeof(cs_convert_linear_algebra_matrix);
+}
+
+static void vkd3d_linear_algebra_convert_ops_cleanup(struct vkd3d_linear_algebra_convert_ops *ops,
+        struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+
+    VK_CALL(vkDestroyPipeline(device->vk_device, ops->vk_pipeline, NULL));
+    VK_CALL(vkDestroyPipelineLayout(device->vk_device, ops->vk_pipeline_layout, NULL));
+    pthread_mutex_destroy(&ops->mutex);
+}
+
+static HRESULT vkd3d_linear_algebra_convert_ops_init(struct vkd3d_linear_algebra_convert_ops *ops,
+        struct d3d12_device *device)
+{
+    VkPushConstantRange push_constant_range;
+    VkResult vr;
+    int rc;
+
+    STATIC_ASSERT(sizeof(struct vkd3d_linear_algebra_convert_args) == 64);
+
+    memset(ops, 0, sizeof(*ops));
+    if ((rc = pthread_mutex_init(&ops->mutex, NULL)))
+        return hresult_from_errno(rc);
+
+    push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    push_constant_range.offset = 0;
+    push_constant_range.size = sizeof(struct vkd3d_linear_algebra_convert_args);
+
+    if ((vr = vkd3d_meta_create_pipeline_layout(device, 0, NULL,
+            &push_constant_range, &ops->vk_pipeline_layout)) < 0)
+    {
+        pthread_mutex_destroy(&ops->mutex);
+        return hresult_from_vk_result(vr);
+    }
+
+    return S_OK;
+}
+
+HRESULT vkd3d_meta_get_linear_algebra_convert_pipeline(struct vkd3d_meta_ops *meta_ops,
+        struct vkd3d_linear_algebra_convert_info *info)
+{
+    struct vkd3d_linear_algebra_convert_ops *ops = &meta_ops->linear_algebra_convert;
+    struct d3d12_device *device = meta_ops->device;
+    const uint32_t *code;
+    HRESULT hr = S_OK;
+    size_t code_size;
+    VkResult vr;
+    int rc;
+
+    if ((rc = pthread_mutex_lock(&ops->mutex)))
+    {
+        ERR("Failed to lock mutex, error %d.\n", rc);
+        return hresult_from_errno(rc);
+    }
+
+    if (!ops->vk_pipeline)
+    {
+        vkd3d_meta_get_linear_algebra_convert_spirv(&code, &code_size);
+        if ((vr = vkd3d_meta_create_compute_pipeline(device, code_size, code,
+                ops->vk_pipeline_layout, NULL, true, NULL, &ops->vk_pipeline)) < 0)
+        {
+            ops->vk_pipeline = VK_NULL_HANDLE;
+            hr = hresult_from_vk_result(vr);
+        }
+    }
+
+    info->vk_pipeline = ops->vk_pipeline;
+    info->vk_pipeline_layout = ops->vk_pipeline_layout;
+    pthread_mutex_unlock(&ops->mutex);
+    return hr;
+}
+
 static HRESULT vkd3d_execute_indirect_ops_init(struct vkd3d_execute_indirect_ops *meta_indirect_ops,
         struct d3d12_device *device)
 {
@@ -2797,6 +2874,9 @@ HRESULT vkd3d_meta_ops_init(struct vkd3d_meta_ops *meta_ops, struct d3d12_device
     if (FAILED(hr = vkd3d_atomic_copy_ops_init(&meta_ops->atomic_copy, device)))
         goto fail_atomic_copy_ops;
 
+    if (FAILED(hr = vkd3d_linear_algebra_convert_ops_init(&meta_ops->linear_algebra_convert, device)))
+        goto fail_linear_algebra_convert_ops;
+
     if (FAILED(hr = vkd3d_dstorage_ops_init(&meta_ops->dstorage, device)))
         goto fail_dstorage_ops;
 
@@ -2819,6 +2899,8 @@ fail_sampler_feedback_legacy:
 fail_sampler_feedback_heap:
     vkd3d_dstorage_ops_cleanup(&meta_ops->dstorage, device);
 fail_dstorage_ops:
+    vkd3d_linear_algebra_convert_ops_cleanup(&meta_ops->linear_algebra_convert, device);
+fail_linear_algebra_convert_ops:
     vkd3d_atomic_copy_ops_cleanup(&meta_ops->atomic_copy, device);
 fail_atomic_copy_ops:
     vkd3d_multi_dispatch_indirect_ops_cleanup(&meta_ops->multi_dispatch_indirect, device);
@@ -2858,6 +2940,7 @@ HRESULT vkd3d_meta_ops_cleanup(struct vkd3d_meta_ops *meta_ops, struct d3d12_dev
     vkd3d_sampler_feedback_ops_cleanup(&meta_ops->sampler_feedback_heap, device);
     vkd3d_sampler_feedback_ops_cleanup(&meta_ops->sampler_feedback_legacy, device);
     vkd3d_dstorage_ops_cleanup(&meta_ops->dstorage, device);
+    vkd3d_linear_algebra_convert_ops_cleanup(&meta_ops->linear_algebra_convert, device);
     vkd3d_atomic_copy_ops_cleanup(&meta_ops->atomic_copy, device);
     vkd3d_multi_dispatch_indirect_ops_cleanup(&meta_ops->multi_dispatch_indirect, device);
     vkd3d_execute_indirect_ops_cleanup(&meta_ops->execute_indirect, device);

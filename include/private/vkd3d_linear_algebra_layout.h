@@ -166,4 +166,54 @@ static inline bool vkd3d_linear_algebra_matrix_destination(uint32_t layout, uint
     return true;
 }
 
+/* The source a conversion reads. Unlike a destination, a row major or column major source may be
+ * tightly packed (not padded to 16 bytes), and zero asks for the tight row/column byte width.
+ * Optimal layouts ignore the caller stride and use the engine's 16-byte-aligned row stride. */
+static inline bool vkd3d_linear_algebra_matrix_source(uint32_t layout, uint32_t datatype,
+        uint32_t num_rows, uint32_t num_columns, uint32_t *stride, uint32_t *min_size)
+{
+    uint32_t element_size, elements, tight_stride, chosen_stride, stride_count;
+
+    if (!vkd3d_linear_algebra_matrix_layout_is_valid(layout))
+        return false;
+    element_size = vkd3d_linear_algebra_datatype_size(datatype);
+    if (!element_size || !num_rows || !num_columns)
+        return false;
+
+    elements = vkd3d_linear_algebra_matrix_elements_per_stride(layout, num_rows, num_columns);
+    if (elements > UINT32_MAX / element_size)
+        return false;
+    tight_stride = elements * element_size;
+
+    if (vkd3d_linear_algebra_matrix_layout_has_caller_stride(layout))
+    {
+        chosen_stride = *stride ? *stride : tight_stride;
+        if (chosen_stride < tight_stride)
+            return false;
+    }
+    else
+    {
+        chosen_stride = vkd3d_linear_algebra_matrix_minimum_stride(layout, datatype, num_rows, num_columns);
+        if (!chosen_stride)
+            return false;
+    }
+
+    stride_count = vkd3d_linear_algebra_matrix_stride_count(layout, num_rows, num_columns);
+    if (vkd3d_linear_algebra_matrix_layout_has_caller_stride(layout))
+    {
+        if (stride_count > 1u && (stride_count - 1u) > (UINT32_MAX - tight_stride) / chosen_stride)
+            return false;
+        *stride = chosen_stride;
+        *min_size = (stride_count - 1u) * chosen_stride + tight_stride;
+    }
+    else
+    {
+        if (stride_count > UINT32_MAX / chosen_stride)
+            return false;
+        *stride = chosen_stride;
+        *min_size = stride_count * chosen_stride;
+    }
+    return true;
+}
+
 #endif /* __VKD3D_LINEAR_ALGEBRA_LAYOUT_H */

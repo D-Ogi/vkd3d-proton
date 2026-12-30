@@ -22,6 +22,7 @@
 
 #include "vkd3d_private.h"
 #include "vkd3d_barrier_sync.h"
+#include "vkd3d_linear_algebra_layout.h"
 #include "vkd3d_predicated_transfers.h"
 #include "vkd3d_d3dkmt.h"
 #include "vkd3d_swapchain_factory.h"
@@ -29303,13 +29304,21 @@ static VkAccessFlags2 vk_access_flags_from_d3d12_barrier(struct d3d12_command_li
     if (access & D3D12_BARRIER_ACCESS_RENDER_TARGET)
         vk_access |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
     if (access & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS)
+    {
         vk_access |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+        if (sync & D3D12_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX)
+            vk_access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    }
     if (access & D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ)
         vk_access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
     if (access & D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE)
         vk_access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     if (access & D3D12_BARRIER_ACCESS_SHADER_RESOURCE)
+    {
         vk_access |= VK_ACCESS_2_SHADER_READ_BIT;
+        if (sync & D3D12_BARRIER_SYNC_CONVERT_LINEAR_ALGEBRA_MATRIX)
+            vk_access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    }
     if (access & D3D12_BARRIER_ACCESS_STREAM_OUTPUT)
     {
         vk_access |= VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
@@ -36436,6 +36445,262 @@ HRESULT vkd3d_command_list_execute_bundle_with_timestamps(ID3D12GraphicsCommandL
 
     parent->bundle_timestamp_heap = prev_heap;
     parent->bundle_timestamp_base_slot = prev_base_slot;
+    return S_OK;
+}
+
+static bool d3d12_linear_algebra_va_ranges_overlap(VkDeviceAddress a_start, uint64_t a_size,
+        VkDeviceAddress b_start, uint64_t b_size)
+{
+    if (!a_size || !b_size)
+        return false;
+    if (a_start <= b_start)
+        return b_start - a_start < a_size;
+    return a_start - b_start < b_size;
+}
+
+HRESULT d3d12_command_list_convert_linear_algebra_matrix(struct d3d12_command_list *list,
+        const D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO *descs, UINT desc_count)
+{
+    const PFN_bc250_cmd_set_pipeline_query_suspended set_pipeline_query_suspended =
+            list ? list->device->pipeline_query_suspend_procs.cmd_set_pipeline_query_suspended : NULL;
+    const struct vkd3d_vk_device_procs *vk_procs;
+    struct vkd3d_linear_algebra_convert_info pipeline_info;
+    bool pipeline_bound = false;
+    UINT i, j;
+    HRESULT hr;
+
+    if (!list || !list->is_recording)
+        return E_INVALIDARG;
+
+    if (list->type != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+            list->type != D3D12_COMMAND_LIST_TYPE_COMPUTE)
+    {
+        WARN("ConvertLinearAlgebraMatrix is only valid on DIRECT or COMPUTE lists (type %u).\n",
+                list->type);
+        return E_INVALIDARG;
+    }
+
+    if (!desc_count)
+        return S_OK;
+    if (!descs)
+        return E_INVALIDARG;
+
+    /* Pre-validate every descriptor before modifying Vulkan command buffer state. */
+    for (i = 0; i < desc_count; i++)
+    {
+        const D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO *desc = &descs[i];
+        uint32_t dst_stride = desc->DestInfo.DestStride;
+        uint32_t src_stride = desc->SrcInfo.SrcStride;
+        uint32_t dst_size = 0, src_min_size = 0;
+
+        if (!desc->DataDesc.DestVA || !desc->DataDesc.SrcVA)
+        {
+            WARN("ConvertLinearAlgebraMatrix desc %u has NULL GPU VA.\n", i);
+            return E_INVALIDARG;
+        }
+        if (desc->DataDesc.DestVA & 3ull)
+        {
+            WARN("ConvertLinearAlgebraMatrix desc %u DestVA %#"PRIx64" is not 4-byte aligned.\n",
+                    i, desc->DataDesc.DestVA);
+            return E_INVALIDARG;
+        }
+        if (!vkd3d_linear_algebra_matrix_destination(desc->DestInfo.DestLayout,
+                desc->DestInfo.DestDataType, desc->DestInfo.NumRows, desc->DestInfo.NumColumns,
+                &dst_stride, &dst_size))
+        {
+            WARN("ConvertLinearAlgebraMatrix desc %u has invalid destination layout/shape/stride.\n", i);
+            return E_INVALIDARG;
+        }
+        if (desc->DestInfo.DestSize < dst_size)
+        {
+            WARN("ConvertLinearAlgebraMatrix desc %u DestSize %u is smaller than required %u.\n",
+                    i, desc->DestInfo.DestSize, dst_size);
+            return E_INVALIDARG;
+        }
+        if (!vkd3d_linear_algebra_matrix_source(desc->SrcInfo.SrcLayout,
+                desc->SrcInfo.SrcDataType, desc->DestInfo.NumRows, desc->DestInfo.NumColumns,
+                &src_stride, &src_min_size))
+        {
+            WARN("ConvertLinearAlgebraMatrix desc %u has invalid source layout/shape/stride.\n", i);
+            return E_INVALIDARG;
+        }
+        if (desc->SrcInfo.SrcSize < src_min_size)
+        {
+            WARN("ConvertLinearAlgebraMatrix desc %u SrcSize %u is smaller than required %u.\n",
+                    i, desc->SrcInfo.SrcSize, src_min_size);
+            return E_INVALIDARG;
+        }
+        if (desc->DataDesc.DestVA > UINT64_MAX - dst_size ||
+                desc->DataDesc.SrcVA > UINT64_MAX - desc->SrcInfo.SrcSize)
+        {
+            WARN("ConvertLinearAlgebraMatrix desc %u GPU VA range overflows 64 bits.\n", i);
+            return E_INVALIDARG;
+        }
+        if (src_min_size > UINT32_MAX - (uint32_t)(desc->DataDesc.SrcVA & 3ull) ||
+                dst_size > UINT32_MAX - (uint32_t)(desc->DataDesc.DestVA & 3ull))
+        {
+            WARN("ConvertLinearAlgebraMatrix desc %u byte offset exceeds 32-bit range.\n", i);
+            return E_INVALIDARG;
+        }
+        if (d3d12_linear_algebra_va_ranges_overlap(desc->DataDesc.SrcVA, src_min_size,
+                desc->DataDesc.DestVA, dst_size))
+        {
+            WARN("ConvertLinearAlgebraMatrix desc %u source and destination VA ranges overlap.\n", i);
+            return E_INVALIDARG;
+        }
+    }
+
+    d3d12_command_list_check_render_pass_validation(list,
+            "ConvertLinearAlgebraMatrix called within a render pass.\n", true);
+    d3d12_command_list_check_end_of_command_list_cleanup(list);
+    d3d12_command_list_flush_dgc_batch(list);
+    d3d12_command_list_flush_rtas_batch(list);
+    d3d12_command_list_end_current_render_pass(list, true);
+    if (list->deferred_clear_count)
+    {
+        VkImageAspectFlags flushed = d3d12_command_list_flush_clears(list, NULL, NULL);
+        d3d12_command_list_emit_flushed_clear_barrier(list, flushed,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    }
+    d3d12_command_list_end_transfer_batch(list, true);
+    d3d12_command_list_flush_subresource_updates(list);
+
+    hr = vkd3d_meta_get_linear_algebra_convert_pipeline(&list->device->meta_ops, &pipeline_info);
+    if (FAILED(hr))
+        return hr;
+
+    vk_procs = &list->device->vk_procs;
+    d3d12_command_list_add_cost(list, VKD3D_COMMAND_COST_LOW);
+    list->has_shader_work = true;
+    d3d12_command_list_invalidate_current_pipeline(list, true);
+
+    if (!list->predication.fallback_enabled)
+        d3d12_command_list_update_conditional_rendering_state(list, false);
+
+    for (i = 0; i < desc_count; i++)
+    {
+        const D3D12_LINEAR_ALGEBRA_MATRIX_CONVERSION_INFO *desc = &descs[i];
+        struct vkd3d_linear_algebra_convert_args args;
+        struct vkd3d_scratch_allocation predicate_scratch;
+        uint32_t dst_stride = desc->DestInfo.DestStride;
+        uint32_t src_stride = desc->SrcInfo.SrcStride;
+        uint32_t dst_size = 0, src_min_size = 0;
+        uint32_t total_words, total_groups, groups_x, groups_y;
+        bool need_batch_barrier = false;
+
+        vkd3d_linear_algebra_matrix_destination(desc->DestInfo.DestLayout,
+                desc->DestInfo.DestDataType, desc->DestInfo.NumRows, desc->DestInfo.NumColumns,
+                &dst_stride, &dst_size);
+        vkd3d_linear_algebra_matrix_source(desc->SrcInfo.SrcLayout,
+                desc->SrcInfo.SrcDataType, desc->DestInfo.NumRows, desc->DestInfo.NumColumns,
+                &src_stride, &src_min_size);
+
+        for (j = 0; j < i && !need_batch_barrier; j++)
+        {
+            uint32_t prev_dst_stride = descs[j].DestInfo.DestStride;
+            uint32_t prev_dst_size = 0;
+
+            vkd3d_linear_algebra_matrix_destination(descs[j].DestInfo.DestLayout,
+                    descs[j].DestInfo.DestDataType, descs[j].DestInfo.NumRows, descs[j].DestInfo.NumColumns,
+                    &prev_dst_stride, &prev_dst_size);
+            if (d3d12_linear_algebra_va_ranges_overlap(desc->DataDesc.SrcVA, desc->SrcInfo.SrcSize,
+                            descs[j].DataDesc.DestVA, prev_dst_size) ||
+                    d3d12_linear_algebra_va_ranges_overlap(desc->DataDesc.DestVA, dst_size,
+                            descs[j].DataDesc.DestVA, prev_dst_size) ||
+                    d3d12_linear_algebra_va_ranges_overlap(desc->DataDesc.DestVA, dst_size,
+                            descs[j].DataDesc.SrcVA, descs[j].SrcInfo.SrcSize))
+            {
+                need_batch_barrier = true;
+            }
+        }
+
+        if (need_batch_barrier)
+        {
+            VkMemoryBarrier2 vk_barrier;
+            VkDependencyInfo dep_info;
+
+            memset(&vk_barrier, 0, sizeof(vk_barrier));
+            vk_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            vk_barrier.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                    VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            vk_barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            vk_barrier.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+            memset(&dep_info, 0, sizeof(dep_info));
+            dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep_info.memoryBarrierCount = 1;
+            dep_info.pMemoryBarriers = &vk_barrier;
+            VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+        }
+
+        total_words = dst_size >> 2u;
+        total_groups = (total_words + 63u) / 64u;
+        if (total_groups <= 65535u)
+        {
+            groups_x = total_groups;
+            groups_y = 1u;
+        }
+        else
+        {
+            groups_x = 65535u;
+            groups_y = (total_groups + 65534u) / 65535u;
+        }
+
+        args.dst_va = desc->DataDesc.DestVA;
+        args.src_va = desc->DataDesc.SrcVA & ~3ull;
+        args.num_rows = desc->DestInfo.NumRows;
+        args.num_cols = desc->DestInfo.NumColumns;
+        args.src_stride = src_stride;
+        args.dst_stride = dst_stride;
+        args.src_layout = desc->SrcInfo.SrcLayout;
+        args.dst_layout = desc->DestInfo.DestLayout;
+        args.src_type = desc->SrcInfo.SrcDataType;
+        args.dst_type = desc->DestInfo.DestDataType;
+        args.src_size = desc->SrcInfo.SrcSize;
+        args.dst_size = dst_size;
+        args.src_byte_bias = (uint32_t)(desc->DataDesc.SrcVA & 3ull);
+        args.total_dst_words = total_words;
+
+        if (list->predication.fallback_enabled)
+        {
+            union vkd3d_predicate_command_direct_args direct_args;
+
+            direct_args.dispatch.x = groups_x;
+            direct_args.dispatch.y = groups_y;
+            direct_args.dispatch.z = 1u;
+            if (!d3d12_command_list_emit_predicated_command(list,
+                    VKD3D_PREDICATE_COMMAND_DISPATCH, 0, &direct_args, &predicate_scratch))
+                return E_OUTOFMEMORY;
+            pipeline_bound = false;
+        }
+
+        if (!pipeline_bound)
+        {
+            VK_CALL(vkCmdBindPipeline(list->cmd.vk_command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_info.vk_pipeline));
+            pipeline_bound = true;
+        }
+
+        d3d12_command_list_meta_push_data(list, list->cmd.vk_command_buffer,
+                pipeline_info.vk_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+                sizeof(args), &args);
+
+        if (set_pipeline_query_suspended)
+            set_pipeline_query_suspended(list->cmd.vk_command_buffer, VK_TRUE);
+
+        if (list->predication.fallback_enabled)
+            VK_CALL(vkCmdDispatchIndirect(list->cmd.vk_command_buffer,
+                    predicate_scratch.buffer, predicate_scratch.offset));
+        else
+            VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, groups_x, groups_y, 1u));
+
+        if (set_pipeline_query_suspended)
+            set_pipeline_query_suspended(list->cmd.vk_command_buffer, VK_FALSE);
+    }
+
     return S_OK;
 }
 

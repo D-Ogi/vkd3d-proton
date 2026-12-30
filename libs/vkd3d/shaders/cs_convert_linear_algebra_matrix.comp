@@ -1,0 +1,354 @@
+// Copyright (c) 2026 D-Ogi
+// SPDX-License-Identifier: LGPL-2.1-or-later
+#version 450
+
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, buffer_reference, buffer_reference_align = 4)
+buffer u32_buffer_t {
+    uint data[];
+};
+
+layout(push_constant)
+uniform u_info_t {
+    u32_buffer_t dst;
+    u32_buffer_t src;
+    uint num_rows;
+    uint num_cols;
+    uint src_stride;
+    uint dst_stride;
+    uint src_layout;
+    uint dst_layout;
+    uint src_type;
+    uint dst_type;
+    uint src_size;
+    uint dst_size;
+    uint src_byte_bias;
+    uint total_dst_words;
+};
+
+const uint DT_SINT16        = 2u;
+const uint DT_UINT16        = 3u;
+const uint DT_SINT32        = 4u;
+const uint DT_UINT32        = 5u;
+const uint DT_FLOAT16       = 7u;
+const uint DT_FLOAT32       = 8u;
+const uint DT_SINT8         = 18u;
+const uint DT_UINT8         = 19u;
+const uint DT_FLOAT8_E4M3FN = 20u;
+const uint DT_FLOAT8_E5M2   = 21u;
+const uint DT_BFLOAT16      = 22u;
+
+const uint LAYOUT_COL_MAJOR = 1u;
+
+uint datatype_byte_size(uint dt) {
+    if (dt == DT_SINT8 || dt == DT_UINT8 || dt == DT_FLOAT8_E4M3FN || dt == DT_FLOAT8_E5M2)
+        return 1u;
+    if (dt == DT_SINT16 || dt == DT_UINT16 || dt == DT_FLOAT16 || dt == DT_BFLOAT16)
+        return 2u;
+    return 4u;
+}
+
+bool datatype_is_int(uint dt) {
+    return dt == DT_SINT8 || dt == DT_UINT8 ||
+           dt == DT_SINT16 || dt == DT_UINT16 ||
+           dt == DT_SINT32 || dt == DT_UINT32;
+}
+
+bool datatype_is_signed_int(uint dt) {
+    return dt == DT_SINT8 || dt == DT_SINT16 || dt == DT_SINT32;
+}
+
+uint read_src_raw(uint byte_off, uint elem_bytes) {
+    uint b = byte_off + src_byte_bias;
+    uint w = b >> 2u;
+    uint rem = b & 3u;
+    uint sh = rem * 8u;
+    uint lo = src.data[w];
+
+    if (elem_bytes == 1u)
+        return (lo >> sh) & 0xFFu;
+
+    if (elem_bytes == 2u) {
+        if (rem <= 2u)
+            return (lo >> sh) & 0xFFFFu;
+        uint hi = src.data[w + 1u];
+        return ((lo >> 24u) & 0xFFu) | ((hi & 0xFFu) << 8u);
+    }
+
+    if (rem == 0u)
+        return lo;
+    uint hi = src.data[w + 1u];
+    return (lo >> sh) | (hi << (32u - sh));
+}
+
+uint fp8_e4m3fn_to_f16_bits(uint v) {
+    uint sign_h = (v & 0x80u) << 8u;
+    uint abs8 = v & 0x7Fu;
+    if (abs8 == 0x7Fu)
+        return sign_h | 0x7E00u;
+    uint exp8 = abs8 >> 3u;
+    uint mant8 = abs8 & 7u;
+    if (exp8 == 0u) {
+        if (mant8 == 0u)
+            return sign_h;
+        uint lead = uint(findMSB(mant8));
+        uint sub_exp = (lead + 6u) << 10u;
+        uint sub_mant = (mant8 << (10u - lead)) & 0x3FFu;
+        return sign_h | sub_exp | sub_mant;
+    }
+    return sign_h | ((exp8 + 8u) << 10u) | (mant8 << 7u);
+}
+
+uint fp8_e5m2_to_f16_bits(uint v) {
+    return (v & 0xFFu) << 8u;
+}
+
+uint f16_bits_to_fp8_e4m3fn(uint bits) {
+    uint sign = (bits >> 8u) & 0x80u;
+    uint abs16 = bits & 0x7FFFu;
+    if (abs16 > 0x5F40u)
+        return sign | 0x7Fu;
+    if (abs16 < 0x2400u) {
+        if (abs16 <= 0x1400u)
+            return sign;
+        uint exp16 = abs16 >> 10u;
+        uint mant16 = abs16 & 0x3FFu;
+        uint sig = mant16 | 0x400u;
+        uint shift = 16u - exp16;
+        uint q = sig >> shift;
+        uint one_sh = 1u << shift;
+        uint rem = sig & (one_sh - 1u);
+        uint half_val = one_sh >> 1u;
+        bool round_up = (rem > half_val) || (rem == half_val && (q & 1u) != 0u);
+        return sign | (q + (round_up ? 1u : 0u));
+    }
+    uint raw = abs16 - 0x2000u;
+    uint lsb = (raw >> 7u) & 1u;
+    uint res = (raw + 0x3Fu + lsb) >> 7u;
+    return sign | res;
+}
+
+uint f16_bits_to_fp8_e5m2(uint bits) {
+    uint sign = (bits >> 8u) & 0x80u;
+    uint abs16 = bits & 0x7FFFu;
+    if (abs16 > 0x7C00u)
+        return sign | 0x7Eu;
+    if (abs16 == 0x7C00u)
+        return sign | 0x7Cu;
+    uint lsb = (abs16 >> 8u) & 1u;
+    uint rounded = (abs16 + 0x7Fu + lsb) >> 8u;
+    return sign | rounded;
+}
+
+uint f32_to_fp8_e4m3fn(float f) {
+    uint bits = floatBitsToUint(f);
+    uint sign = (bits >> 24u) & 0x80u;
+    uint abs32 = bits & 0x7FFFFFFFu;
+    if (abs32 > 0x43E80000u)
+        return sign | 0x7Fu;
+    if (abs32 < 0x3C800000u) {
+        if (abs32 <= 0x3A800000u)
+            return sign;
+        uint exp32 = abs32 >> 23u;
+        uint sig = (abs32 & 0x7FFFFFu) | 0x800000u;
+        uint shift = 141u - exp32;
+        uint q = sig >> shift;
+        uint one_sh = 1u << shift;
+        uint rem = sig & (one_sh - 1u);
+        uint half_val = one_sh >> 1u;
+        bool round_up = (rem > half_val) || (rem == half_val && (q & 1u) != 0u);
+        return sign | (q + (round_up ? 1u : 0u));
+    }
+    uint raw = abs32 - (120u << 23u);
+    uint lsb = (raw >> 20u) & 1u;
+    uint res = (raw + 0x7FFFFu + lsb) >> 20u;
+    return sign | res;
+}
+
+uint f32_to_fp8_e5m2(float f) {
+    uint bits = floatBitsToUint(f);
+    uint sign = (bits >> 24u) & 0x80u;
+    uint abs32 = bits & 0x7FFFFFFFu;
+    if (abs32 > 0x7F800000u)
+        return sign | 0x7Eu;
+    if (abs32 >= 0x47700000u)
+        return sign | 0x7Cu;
+    if (abs32 < 0x38800000u) {
+        if (abs32 <= 0x37000000u)
+            return sign;
+        uint exp32 = abs32 >> 23u;
+        uint sig = (abs32 & 0x7FFFFFu) | 0x800000u;
+        uint shift = 134u - exp32;
+        uint q = sig >> shift;
+        uint one_sh = 1u << shift;
+        uint rem = sig & (one_sh - 1u);
+        uint half_val = one_sh >> 1u;
+        bool round_up = (rem > half_val) || (rem == half_val && (q & 1u) != 0u);
+        return sign | (q + (round_up ? 1u : 0u));
+    }
+    uint raw = abs32 - (112u << 23u);
+    uint lsb = (raw >> 21u) & 1u;
+    uint res = (raw + 0x0FFFFFu + lsb) >> 21u;
+    return sign | res;
+}
+
+uint f32_to_bf16(float f) {
+    uint bits = floatBitsToUint(f);
+    uint abs32 = bits & 0x7FFFFFFFu;
+    if (abs32 > 0x7F800000u)
+        return ((bits >> 16u) | 0x0040u) & 0xFFFFu;
+    uint lsb = (bits >> 16u) & 1u;
+    return ((bits + 0x7FFFu + lsb) >> 16u) & 0xFFFFu;
+}
+
+int decode_signed_int(uint raw, uint dt) {
+    if (dt == DT_SINT8)
+        return bitfieldExtract(int(raw), 0, 8);
+    if (dt == DT_SINT16)
+        return bitfieldExtract(int(raw), 0, 16);
+    return int(raw);
+}
+
+uint encode_int_from_signed(int v, uint dt) {
+    if (dt == DT_SINT8)
+        return uint(clamp(v, -128, 127)) & 0xFFu;
+    if (dt == DT_UINT8)
+        return uint(clamp(v, 0, 255)) & 0xFFu;
+    if (dt == DT_SINT16)
+        return uint(clamp(v, -32768, 32767)) & 0xFFFFu;
+    if (dt == DT_UINT16)
+        return uint(clamp(v, 0, 65535)) & 0xFFFFu;
+    if (dt == DT_SINT32)
+        return uint(v);
+    return v < 0 ? 0u : uint(v);
+}
+
+uint encode_int_from_unsigned(uint v, uint dt) {
+    if (dt == DT_SINT8)
+        return min(v, 127u) & 0xFFu;
+    if (dt == DT_UINT8)
+        return min(v, 255u) & 0xFFu;
+    if (dt == DT_SINT16)
+        return min(v, 32767u) & 0xFFFFu;
+    if (dt == DT_UINT16)
+        return min(v, 65535u) & 0xFFFFu;
+    if (dt == DT_SINT32)
+        return min(v, 0x7FFFFFFFu);
+    return v;
+}
+
+float decode_to_f32(uint raw, uint dt) {
+    if (dt == DT_FLOAT32)
+        return uintBitsToFloat(raw);
+    if (dt == DT_FLOAT16)
+        return unpackHalf2x16(raw & 0xFFFFu).x;
+    if (dt == DT_BFLOAT16)
+        return uintBitsToFloat((raw & 0xFFFFu) << 16u);
+    if (dt == DT_FLOAT8_E4M3FN)
+        return unpackHalf2x16(fp8_e4m3fn_to_f16_bits(raw)).x;
+    if (dt == DT_FLOAT8_E5M2)
+        return unpackHalf2x16(fp8_e5m2_to_f16_bits(raw)).x;
+    if (datatype_is_signed_int(dt))
+        return float(decode_signed_int(raw, dt));
+    return float(raw);
+}
+
+uint encode_from_f32(float f, uint dt) {
+    if (dt == DT_FLOAT32)
+        return floatBitsToUint(f);
+    if (dt == DT_FLOAT16)
+        return packHalf2x16(vec2(f, 0.0)) & 0xFFFFu;
+    if (dt == DT_BFLOAT16)
+        return f32_to_bf16(f);
+    if (dt == DT_FLOAT8_E4M3FN)
+        return f32_to_fp8_e4m3fn(f);
+    if (dt == DT_FLOAT8_E5M2)
+        return f32_to_fp8_e5m2(f);
+
+    if (isnan(f))
+        return 0u;
+    float r = roundEven(f);
+    if (dt == DT_SINT8)
+        return uint(int(clamp(r, -128.0, 127.0))) & 0xFFu;
+    if (dt == DT_UINT8)
+        return uint(clamp(r, 0.0, 255.0)) & 0xFFu;
+    if (dt == DT_SINT16)
+        return uint(int(clamp(r, -32768.0, 32767.0))) & 0xFFFFu;
+    if (dt == DT_UINT16)
+        return uint(clamp(r, 0.0, 65535.0)) & 0xFFFFu;
+    if (dt == DT_SINT32) {
+        if (r <= -2147483648.0)
+            return 0x80000000u;
+        if (r >= 2147483648.0)
+            return 0x7FFFFFFFu;
+        return uint(int(r));
+    }
+    if (r <= 0.0)
+        return 0u;
+    if (r >= 4294967296.0)
+        return 0xFFFFFFFFu;
+    return uint(r);
+}
+
+uint convert_element(uint raw, uint st, uint dt) {
+    if (st == dt)
+        return raw;
+
+    /* Direct bit-exact F16 <-> FP8 paths matching DXIL Linear Algebra conversion rules. */
+    if (st == DT_FLOAT16 && dt == DT_FLOAT8_E4M3FN)
+        return f16_bits_to_fp8_e4m3fn(raw);
+    if (st == DT_FLOAT16 && dt == DT_FLOAT8_E5M2)
+        return f16_bits_to_fp8_e5m2(raw);
+    if (st == DT_FLOAT8_E4M3FN && dt == DT_FLOAT16)
+        return fp8_e4m3fn_to_f16_bits(raw);
+    if (st == DT_FLOAT8_E5M2 && dt == DT_FLOAT16)
+        return fp8_e5m2_to_f16_bits(raw);
+
+    if (datatype_is_int(st) && datatype_is_int(dt)) {
+        if (datatype_is_signed_int(st))
+            return encode_int_from_signed(decode_signed_int(raw, st), dt);
+        return encode_int_from_unsigned(raw, dt);
+    }
+
+    return encode_from_f32(decode_to_f32(raw, st), dt);
+}
+
+void main() {
+    uint word_idx = gl_WorkGroupID.y * (gl_NumWorkGroups.x * 64u) +
+            gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (word_idx >= total_dst_words)
+        return;
+
+    uint dst_words_per_stride = dst_stride >> 2u;
+    uint dst_s = word_idx / dst_words_per_stride;
+    uint dst_w = word_idx - dst_s * dst_words_per_stride;
+
+    uint src_elem_size = datatype_byte_size(src_type);
+    uint dst_elem_size = datatype_byte_size(dst_type);
+    uint elems_per_word = 4u / dst_elem_size;
+    uint dst_elem_limit = (dst_layout == LAYOUT_COL_MAJOR) ? num_rows : num_cols;
+    uint lane_bits = dst_elem_size * 8u;
+    uint lane_mask = (dst_elem_size == 4u) ? 0xFFFFFFFFu : ((1u << lane_bits) - 1u);
+
+    uint out_word = 0u;
+    for (uint lane = 0u; lane < elems_per_word; lane++) {
+        uint dst_e = dst_w * elems_per_word + lane;
+        if (dst_e >= dst_elem_limit)
+            break;
+
+        uint row = (dst_layout == LAYOUT_COL_MAJOR) ? dst_e : dst_s;
+        uint col = (dst_layout == LAYOUT_COL_MAJOR) ? dst_s : dst_e;
+        uint src_off = (src_layout == LAYOUT_COL_MAJOR)
+                ? (col * src_stride + row * src_elem_size)
+                : (row * src_stride + col * src_elem_size);
+
+        uint raw_src = read_src_raw(src_off, src_elem_size);
+        uint dst_val = convert_element(raw_src, src_type, dst_type);
+        out_word |= (dst_val & lane_mask) << (lane * lane_bits);
+    }
+
+    dst.data[word_idx] = out_word;
+}

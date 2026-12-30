@@ -26,6 +26,7 @@ vkd3d_shaders =[
   'shaders/cs_copy_emulated_d24_to_buffer.comp',
   'shaders/cs_atomic_copy_buffer_u32.comp',
   'shaders/cs_atomic_copy_buffer_u64.comp',
+  'shaders/cs_convert_linear_algebra_matrix.comp',
 
   'shaders/fs_copy_image_float.frag',
   'shaders/fs_copy_image_uint.frag',
