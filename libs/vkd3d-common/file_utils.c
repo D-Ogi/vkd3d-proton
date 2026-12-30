@@ -84,9 +84,21 @@ bool vkd3d_file_rename_overwrite(const char *from_path, const char *to_path)
             code = GetLastError();
             if (code == ERROR_ALREADY_EXISTS)
             {
+                /* Ignore ACL/metadata merge errors so a Modify-only caller without WRITE_DAC can still
+                 * atomically replace an existing cache file while concurrent readers hold FILE_SHARE_DELETE. */
                 code = ERROR_SUCCESS;
-                if (!ReplaceFileW(to, from, NULL, 0, NULL, NULL))
+                if (!ReplaceFileW(to, from, NULL,
+                        REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS, NULL, NULL))
+                {
                     code = GetLastError();
+                    ERR("Failed to replace %s with %s (error %lu).\n",
+                            to_path, from_path, (unsigned long)code);
+                }
+            }
+            else
+            {
+                ERR("Failed to rename %s to %s (error %lu).\n",
+                        from_path, to_path, (unsigned long)code);
             }
         }
     }

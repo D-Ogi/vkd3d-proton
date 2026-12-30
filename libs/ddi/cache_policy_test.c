@@ -9,7 +9,12 @@
 #include "ddi_cache_policy.h"
 #include "vkd3d_file_utils.h"
 
+#include <aclapi.h>
+#include <fcntl.h>
+#include <io.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
 
 static unsigned int failures;
 
@@ -163,6 +168,214 @@ static void test_files(void)
     }
     CHECK(vkd3d_file_delete(b));
     CHECK(!vkd3d_file_delete(b));
+
+    /* Test 1: overwrite succeeds under a Modify-only restricted token without WRITE_DAC. */
+    {
+        WCHAR sub_dir[MAX_PATH];
+        char usub[MAX_PATH * 3], ra[MAX_PATH * 3], rb[MAX_PATH * 3];
+        SID_IDENTIFIER_AUTHORITY world_auth = SECURITY_WORLD_SID_AUTHORITY;
+        PSID world_sid = NULL;
+        PACL old_dacl = NULL, new_dacl = NULL;
+        PSECURITY_DESCRIPTOR sd = NULL;
+        HANDLE token = NULL, restricted = NULL, imp = NULL;
+        bool impersonating = false;
+
+        CHECK(swprintf(sub_dir, ARRAYSIZE(sub_dir), L"%ls\\m-only", dir) > 0);
+        RemoveDirectoryW(sub_dir);
+        CHECK(CreateDirectoryW(sub_dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+        CHECK(WideCharToMultiByte(CP_UTF8, 0, sub_dir, -1, usub, sizeof(usub), NULL, NULL) > 0);
+        snprintf(ra, sizeof(ra), "%s\\vkd3d-proton.test.exe.cache.write", usub);
+        snprintf(rb, sizeof(rb), "%s\\vkd3d-proton.test.exe.cache", usub);
+
+        if (AllocateAndInitializeSid(&world_auth, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &world_sid))
+        {
+            if (GetNamedSecurityInfoW(sub_dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                    NULL, NULL, &old_dacl, NULL, &sd) == ERROR_SUCCESS)
+            {
+                EXPLICIT_ACCESSW ea;
+                DWORD acl_err;
+
+                memset(&ea, 0, sizeof(ea));
+                ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+                ea.grfAccessMode = GRANT_ACCESS;
+                ea.grfInheritance = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+                ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+                ea.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+                ea.Trustee.ptstrName = (LPWCH)world_sid;
+                if (SetEntriesInAclW(1, &ea, old_dacl, &new_dacl) == ERROR_SUCCESS)
+                {
+                    acl_err = SetNamedSecurityInfoW(sub_dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                            NULL, NULL, new_dacl, NULL);
+                    CHECK(acl_err == ERROR_SUCCESS || acl_err == ERROR_ACCESS_DENIED);
+                    if (acl_err == ERROR_SUCCESS &&
+                            OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &token))
+                    {
+                        SID_AND_ATTRIBUTES restrict_sid;
+
+                        restrict_sid.Sid = world_sid;
+                        restrict_sid.Attributes = 0;
+                        if (CreateRestrictedToken(token, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL,
+                                1, &restrict_sid, &restricted) &&
+                                DuplicateToken(restricted, SecurityImpersonation, &imp))
+                        {
+                            impersonating = ImpersonateLoggedOnUser(imp) != 0;
+                            CHECK(impersonating);
+                        }
+                    }
+                }
+            }
+        }
+
+        CHECK((file = vkd3d_file_open(ra, "wb")) != NULL);
+        if (file)
+        {
+            CHECK(fwrite("newtok", 1, 6, file) == 6);
+            fclose(file);
+        }
+        CHECK((file = vkd3d_file_open(rb, "wb")) != NULL);
+        if (file)
+        {
+            CHECK(fwrite("oldtok", 1, 6, file) == 6);
+            fclose(file);
+        }
+
+        CHECK(vkd3d_file_rename_overwrite(ra, rb));
+        if (impersonating)
+            RevertToSelf();
+        if (imp)
+            CloseHandle(imp);
+        if (restricted)
+            CloseHandle(restricted);
+        if (token)
+            CloseHandle(token);
+        if (new_dacl)
+            LocalFree(new_dacl);
+        if (sd)
+            LocalFree(sd);
+        if (world_sid)
+            FreeSid(world_sid);
+
+        CHECK((file = vkd3d_file_open(rb, "rb")) != NULL);
+        if (file)
+        {
+            char text[8] = {0};
+            CHECK(fread(text, 1, sizeof(text), file) == 6 && !memcmp(text, "newtok", 6));
+            fclose(file);
+        }
+        CHECK(!vkd3d_file_delete(ra));
+        CHECK(vkd3d_file_delete(rb));
+        CHECK(RemoveDirectoryW(sub_dir));
+    }
+
+    /* Test 2: overwrite succeeds while a concurrent reader holds the target with FILE_SHARE_READ | FILE_SHARE_DELETE. */
+    {
+        WCHAR *wide_b = vkd3d_file_wide_path(b);
+        HANDLE reader = INVALID_HANDLE_VALUE;
+
+        CHECK((file = vkd3d_file_open(a, "wb")) != NULL);
+        if (file)
+        {
+            CHECK(fwrite("fresh1", 1, 6, file) == 6);
+            fclose(file);
+        }
+        CHECK((file = vkd3d_file_open(b, "wb")) != NULL);
+        if (file)
+        {
+            CHECK(fwrite("stale1", 1, 6, file) == 6);
+            fclose(file);
+        }
+        if (wide_b)
+            reader = CreateFileW(wide_b, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(reader != INVALID_HANDLE_VALUE);
+        CHECK(vkd3d_file_rename_overwrite(a, b));
+        if (reader != INVALID_HANDLE_VALUE)
+            CloseHandle(reader);
+        CHECK((file = vkd3d_file_open(b, "rb")) != NULL);
+        if (file)
+        {
+            char text[8] = {0};
+            CHECK(fread(text, 1, sizeof(text), file) == 6 && !memcmp(text, "fresh1", 6));
+            fclose(file);
+        }
+        CHECK(!vkd3d_file_delete(a));
+        CHECK(vkd3d_file_delete(b));
+        free(wide_b);
+    }
+
+    /* Test 3: failed overwrite leaves target intact and logs the Windows error code. */
+    {
+        char log_path[MAX_PATH * 3];
+        WCHAR *wide_b = vkd3d_file_wide_path(b);
+        WCHAR *wide_log;
+        HANDLE reader = INVALID_HANDLE_VALUE;
+        int saved_stderr = -1, log_fd = -1;
+
+        snprintf(log_path, sizeof(log_path), "%s\\vkd3d-proton.test.err.log", udir);
+        wide_log = vkd3d_file_wide_path(log_path);
+        CHECK((file = vkd3d_file_open(a, "wb")) != NULL);
+        if (file)
+        {
+            CHECK(fwrite("newbad", 1, 6, file) == 6);
+            fclose(file);
+        }
+        CHECK((file = vkd3d_file_open(b, "wb")) != NULL);
+        if (file)
+        {
+            CHECK(fwrite("intact", 1, 6, file) == 6);
+            fclose(file);
+        }
+        if (wide_b)
+            reader = CreateFileW(wide_b, GENERIC_READ, FILE_SHARE_READ, NULL,
+                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(reader != INVALID_HANDLE_VALUE);
+
+        SetEnvironmentVariableA("VKD3D_DEBUG", "err");
+        SetEnvironmentVariableA("VKD3D_LOG_FILE", NULL);
+        SetEnvironmentVariableA("AMDGPU_WDDM_GAMELOG", NULL);
+        if (wide_log)
+        {
+            fflush(stderr);
+            saved_stderr = _dup(2);
+            log_fd = _wopen(wide_log, _O_BINARY | _O_WRONLY | _O_CREAT | _O_TRUNC, _S_IREAD | _S_IWRITE);
+            if (saved_stderr >= 0 && log_fd >= 0)
+                _dup2(log_fd, 2);
+        }
+        CHECK(!vkd3d_file_rename_overwrite(a, b));
+        fflush(stderr);
+        if (saved_stderr >= 0)
+        {
+            _dup2(saved_stderr, 2);
+            _close(saved_stderr);
+        }
+        if (log_fd >= 0)
+            _close(log_fd);
+        if (reader != INVALID_HANDLE_VALUE)
+            CloseHandle(reader);
+
+        CHECK((file = vkd3d_file_open(b, "rb")) != NULL);
+        if (file)
+        {
+            char text[8] = {0};
+            CHECK(fread(text, 1, sizeof(text), file) == 6 && !memcmp(text, "intact", 6));
+            fclose(file);
+        }
+        CHECK((file = vkd3d_file_open(log_path, "rb")) != NULL);
+        if (file)
+        {
+            char log_buf[512] = {0};
+            size_t n = fread(log_buf, 1, sizeof(log_buf) - 1, file);
+            fclose(file);
+            log_buf[n] = '\0';
+            CHECK(strstr(log_buf, "error 32") != NULL);
+        }
+        CHECK(vkd3d_file_delete(log_path));
+        CHECK(vkd3d_file_delete(a));
+        CHECK(vkd3d_file_delete(b));
+        free(wide_log);
+        free(wide_b);
+    }
+
     CHECK(RemoveDirectoryW(dir));
 }
 
