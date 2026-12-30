@@ -8400,3 +8400,101 @@ void test_workgraph_cross_group_sharing_counter(void)
     vkd3d_test_set_context(NULL);
     destroy_workgraph_test_context(&context);
 }
+
+void test_workgraph_wave_size(void)
+{
+#include "shaders/workgraph/headers/wave_size_32.h"
+#include "shaders/workgraph/headers/wave_size_64.h"
+    static const D3D12_NODE_ID entry_id = { u"Launch", 0 };
+    const struct
+    {
+        uint32_t wave_size;
+        D3D12_SHADER_BYTECODE code;
+    } cases[] =
+    {
+        { 32, wave_size_32_dxil },
+        { 64, wave_size_64_dxil },
+    };
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 options1;
+    struct test_context_workgraph context;
+    unsigned int i, t, ran = 0;
+    HRESULT hr;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    memset(&options1, 0, sizeof(options1));
+    hr = ID3D12Device5_CheckFeatureSupport(context.device, D3D12_FEATURE_D3D12_OPTIONS1,
+            &options1, sizeof(options1));
+    ok(SUCCEEDED(hr), "Failed to query D3D12_FEATURE_D3D12_OPTIONS1, hr %#x.\n", (int)hr);
+    if (FAILED(hr) || !options1.WaveOps)
+    {
+        skip("Wave operations not supported.\n");
+        destroy_workgraph_test_context(&context);
+        return;
+    }
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++)
+    {
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12Resource *backing = NULL;
+        ID3D12Resource *output = NULL;
+        ID3D12StateObject *pso = NULL;
+        uint32_t values[128];
+        UINT entry_index;
+
+        if (cases[i].wave_size < options1.WaveLaneCountMin ||
+                cases[i].wave_size > options1.WaveLaneCountMax)
+            continue;
+
+        vkd3d_test_set_context("WaveSize(%u)", cases[i].wave_size);
+        hr = try_create_workgraph_pso(&context, cases[i].code, NULL, &pso);
+        ok(hr == S_OK && pso, "Failed to create WaveSize(%u) state object, hr %#x.\n",
+                cases[i].wave_size, (int)hr);
+        if (FAILED(hr) || !pso)
+            continue;
+
+        if (workgraph_get_program(pso, &ident, &wg_reqs, &entry_index, &entry_id, 1))
+        {
+            backing = workgraph_create_backing_memory(&context, &wg_reqs);
+            output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+            memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+            dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+            dispatch_desc.NodeCPUInput.EntrypointIndex = entry_index;
+            dispatch_desc.NodeCPUInput.NumRecords = 1;
+
+            workgraph_record_dispatch(&context, context.context.list, &ident, backing,
+                    wg_reqs.MinSizeInBytes, output, &dispatch_desc);
+            workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+            for (t = 0; t < 64; t++)
+            {
+                ok(values[2 * t] == cases[i].wave_size,
+                        "Thread %u: WaveGetLaneCount() = %u, expected %u.\n",
+                        t, values[2 * t], cases[i].wave_size);
+                ok(values[2 * t + 1] == cases[i].wave_size,
+                        "Thread %u: WaveActiveCountBits(true) = %u, expected %u.\n",
+                        t, values[2 * t + 1], cases[i].wave_size);
+            }
+
+            ID3D12Resource_Release(output);
+            if (backing)
+                ID3D12Resource_Release(backing);
+            ran++;
+        }
+
+        ID3D12StateObject_Release(pso);
+    }
+    vkd3d_test_set_context(NULL);
+
+    if (!ran)
+        skip("Device wave size range [%u, %u] includes neither 32 nor 64.\n",
+                options1.WaveLaneCountMin, options1.WaveLaneCountMax);
+
+    hr = ID3D12Device5_GetDeviceRemovedReason(context.device);
+    ok(hr == S_OK, "Device removed, hr %#x.\n", (int)hr);
+    destroy_workgraph_test_context(&context);
+}

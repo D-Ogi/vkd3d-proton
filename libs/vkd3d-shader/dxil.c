@@ -2462,6 +2462,43 @@ int vkd3d_shader_compile_dxil_export_ex(const struct vkd3d_shader_code *dxil,
     spirv->code = code;
     spirv->size = compiled.size;
 
+    if (shader_interface_info->stage == VK_SHADER_STAGE_COMPUTE_BIT)
+    {
+        uint32_t wave_size_min = 0, wave_size_max = 0, wave_size_preferred = 0;
+        unsigned int cs_workgroup_size[3] = { 0, 0, 0 };
+
+        dxil_spv_converter_get_compute_workgroup_dimensions(converter,
+                &cs_workgroup_size[0], &cs_workgroup_size[1], &cs_workgroup_size[2]);
+        for (i = 0; i < 3; i++)
+            spirv->meta.cs_workgroup_size[i] = (uint16_t)cs_workgroup_size[i];
+
+        dxil_spv_converter_get_compute_wave_size_range(converter,
+                &wave_size_min, &wave_size_max, &wave_size_preferred);
+
+        if (!wave_size_max)
+            wave_size_max = wave_size_min;
+
+        if (wave_size_max == 32 &&
+                (quirks & VKD3D_SHADER_QUIRK_CLAMP_WAVE_SIZE_TO_THREAD_GROUP32) &&
+                spirv->meta.cs_workgroup_size[0] *
+                spirv->meta.cs_workgroup_size[1] *
+                spirv->meta.cs_workgroup_size[2] == 32)
+        {
+            spirv->meta.flags |= VKD3D_SHADER_META_FLAG_ALLOW_WAVE32;
+        }
+
+        if (quirks & VKD3D_SHADER_QUIRK_DEBUG_FORCE_MIN_WAVE64)
+        {
+            wave_size_min = 64;
+            wave_size_max = 64;
+            wave_size_preferred = 64;
+        }
+
+        spirv->meta.cs_wave_size_min = wave_size_min;
+        spirv->meta.cs_wave_size_max = wave_size_max;
+        spirv->meta.cs_wave_size_preferred = wave_size_preferred;
+    }
+
     /* Nothing useful here for now. */
     if (spirv_debug)
         memset(spirv_debug, 0, sizeof(*spirv_debug));

@@ -638,6 +638,7 @@ struct d3d12_wg_state_object_module
     VkShaderModule vk_module;
     struct d3d12_root_signature *root_signature;
     struct vkd3d_fused_root_signature_mappings *mappings;
+    struct vkd3d_shader_meta meta;
 };
 
 struct d3d12_wg_state_object_data
@@ -3311,6 +3312,77 @@ static HRESULT d3d12_wg_prepare_spec(struct d3d12_wg_state_object_program *progr
     return S_OK;
 }
 
+static void d3d12_wg_configure_stage_subgroup_size(struct d3d12_device *device,
+        const struct vkd3d_shader_meta *meta, enum vkd3d_shader_node_launch_type launch_type,
+        VkPipelineShaderStageCreateInfo *stage_desc,
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *required_subgroup_size_info)
+{
+    bool override_subgroup_size = false;
+    uint32_t subgroup_size_alignment;
+    uint32_t effective_wg_x;
+
+    if (!((meta->flags & VKD3D_SHADER_META_FLAG_USES_SUBGROUP_OPERATIONS) || meta->cs_wave_size_min))
+        return;
+
+    subgroup_size_alignment = device->d3d12_caps.options1.WaveLaneCountMax;
+    stage_desc->flags |= VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+
+    memset(required_subgroup_size_info, 0, sizeof(*required_subgroup_size_info));
+    required_subgroup_size_info->sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+
+    if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_WAVE64_SIMULATION) ||
+            ((meta->cs_wave_size_min <= 64 || vkd3d_application_has_broken_wave128()) &&
+             device->d3d12_caps.options1.WaveLaneCountMin == 64 &&
+             device->d3d12_caps.options1.WaveLaneCountMax > 64 &&
+             d3d12_device_supports_required_subgroup_size_for_stage(device, VK_SHADER_STAGE_COMPUTE_BIT)))
+    {
+        subgroup_size_alignment = 64;
+        override_subgroup_size = true;
+    }
+    else if (meta->cs_wave_size_preferred &&
+            meta->cs_wave_size_preferred >= device->d3d12_caps.options1.WaveLaneCountMin &&
+            meta->cs_wave_size_preferred <= device->d3d12_caps.options1.WaveLaneCountMax)
+    {
+        subgroup_size_alignment = meta->cs_wave_size_preferred;
+        override_subgroup_size = true;
+    }
+    else if (meta->cs_wave_size_max &&
+            meta->cs_wave_size_max < device->d3d12_caps.options1.WaveLaneCountMin)
+    {
+        assert(meta->flags & VKD3D_SHADER_META_FLAG_ALLOW_WAVE32);
+    }
+    else if (meta->cs_wave_size_min && (
+            meta->cs_wave_size_min > device->d3d12_caps.options1.WaveLaneCountMin ||
+            meta->cs_wave_size_max < device->d3d12_caps.options1.WaveLaneCountMax))
+    {
+        if (device->device_info.properties2.properties.vendorID == VKD3D_VENDOR_ID_INTEL)
+            subgroup_size_alignment = max(meta->cs_wave_size_min, device->d3d12_caps.options1.WaveLaneCountMin);
+        else
+            subgroup_size_alignment = min(meta->cs_wave_size_max, device->d3d12_caps.options1.WaveLaneCountMax);
+        override_subgroup_size = true;
+    }
+    else if (VKD3D_CONFIG_FLAG_IS_SET(FORCE_MINIMUM_SUBGROUP_SIZE) &&
+            d3d12_device_supports_required_subgroup_size_for_stage(device, VK_SHADER_STAGE_COMPUTE_BIT))
+    {
+        subgroup_size_alignment = device->d3d12_caps.options1.WaveLaneCountMin;
+        override_subgroup_size = true;
+    }
+
+    required_subgroup_size_info->requiredSubgroupSize = subgroup_size_alignment;
+
+    effective_wg_x = launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_THREAD ?
+            THREAD_COALESCE_COUNT : meta->cs_workgroup_size[0];
+    if (effective_wg_x && !(effective_wg_x % subgroup_size_alignment))
+        stage_desc->flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+
+    if (override_subgroup_size)
+    {
+        if (device->device_info.vulkan_1_3_properties.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT)
+            vk_prepend_struct(stage_desc, required_subgroup_size_info);
+        stage_desc->flags &= ~VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT;
+    }
+}
+
 static HRESULT d3d12_wg_state_object_compile_pipeline(
         struct d3d12_wg_state_object *object,
         struct d3d12_wg_state_object_data *data,
@@ -3320,6 +3392,8 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
 {
     const struct vkd3d_vk_device_procs *vk_procs = &object->device->vk_procs;
     const struct vkd3d_shader_library_entry_point *entry;
+    const struct d3d12_wg_state_object_module *module;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size_info;
     VkComputePipelineCreateInfo pipeline_info;
     VkPipelineCreateFlags2CreateInfo flags2;
     VkSpecializationInfo spec_info;
@@ -3340,6 +3414,7 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     pipeline_info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 
     entry = &data->entry_points[program->slot_entry[entry_point_index]];
+    module = &object->modules[program->slot_entry[entry_point_index]];
     is_broadcast = entry->node_input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_BROADCASTING;
 
     /* TODO: These can be overridden during compilation. */
@@ -3349,9 +3424,12 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     if (FAILED(hr = d3d12_wg_prepare_spec(program, data, entry_point_index, tmp, &spec_info, &spec_constant_index)))
         return hr;
 
-    pipeline_info.stage.module = object->modules[program->slot_entry[entry_point_index]].vk_module;
-    if (object->modules[program->slot_entry[entry_point_index]].mappings)
-        pipeline_info.stage.pNext = &object->modules[program->slot_entry[entry_point_index]].mappings->mapping_info;
+    pipeline_info.stage.module = module->vk_module;
+    if (module->mappings)
+        pipeline_info.stage.pNext = &module->mappings->mapping_info;
+
+    d3d12_wg_configure_stage_subgroup_size(object->device, &module->meta,
+            entry->node_input->launch_type, &pipeline_info.stage, &required_subgroup_size_info);
 
     memset(&flags2, 0, sizeof(flags2));
     flags2.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO;
@@ -4454,10 +4532,15 @@ static HRESULT d3d12_wg_state_object_convert_entry_point(
     }
 
     if (!d3d12_device_validate_shader_meta_for_stage(object->device, VK_SHADER_STAGE_COMPUTE_BIT, &spirv.meta))
+    {
         hr = E_INVALIDARG;
+    }
     else
+    {
+        module->meta = spirv.meta;
         hr = d3d12_pipeline_state_create_shader_module(object->device, &module->vk_module,
                 &spirv, VK_SHADER_STAGE_COMPUTE_BIT);
+    }
 
     vkd3d_shader_free_shader_code(&spirv);
     return hr;
