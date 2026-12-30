@@ -8547,7 +8547,13 @@ static void workgraph_run_thread_boundary(uint32_t count, enum workgraph_boundar
         ok(slots.wg_divider == 1, "Expected the divider, got %u.\n", slots.wg_divider);
         if (slots.wg_divider != 1)
             goto done;
-        trace("V1 divider confirmed for %u ThreadLaunch records.\n", count);
+        ok(slots.nodes == ARRAY_SIZE(entry_ids) && slots.slots, "Unexpected node or slot count: %u, %u.\n",
+                slots.nodes, slots.slots);
+        if (slots.nodes != ARRAY_SIZE(entry_ids) || !slots.slots)
+            goto done;
+        printf("V1 engine slots records=%u nodes=%u slots=%u subgroup=%u divider=%u\n",
+                count, slots.nodes, slots.slots, slots.subgroup_size, slots.wg_divider);
+        fflush(stdout);
     }
 
     if (!workgraph_get_program(pso, &ident, &wg_reqs, entry_index, entry_ids, ARRAY_SIZE(entry_ids)))
@@ -8592,13 +8598,20 @@ static void workgraph_run_thread_boundary(uint32_t count, enum workgraph_boundar
     }
     else if (mode == WORKGRAPH_BOUNDARY_ENGINE_DIVIDER)
     {
-        memset(&lost, 0, sizeof(lost));
+        memset(&lost, 0xff, sizeof(lost));
         size = sizeof(lost);
         hr = ID3D12StateObject_GetPrivateData(pso, &workgraph_status_guid, &size, &lost);
         ok(hr == S_OK && size == sizeof(lost), "Failed to read lost-record status, hr %#x.\n", (int)hr);
         if (hr == S_OK && size == sizeof(lost))
-            ok(!lost.events && !lost.records, "Lost %"PRIu64" records in %"PRIu64" events.\n",
-                    lost.records, lost.events);
+        {
+            ok(!lost.events && !lost.records && !lost.lower_bound,
+                    "Lost %"PRIu64" records in %"PRIu64" events, lower bound %"PRIu64".\n",
+                    lost.records, lost.events, lost.lower_bound);
+            printf("V1 engine readback records=%u invocations=%u sum=%u events=%"PRIu64
+                    " lost=%"PRIu64" lower_bound=%"PRIu64"\n",
+                    count, values[0], values[1], lost.events, lost.records, lost.lower_bound);
+            fflush(stdout);
+        }
     }
 
 done:

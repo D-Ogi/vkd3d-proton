@@ -55,6 +55,14 @@ executable('d3d12', d3d12_test_src,
   link_with           : [ d3d12_test_utils_lib ])
 
 if vkd3d_platform == 'windows'
+executable('workgraph-engine', ['../libs/ddi/engine_test_workgraph.c', 'd3d12_workgraphs.c'],
+  dependencies        : vkd3d_test_deps,
+  include_directories : vkd3d_private_includes,
+  build_by_default    : false,
+  install             : false,
+  c_args              : vkd3d_test_flags,
+  link_with           : [ d3d12_test_utils_lib ])
+
 executable('ser-values', ['ser-values.c', 'ser-diagnostics.cpp', 'd3d12_raytracing.c'],
   dependencies        : vkd3d_test_deps,
   include_directories : vkd3d_private_includes,
