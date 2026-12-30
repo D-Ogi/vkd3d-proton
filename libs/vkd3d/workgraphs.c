@@ -1632,15 +1632,23 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
                     return hr;
 
                 if (override->pDispatchGrid && override->pMaxDispatchGrid)
+                {
+                    ERR("Both dispatch grid and max dispatch grid overrides on export %s.\n",
+                            debugstr_w(shader_node->Shader));
                     return E_INVALIDARG;
+                }
 
                 if (override->pDispatchGrid)
                 {
-                    bool has_dynamic_grid = entry->node_input->dispatch_grid_components != 0 ||
-                            entry->node_input->dispatch_grid_is_upper_bound;
-                    if (has_dynamic_grid || !d3d12_wg_validate_broadcast_grid(override->pDispatchGrid))
+                    if (entry->node_input->dispatch_grid_is_upper_bound)
                     {
-                        WARN("Invalid pDispatchGrid override [%u, %u, %u] on export %s.\n",
+                        ERR("Fixed dispatch grid override on dynamic-grid export %s.\n",
+                                debugstr_w(shader_node->Shader));
+                        return E_INVALIDARG;
+                    }
+                    if (!d3d12_wg_validate_broadcast_grid(override->pDispatchGrid))
+                    {
+                        ERR("Invalid fixed dispatch grid [%u, %u, %u] on export %s.\n",
                                 override->pDispatchGrid[0], override->pDispatchGrid[1],
                                 override->pDispatchGrid[2], debugstr_w(shader_node->Shader));
                         return E_INVALIDARG;
@@ -1656,11 +1664,15 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
 
                 if (override->pMaxDispatchGrid)
                 {
-                    bool has_dynamic_grid = entry->node_input->dispatch_grid_components != 0 ||
-                            entry->node_input->dispatch_grid_is_upper_bound;
-                    if (!has_dynamic_grid || !d3d12_wg_validate_broadcast_grid(override->pMaxDispatchGrid))
+                    if (!entry->node_input->dispatch_grid_is_upper_bound)
                     {
-                        WARN("Invalid pMaxDispatchGrid override [%u, %u, %u] on export %s.\n",
+                        ERR("Max dispatch grid override on fixed-grid export %s.\n",
+                                debugstr_w(shader_node->Shader));
+                        return E_INVALIDARG;
+                    }
+                    if (!d3d12_wg_validate_broadcast_grid(override->pMaxDispatchGrid))
+                    {
+                        ERR("Invalid max dispatch grid [%u, %u, %u] on export %s.\n",
                                 override->pMaxDispatchGrid[0], override->pMaxDispatchGrid[1],
                                 override->pMaxDispatchGrid[2], debugstr_w(shader_node->Shader));
                         return E_INVALIDARG;
