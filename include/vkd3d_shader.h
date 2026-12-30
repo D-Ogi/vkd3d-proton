@@ -93,6 +93,7 @@ typedef uint64_t vkd3d_shader_hash_t;
 #define VKD3D_SHADER_META_FLAG_GS_INPUT_PATCH (1ull << 33)
 #define VKD3D_SHADER_META_FLAG_USES_RAY_TRACING_POSITION_FETCH (1ull << 34)
 #define VKD3D_SHADER_META_FLAG_HAS_GROUP_SHARED_LIMIT (1ull << 35)
+#define VKD3D_SHADER_META_FLAG_USES_COOPERATIVE_MATRIX_SUB16 (1ull << 36)
 
 typedef uint64_t vkd3d_shader_meta_flags_t;
 

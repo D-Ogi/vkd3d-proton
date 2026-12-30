@@ -11200,7 +11200,8 @@ static void vkd3d_init_shader_extensions(struct d3d12_device *device)
                 VKD3D_SHADER_TARGET_EXTENSION_OPACITY_MICROMAP;
     }
 
-    if (device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix)
+    if (device->device_info.fsr4_wmma_supported &&
+            device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix)
     {
         device->vk_info.shader_extensions[device->vk_info.shader_extension_count++] =
                 VKD3D_SHADER_TARGET_EXTENSION_WMMA_FP8;
@@ -12036,6 +12037,16 @@ bool d3d12_device_validate_shader_meta_for_stage(struct d3d12_device *device,
         if (!device->device_info.cooperative_matrix_features.cooperativeMatrix)
         {
             ERR("Missing sufficient features to expose WMMA.\n");
+            return false;
+        }
+    }
+
+    if (meta->flags & VKD3D_SHADER_META_FLAG_USES_COOPERATIVE_MATRIX_SUB16)
+    {
+        if (!vkd3d_cooperative_matrix_caps_supports_sub16(&device->device_info.cooperative_matrix_caps))
+        {
+            ERR("Shader %016"PRIx64" uses cooperative matrix dimensions not aligned to 16x16, which this device does not support.\n",
+                    meta->hash);
             return false;
         }
     }

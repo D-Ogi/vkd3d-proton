@@ -25,12 +25,10 @@
  * or a board: a GPU that serves the Vulkan capabilities gets the tier, and one that does not gets
  * NOT_SUPPORTED.
  *
- * The feature bits read below are the ones left after the FSR4 / AGS WMMA gate in device.c, which
- * clears every cooperative matrix feature on a part that serves no 8-bit matrix input type. In the
- * shipped build that is every part without native FP8, so such a part answers NOT_SUPPORTED here even
- * when it serves the matrix multiply itself. Reading the pre-gate capability cache instead would claim
- * a tier whose shaders the engine then refuses to compile, so this file reads the post-gate bits on
- * purpose. */
+ * The feature bits read below are the ones left after vkd3d_physical_device_info_apply_wmma_gate() in
+ * device.c, which evaluates the FSR4 / AGS FP8 WMMA gate independently into fsr4_wmma_supported and
+ * leaves VK_KHR_cooperative_matrix intact for parts that support hardware cooperative matrices without
+ * native FP8. */
 
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
@@ -63,6 +61,11 @@ bool d3d12_device_supports_linear_algebra_vulkan_caps(const struct d3d12_device 
     /* The atomic accumulate store, into a buffer and into group shared memory. */
     if (!info->shader_atomic_float_features.shaderBufferFloat32AtomicAdd ||
             !info->shader_atomic_float_features.shaderSharedFloat32AtomicAdd)
+        return false;
+
+    /* Hardware dot-product paths required by Thread Vector-Matrix Tier 1.0 (8-bit integer and FP16). */
+    if (!info->vulkan_1_3_features.shaderIntegerDotProduct ||
+            !info->shader_mixed_float_dot_product_features.shaderMixedFloatDotProductFloat16AccFloat16)
         return false;
 
     /* The multiplies Tier 1 requires, from the wave scope matrix by matrix table of the HLSL Linear
@@ -101,6 +104,9 @@ bool d3d12_device_supports_linear_algebra_vulkan_caps(const struct d3d12_device 
 bool d3d12_device_supports_linear_algebra_emu_caps(const struct d3d12_device *device)
 {
     if (!VKD3D_CONFIG_FLAG_IS_SET(LINEAR_ALGEBRA_EMU))
+        return false;
+
+    if (d3d12_device_supports_linear_algebra_vulkan_caps(device))
         return false;
 
     if (device->d3d12_caps.max_shader_model < D3D_SHADER_MODEL_6_10)
@@ -208,19 +214,29 @@ static D3D12_LINEAR_ALGEBRA_DATATYPE d3d12_linear_algebra_component_to_datatype(
     }
 }
 
-static bool d3d12_linear_algebra_wave_size_to_subgroup(UINT wave_size,
-        enum vkd3d_cooperative_matrix_subgroup *subgroup)
+static bool d3d12_linear_algebra_wave_size_to_subgroups(UINT wave_size,
+        enum vkd3d_cooperative_matrix_subgroup *subgroups, unsigned int *count)
 {
+    if (wave_size == 0u)
+    {
+        subgroups[0] = VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32;
+        subgroups[1] = VKD3D_COOPERATIVE_MATRIX_SUBGROUP_64;
+        *count = 2u;
+        return true;
+    }
     if (wave_size == 32u)
     {
-        *subgroup = VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32;
+        subgroups[0] = VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32;
+        *count = 1u;
         return true;
     }
     if (wave_size == 64u)
     {
-        *subgroup = VKD3D_COOPERATIVE_MATRIX_SUBGROUP_64;
+        subgroups[0] = VKD3D_COOPERATIVE_MATRIX_SUBGROUP_64;
+        *count = 1u;
         return true;
     }
+    *count = 0u;
     return false;
 }
 
@@ -245,63 +261,67 @@ static bool d3d12_linear_algebra_device_supports_bfloat16(const struct d3d12_dev
             device->device_info.shader_bfloat16_features.shaderBFloat16CooperativeMatrix == VK_TRUE;
 }
 
-static bool d3d12_linear_algebra_construction_supported_for_subgroup(const struct d3d12_device *device,
+static uint32_t d3d12_linear_algebra_construction_tile_for_subgroup(const struct d3d12_device *device,
         enum vkd3d_cooperative_matrix_subgroup subgroup, enum vkd3d_cooperative_matrix_component comp,
         D3D12_LINEAR_ALGEBRA_MATRIX_USE use)
 {
     const struct vkd3d_cooperative_matrix_caps *caps = &device->device_info.cooperative_matrix_caps;
     uint8_t required = d3d12_linear_algebra_use_required_mask(use);
-    uint8_t mask;
 
     if (!required || comp == VKD3D_COOPERATIVE_MATRIX_COMPONENT_UNKNOWN || !caps->subgroup[subgroup].queried)
-        return false;
+        return 0u;
     if (comp == VKD3D_COOPERATIVE_MATRIX_COMPONENT_BFLOAT16 &&
             !d3d12_linear_algebra_device_supports_bfloat16(device))
-        return false;
+        return 0u;
     if ((comp == VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3 ||
             comp == VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E5M2) &&
             !device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix)
-        return false;
+        return 0u;
 
-    mask = vkd3d_cooperative_matrix_caps_use_mask(caps, subgroup, comp);
-    return (mask & required) == required;
+    return vkd3d_cooperative_matrix_caps_component_tile_size(caps, subgroup, comp, required);
 }
 
 static bool d3d12_linear_algebra_construction_supported(const struct d3d12_device *device,
         const D3D12_LINEAR_ALGEBRA_MATRIX_CONSTRUCTION_SUPPORT *query)
 {
+    enum vkd3d_cooperative_matrix_subgroup subgroups[2];
     enum vkd3d_cooperative_matrix_component comp;
-    enum vkd3d_cooperative_matrix_subgroup sg;
-    uint32_t dim;
+    unsigned int count, i;
 
     if (!d3d12_device_supports_linear_algebra_vulkan_caps(device))
         return false;
     if (query->Scope != D3D12_LINEAR_ALGEBRA_MATRIX_SCOPE_WAVE || query->ThreadGroupSize != 0)
         return false;
-    if (!d3d12_linear_algebra_wave_size_to_subgroup(query->WaveSize, &sg))
+    if (!query->Shape.M || !query->Shape.N)
+        return false;
+    if (!d3d12_linear_algebra_wave_size_to_subgroups(query->WaveSize, subgroups, &count))
         return false;
 
     comp = d3d12_linear_algebra_datatype_to_component(query->ComponentType);
-    if (!d3d12_linear_algebra_construction_supported_for_subgroup(device, sg, comp, query->Use))
-        return false;
+    for (i = 0; i < count; i++)
+    {
+        uint32_t tile = d3d12_linear_algebra_construction_tile_for_subgroup(device, subgroups[i], comp, query->Use);
 
-    dim = vkd3d_cooperative_matrix_shape_size(vkd3d_cooperative_matrix_component_shape(comp));
-    return query->Shape.M == dim && query->Shape.N == dim;
+        if (tile && (query->Shape.M % tile) == 0 && (query->Shape.N % tile) == 0)
+            return true;
+    }
+
+    return false;
 }
 
-static bool d3d12_linear_algebra_wave_multiply_supported_for_subgroup(const struct d3d12_device *device,
+static uint32_t d3d12_linear_algebra_wave_multiply_tile_for_subgroup(const struct d3d12_device *device,
         enum vkd3d_cooperative_matrix_subgroup subgroup, enum vkd3d_cooperative_matrix_component a,
         enum vkd3d_cooperative_matrix_component b, enum vkd3d_cooperative_matrix_component acc)
 {
     const struct vkd3d_cooperative_matrix_caps *caps = &device->device_info.cooperative_matrix_caps;
 
     if (!caps->subgroup[subgroup].queried)
-        return false;
+        return 0u;
     if ((a == VKD3D_COOPERATIVE_MATRIX_COMPONENT_BFLOAT16 ||
             b == VKD3D_COOPERATIVE_MATRIX_COMPONENT_BFLOAT16 ||
             acc == VKD3D_COOPERATIVE_MATRIX_COMPONENT_BFLOAT16) &&
             !d3d12_linear_algebra_device_supports_bfloat16(device))
-        return false;
+        return 0u;
     if ((a == VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3 ||
             a == VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E5M2 ||
             b == VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3 ||
@@ -309,21 +329,23 @@ static bool d3d12_linear_algebra_wave_multiply_supported_for_subgroup(const stru
             acc == VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E4M3 ||
             acc == VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT8_E5M2) &&
             !device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix)
-        return false;
+        return 0u;
 
-    return vkd3d_cooperative_matrix_caps_performs_multiply(caps, subgroup, a, b, acc);
+    return vkd3d_cooperative_matrix_caps_multiply_tile_size(caps, subgroup, a, b, acc);
 }
 
 static D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAGS d3d12_linear_algebra_wave_multiply_flags(
         const struct d3d12_device *device, const D3D12_LINEAR_ALGEBRA_WAVE_MATRIX_MULTIPLY_SUPPORT *query)
 {
+    enum vkd3d_cooperative_matrix_subgroup subgroups[2];
     enum vkd3d_cooperative_matrix_component a, b, acc;
-    enum vkd3d_cooperative_matrix_subgroup sg;
-    uint32_t dim;
+    unsigned int count, i;
 
     if (!d3d12_device_supports_linear_algebra_vulkan_caps(device))
         return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
-    if (!d3d12_linear_algebra_wave_size_to_subgroup(query->Inputs.WaveSize, &sg))
+    if (!query->Shape.M || !query->Shape.K || !query->Shape.N)
+        return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+    if (!d3d12_linear_algebra_wave_size_to_subgroups(query->Inputs.WaveSize, subgroups, &count))
         return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
 
     a = d3d12_linear_algebra_datatype_to_component(query->Inputs.MatrixAComponentType);
@@ -334,74 +356,33 @@ static D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAGS d3d12_linear_algebra_wa
             acc == VKD3D_COOPERATIVE_MATRIX_COMPONENT_UNKNOWN)
         return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
 
-    dim = vkd3d_cooperative_matrix_shape_size(vkd3d_cooperative_matrix_multiply_shape(a, b, acc));
-    if (query->Shape.M != dim || query->Shape.K != dim || query->Shape.N != dim)
-        return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+    for (i = 0; i < count; i++)
+    {
+        uint32_t tile = d3d12_linear_algebra_wave_multiply_tile_for_subgroup(device, subgroups[i], a, b, acc);
 
-    if (!d3d12_linear_algebra_wave_multiply_supported_for_subgroup(device, sg, a, b, acc))
-        return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+        if (tile && (query->Shape.M % tile) == 0 && (query->Shape.K % tile) == 0 && (query->Shape.N % tile) == 0)
+            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED;
+    }
 
-    return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED |
-            D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_TRANSPOSE;
+    return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
 }
 
-static bool d3d12_linear_algebra_datatype_is_float(D3D12_LINEAR_ALGEBRA_DATATYPE dt)
+static bool d3d12_linear_algebra_datatype_is_fp8(D3D12_LINEAR_ALGEBRA_DATATYPE dt)
 {
-    return dt == D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16 ||
-            dt == D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32 ||
-            dt == D3D12_LINEAR_ALGEBRA_DATATYPE_BFLOAT16 ||
-            dt == D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN ||
+    return dt == D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN ||
             dt == D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E5M2;
 }
 
-static bool d3d12_linear_algebra_datatype_is_int(D3D12_LINEAR_ALGEBRA_DATATYPE dt)
+static bool d3d12_linear_algebra_datatype_is_int8(D3D12_LINEAR_ALGEBRA_DATATYPE dt)
 {
     return dt == D3D12_LINEAR_ALGEBRA_DATATYPE_SINT8 ||
-            dt == D3D12_LINEAR_ALGEBRA_DATATYPE_UINT8 ||
-            dt == D3D12_LINEAR_ALGEBRA_DATATYPE_SINT16 ||
-            dt == D3D12_LINEAR_ALGEBRA_DATATYPE_UINT16 ||
-            dt == D3D12_LINEAR_ALGEBRA_DATATYPE_SINT32 ||
-            dt == D3D12_LINEAR_ALGEBRA_DATATYPE_UINT32;
+            dt == D3D12_LINEAR_ALGEBRA_DATATYPE_UINT8;
 }
 
-static bool d3d12_linear_algebra_thread_matvec_input_supported(const struct d3d12_device *device,
-        D3D12_LINEAR_ALGEBRA_DATATYPE dt)
+static bool d3d12_linear_algebra_datatype_is_f16_or_fp8(D3D12_LINEAR_ALGEBRA_DATATYPE dt)
 {
-    switch (dt)
-    {
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_SINT8:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_UINT8:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_SINT16:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_UINT16:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_SINT32:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_UINT32:
-            return true;
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_BFLOAT16:
-            return d3d12_linear_algebra_device_supports_bfloat16(device);
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E5M2:
-            return device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE;
-        default:
-            return false;
-    }
-}
-
-static bool d3d12_linear_algebra_thread_matvec_result_supported(D3D12_LINEAR_ALGEBRA_DATATYPE dt)
-{
-    switch (dt)
-    {
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_SINT16:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_UINT16:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_SINT32:
-        case D3D12_LINEAR_ALGEBRA_DATATYPE_UINT32:
-            return true;
-        default:
-            return false;
-    }
+    return dt == D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16 ||
+            d3d12_linear_algebra_datatype_is_fp8(dt);
 }
 
 static D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAGS d3d12_linear_algebra_thread_matvec_flags(
@@ -409,39 +390,77 @@ static D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAGS d3d12_linear_algebra_th
         D3D12_LINEAR_ALGEBRA_DATATYPE mat_in, D3D12_LINEAR_ALGEBRA_DATATYPE bias_in,
         D3D12_LINEAR_ALGEBRA_DATATYPE vec_out)
 {
-    D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAGS flags;
-    bool float_family;
-
-    if (!d3d12_linear_algebra_thread_matvec_input_supported(device, vec_in) ||
-            !d3d12_linear_algebra_thread_matvec_input_supported(device, mat_in) ||
-            !d3d12_linear_algebra_thread_matvec_result_supported(vec_out))
-        return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
-
-    if (bias_in != D3D12_LINEAR_ALGEBRA_DATATYPE_NONE && bias_in != vec_out)
-        return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
-
-    float_family = d3d12_linear_algebra_datatype_is_float(vec_out);
-    if (float_family)
-    {
-        if (!d3d12_linear_algebra_datatype_is_float(vec_in) ||
-                !d3d12_linear_algebra_datatype_is_float(mat_in))
-            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
-    }
-    else
-    {
-        if (!d3d12_linear_algebra_datatype_is_int(vec_in) ||
-                !d3d12_linear_algebra_datatype_is_int(mat_in))
-            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
-    }
-
-    flags = D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED |
+    const struct vkd3d_physical_device_info *info = &device->device_info;
+    const bool has_hw_coopmat = d3d12_device_supports_linear_algebra_vulkan_caps(device);
+    const bool has_emu = d3d12_device_supports_linear_algebra_emu_caps(device);
+    const bool has_int_dot = info->vulkan_1_3_features.shaderIntegerDotProduct == VK_TRUE;
+    const bool has_f16_acc_f16 = info->shader_mixed_float_dot_product_features.shaderMixedFloatDotProductFloat16AccFloat16 == VK_TRUE;
+    const bool has_f16_acc_f32 = info->shader_mixed_float_dot_product_features.shaderMixedFloatDotProductFloat16AccFloat32 == VK_TRUE;
+    const bool has_native_fp8 = info->shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE;
+    D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAGS flags =
+            D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED |
             D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_TRANSPOSE;
-    if (!d3d12_device_supports_linear_algebra_vulkan_caps(device))
+
+    if (!has_hw_coopmat && !has_emu)
+        return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+
+    if (vec_out == D3D12_LINEAR_ALGEBRA_DATATYPE_SINT32)
     {
-        flags |= D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_EMULATED_INPUTS |
-                D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_EMULATED_OUTPUTS;
+        if (!d3d12_linear_algebra_datatype_is_int8(vec_in) ||
+                !d3d12_linear_algebra_datatype_is_int8(mat_in))
+            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+        if (bias_in != D3D12_LINEAR_ALGEBRA_DATATYPE_NONE &&
+                bias_in != D3D12_LINEAR_ALGEBRA_DATATYPE_SINT32)
+            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+        if (!has_int_dot && !has_emu)
+            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+        return flags;
     }
-    return flags;
+
+    if (vec_out == D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32)
+    {
+        if (vec_in != D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16 ||
+                mat_in != D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16)
+            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+        if (bias_in != D3D12_LINEAR_ALGEBRA_DATATYPE_NONE &&
+                bias_in != D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT32)
+            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+        if (!has_f16_acc_f32 && !has_emu)
+            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+        return flags;
+    }
+
+    if (vec_out == D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT16)
+    {
+        bool uses_fp8;
+
+        if (!d3d12_linear_algebra_datatype_is_f16_or_fp8(vec_in) ||
+                !d3d12_linear_algebra_datatype_is_f16_or_fp8(mat_in))
+            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+        if (bias_in != D3D12_LINEAR_ALGEBRA_DATATYPE_NONE &&
+                !d3d12_linear_algebra_datatype_is_f16_or_fp8(bias_in))
+            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+
+        uses_fp8 = d3d12_linear_algebra_datatype_is_fp8(vec_in) ||
+                d3d12_linear_algebra_datatype_is_fp8(mat_in) ||
+                d3d12_linear_algebra_datatype_is_fp8(bias_in);
+
+        if (uses_fp8)
+        {
+            if (!has_native_fp8 && !has_f16_acc_f16 && !has_emu)
+                return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+            if (!has_native_fp8 && d3d12_linear_algebra_datatype_is_fp8(mat_in))
+                flags |= D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_EMULATED_INPUTS;
+        }
+        else if (!has_f16_acc_f16 && !has_emu)
+        {
+            return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
+        }
+
+        return flags;
+    }
+
+    return D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_NONE;
 }
 
 static void d3d12_linear_algebra_atomic_accumulate_support(const struct d3d12_device *device,
@@ -656,31 +675,64 @@ HRESULT d3d12_device_check_linear_algebra_operation_enumeration(struct d3d12_dev
                         comp < VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT; comp++)
                 {
                     D3D12_LINEAR_ALGEBRA_DATATYPE dt = d3d12_linear_algebra_component_to_datatype(comp);
-                    uint32_t dim = vkd3d_cooperative_matrix_shape_size(vkd3d_cooperative_matrix_component_shape(comp));
 
                     for (use = D3D12_LINEAR_ALGEBRA_MATRIX_USE_A;
                             use <= D3D12_LINEAR_ALGEBRA_MATRIX_USE_ACCUMULATOR; use++)
                     {
-                        bool s32 = d3d12_linear_algebra_construction_supported_for_subgroup(device,
+                        uint32_t tile32 = d3d12_linear_algebra_construction_tile_for_subgroup(device,
                                 VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32, comp, use);
-                        bool s64 = d3d12_linear_algebra_construction_supported_for_subgroup(device,
+                        uint32_t tile64 = d3d12_linear_algebra_construction_tile_for_subgroup(device,
                                 VKD3D_COOPERATIVE_MATRIX_SUBGROUP_64, comp, use);
 
-                        if (!s32 && !s64)
+                        if (!tile32 && !tile64)
                             continue;
-                        if (out && total < capacity)
+                        if (tile32 && tile64 && tile32 != tile64)
                         {
-                            out[total].ComponentType = dt;
-                            out[total].Use = use;
-                            out[total].Scope = D3D12_LINEAR_ALGEBRA_MATRIX_SCOPE_WAVE;
-                            out[total].MinWaveSize = s32 ? 32u : 64u;
-                            out[total].MaxWaveSize = s64 ? 64u : 32u;
-                            out[total].MinThreadGroupSize = 0;
-                            out[total].MaxThreadGroupSize = 0;
-                            out[total].Shape.M = dim;
-                            out[total].Shape.N = dim;
+                            if (out && total < capacity)
+                            {
+                                out[total].ComponentType = dt;
+                                out[total].Use = use;
+                                out[total].Scope = D3D12_LINEAR_ALGEBRA_MATRIX_SCOPE_WAVE;
+                                out[total].MinWaveSize = 32u;
+                                out[total].MaxWaveSize = 32u;
+                                out[total].MinThreadGroupSize = 0;
+                                out[total].MaxThreadGroupSize = 0;
+                                out[total].Shape.M = tile32;
+                                out[total].Shape.N = tile32;
+                            }
+                            ++total;
+                            if (out && total < capacity)
+                            {
+                                out[total].ComponentType = dt;
+                                out[total].Use = use;
+                                out[total].Scope = D3D12_LINEAR_ALGEBRA_MATRIX_SCOPE_WAVE;
+                                out[total].MinWaveSize = 64u;
+                                out[total].MaxWaveSize = 64u;
+                                out[total].MinThreadGroupSize = 0;
+                                out[total].MaxThreadGroupSize = 0;
+                                out[total].Shape.M = tile64;
+                                out[total].Shape.N = tile64;
+                            }
+                            ++total;
                         }
-                        ++total;
+                        else
+                        {
+                            uint32_t dim = tile32 ? tile32 : tile64;
+
+                            if (out && total < capacity)
+                            {
+                                out[total].ComponentType = dt;
+                                out[total].Use = use;
+                                out[total].Scope = D3D12_LINEAR_ALGEBRA_MATRIX_SCOPE_WAVE;
+                                out[total].MinWaveSize = tile32 ? 32u : 64u;
+                                out[total].MaxWaveSize = tile64 ? 64u : 32u;
+                                out[total].MinThreadGroupSize = 0;
+                                out[total].MaxThreadGroupSize = 0;
+                                out[total].Shape.M = dim;
+                                out[total].Shape.N = dim;
+                            }
+                            ++total;
+                        }
                     }
                 }
             }
@@ -705,31 +757,60 @@ HRESULT d3d12_device_check_linear_algebra_operation_enumeration(struct d3d12_dev
                         for (acc = VKD3D_COOPERATIVE_MATRIX_COMPONENT_FLOAT16;
                                 acc < VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT; acc++)
                         {
-                            bool s32 = d3d12_linear_algebra_wave_multiply_supported_for_subgroup(device,
+                            uint32_t tile32 = d3d12_linear_algebra_wave_multiply_tile_for_subgroup(device,
                                     VKD3D_COOPERATIVE_MATRIX_SUBGROUP_32, a, b, acc);
-                            bool s64 = d3d12_linear_algebra_wave_multiply_supported_for_subgroup(device,
+                            uint32_t tile64 = d3d12_linear_algebra_wave_multiply_tile_for_subgroup(device,
                                     VKD3D_COOPERATIVE_MATRIX_SUBGROUP_64, a, b, acc);
-                            uint32_t dim;
 
-                            if (!s32 && !s64)
+                            if (!tile32 && !tile64)
                                 continue;
-                            dim = vkd3d_cooperative_matrix_shape_size(
-                                    vkd3d_cooperative_matrix_multiply_shape(a, b, acc));
-                            if (out && total < capacity)
+                            if (tile32 && tile64 && tile32 != tile64)
                             {
-                                out[total].MinWaveSize = s32 ? 32u : 64u;
-                                out[total].MaxWaveSize = s64 ? 64u : 32u;
-                                out[total].MatrixAComponentType = d3d12_linear_algebra_component_to_datatype(a);
-                                out[total].MatrixBComponentType = d3d12_linear_algebra_component_to_datatype(b);
-                                out[total].AccumulatorComponentType = d3d12_linear_algebra_component_to_datatype(acc);
-                                out[total].SupportFlags =
-                                        D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED |
-                                        D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_TRANSPOSE;
-                                out[total].Shape.M = dim;
-                                out[total].Shape.K = dim;
-                                out[total].Shape.N = dim;
+                                if (out && total < capacity)
+                                {
+                                    out[total].MinWaveSize = 32u;
+                                    out[total].MaxWaveSize = 32u;
+                                    out[total].MatrixAComponentType = d3d12_linear_algebra_component_to_datatype(a);
+                                    out[total].MatrixBComponentType = d3d12_linear_algebra_component_to_datatype(b);
+                                    out[total].AccumulatorComponentType = d3d12_linear_algebra_component_to_datatype(acc);
+                                    out[total].SupportFlags = D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED;
+                                    out[total].Shape.M = tile32;
+                                    out[total].Shape.K = tile32;
+                                    out[total].Shape.N = tile32;
+                                }
+                                ++total;
+                                if (out && total < capacity)
+                                {
+                                    out[total].MinWaveSize = 64u;
+                                    out[total].MaxWaveSize = 64u;
+                                    out[total].MatrixAComponentType = d3d12_linear_algebra_component_to_datatype(a);
+                                    out[total].MatrixBComponentType = d3d12_linear_algebra_component_to_datatype(b);
+                                    out[total].AccumulatorComponentType = d3d12_linear_algebra_component_to_datatype(acc);
+                                    out[total].SupportFlags = D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED;
+                                    out[total].Shape.M = tile64;
+                                    out[total].Shape.K = tile64;
+                                    out[total].Shape.N = tile64;
+                                }
+                                ++total;
                             }
-                            ++total;
+                            else
+                            {
+                                uint32_t dim = tile32 ? tile32 : tile64;
+
+                                if (out && total < capacity)
+                                {
+                                    out[total].MinWaveSize = tile32 ? 32u : 64u;
+                                    out[total].MaxWaveSize = tile64 ? 64u : 32u;
+                                    out[total].MatrixAComponentType = d3d12_linear_algebra_component_to_datatype(a);
+                                    out[total].MatrixBComponentType = d3d12_linear_algebra_component_to_datatype(b);
+                                    out[total].AccumulatorComponentType = d3d12_linear_algebra_component_to_datatype(acc);
+                                    out[total].SupportFlags = D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAG_SUPPORTED;
+                                    out[total].Shape.M = dim;
+                                    out[total].Shape.K = dim;
+                                    out[total].Shape.N = dim;
+                                }
+                                ++total;
+                            }
                         }
                     }
                 }
@@ -755,17 +836,22 @@ HRESULT d3d12_device_check_linear_algebra_operation_enumeration(struct d3d12_dev
                 {
                     for (ro = 0; ro < ARRAY_SIZE(all_datatypes); ro++)
                     {
-                        const D3D12_LINEAR_ALGEBRA_DATATYPE biases[2] =
+                        const D3D12_LINEAR_ALGEBRA_DATATYPE biases[4] =
                         {
                             D3D12_LINEAR_ALGEBRA_DATATYPE_NONE,
                             all_datatypes[ro],
+                            D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E4M3FN,
+                            D3D12_LINEAR_ALGEBRA_DATATYPE_FLOAT8_E5M2,
                         };
 
                         for (bi = 0; bi < ARRAY_SIZE(biases); bi++)
                         {
-                            D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAGS flags =
-                                    d3d12_linear_algebra_thread_matvec_flags(device, all_datatypes[vi],
-                                            all_datatypes[mi], biases[bi], all_datatypes[ro]);
+                            D3D12_LINEAR_ALGEBRA_MULTIPLICATION_SUPPORT_FLAGS flags;
+
+                            if (bi >= 2 && biases[bi] == all_datatypes[ro])
+                                continue;
+                            flags = d3d12_linear_algebra_thread_matvec_flags(device, all_datatypes[vi],
+                                    all_datatypes[mi], biases[bi], all_datatypes[ro]);
                             if (!flags)
                                 continue;
                             if (out && total < capacity)

@@ -695,17 +695,11 @@ static BOOL STDMETHODCALLTYPE d3d12_device_vkd3d_ext_SupportsAGSExtension(
             return true;
 
         case D3D12_AGS_EXTENSION_WMMA_FP8_NATIVE:
-            return device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE;
+            return device->device_info.fsr4_wmma_supported &&
+                    device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix == VK_TRUE;
 
         case D3D12_AGS_EXTENSION_WMMA_FP8:
-            if (!device->device_info.cooperative_matrix_features.cooperativeMatrix)
-                return false;
-
-#ifndef VKD3D_ENABLE_EXTENDED_EMULATION
-            if (!device->device_info.shader_float8_features.shaderFloat8CooperativeMatrix)
-                return false;
-#endif
-            return true;
+            return device->device_info.fsr4_wmma_supported;
 
         default:
             /* Most of these are trivial if need be, but don't do that work unless needed. */

@@ -6879,9 +6879,10 @@ struct vkd3d_physical_device_info
 
     /* amdgpu-wddm fork: the cooperative matrix property lists, queried once and distilled
      * (vkd3d_cooperative_matrix.h). The FSR4 / AGS WMMA gate and HLSL Linear Algebra both read it,
-     * and neither queries Vulkan again. It holds what the driver reported, so a consumer that also
-     * depends on the gate's verdict must read the feature bits as well. */
+     * and neither queries Vulkan again. fsr4_wmma_supported records the FSR4 / AGS FP8 WMMA verdict
+     * separately so parts without native FP8 keep VK_KHR_cooperative_matrix for Linear Algebra. */
     struct vkd3d_cooperative_matrix_caps cooperative_matrix_caps;
+    bool fsr4_wmma_supported;
 };
 
 /* Everything a device without cooperative matrix must not keep.
@@ -6920,11 +6921,16 @@ static inline void vkd3d_physical_device_info_clear_cooperative_matrix(
     vulkan_info->EXT_shader_float8 = false;
     vulkan_info->NV_cooperative_matrix2 = false;
     vulkan_info->EXT_cooperative_matrix_maintenance1 = false;
+    info->fsr4_wmma_supported = false;
 }
 
-/* The FSR4 / AGS WMMA gate, as the device applies it: a device that misses the minimum keeps no
- * cooperative matrix feature and no cooperative matrix extension, so everything after the gate, HLSL
- * Linear Algebra included, sees a device without cooperative matrix at all.
+/* Evaluates cooperative matrix usability and the FSR4 / AGS FP8 WMMA gate independently.
+ *
+ * When VK_KHR_cooperative_matrix is absent or its property query failed, every dependent cooperative
+ * matrix feature and extension is cleared. Otherwise VK_KHR_cooperative_matrix and maintenance1 stay
+ * enabled for HLSL Linear Algebra even when native FP8 is absent, while info->fsr4_wmma_supported
+ * gates AGS / FSR4 WMMA exposure and EXT_shader_float8 remains strictly gated on
+ * shaderFloat8CooperativeMatrix.
  *
  * Returns whether the device keeps cooperative matrix. */
 static inline bool vkd3d_physical_device_info_apply_wmma_gate(struct vkd3d_physical_device_info *info,
@@ -6932,12 +6938,20 @@ static inline bool vkd3d_physical_device_info_apply_wmma_gate(struct vkd3d_physi
 {
     bool undeclared_8bit_accumulator;
 
-    /* No cooperative matrix was reported at all, which is also what disabling the extension looks like
-     * from here. The dependent bits of the other extensions still have to go. */
-    if (!info->cooperative_matrix_features.cooperativeMatrix)
+    info->fsr4_wmma_supported = false;
+
+    /* No cooperative matrix was reported at all, or the property query failed: clear dependent bits of
+     * the other extensions so vkCreateDevice never requests them without VK_KHR_cooperative_matrix. */
+    if (!info->cooperative_matrix_features.cooperativeMatrix || !info->cooperative_matrix_caps.supported)
     {
         vkd3d_physical_device_info_clear_cooperative_matrix(info, vulkan_info);
         return false;
+    }
+
+    if (!info->shader_float8_features.shaderFloat8CooperativeMatrix)
+    {
+        info->shader_float8_features.shaderFloat8 = VK_FALSE;
+        vulkan_info->EXT_shader_float8 = false;
     }
 
     if (vkd3d_cooperative_matrix_supports_fsr4_minimum(&info->cooperative_matrix_caps,
@@ -6950,12 +6964,14 @@ static inline bool vkd3d_physical_device_info_apply_wmma_gate(struct vkd3d_physi
                  "This is required for FSR4 and happens to work in practice on AMD GPUs.\n");
         }
 
-        return true;
+        info->fsr4_wmma_supported = true;
+    }
+    else
+    {
+        INFO("Device does not meet FSR4 FP8 WMMA minimum; keeping VK_KHR_cooperative_matrix for Linear Algebra.\n");
     }
 
-    WARN("Missing sufficient features to expose WMMA.\n");
-    vkd3d_physical_device_info_clear_cooperative_matrix(info, vulkan_info);
-    return false;
+    return true;
 }
 
 struct d3d12_caps

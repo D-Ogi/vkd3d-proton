@@ -985,6 +985,15 @@ void vkd3d_shader_extract_feature_meta(struct vkd3d_shader_code *code)
         SpvBuiltIn builtin;
     }
     tracked_builtins[4];
+    uint32_t int32_type_ids[8];
+    unsigned int int32_type_count = 0;
+    struct vkd3d_tracked_u32_const
+    {
+        uint32_t id;
+        uint32_t value;
+    }
+    tracked_consts[128];
+    unsigned int tracked_const_count = 0;
 
     while (offset < spirv_words)
     {
@@ -1216,6 +1225,58 @@ void vkd3d_shader_extract_feature_meta(struct vkd3d_shader_code *code)
                     }
                 }
             }
+        }
+        else if (op == SpvOpTypeInt && count == 4)
+        {
+            if (spirv[offset + 2] == 32 && int32_type_count < ARRAY_SIZE(int32_type_ids))
+                int32_type_ids[int32_type_count++] = spirv[offset + 1];
+        }
+        else if ((op == SpvOpConstant || op == SpvOpSpecConstant) && count == 4)
+        {
+            uint32_t type_id = spirv[offset + 1];
+            uint32_t value = spirv[offset + 3];
+
+            /* Track only positive multiples of 16 in [16, 1024] (at most 64 distinct values).
+             * Non-multiple constants can never fill the table and evict valid dimensions, while
+             * any sub-16 or non-multiple dimension stays untracked and fails lookup below. */
+            if (value != 0u && value <= 1024u && (value % 16u) == 0u &&
+                    tracked_const_count < ARRAY_SIZE(tracked_consts))
+            {
+                for (i = 0; i < int32_type_count; i++)
+                {
+                    if (int32_type_ids[i] == type_id)
+                    {
+                        tracked_consts[tracked_const_count].id = spirv[offset + 2];
+                        tracked_consts[tracked_const_count].value = value;
+                        tracked_const_count++;
+                        break;
+                    }
+                }
+            }
+        }
+        else if (op == SpvOpTypeCooperativeMatrixKHR && count == 7)
+        {
+            uint32_t rows_id = spirv[offset + 4];
+            uint32_t cols_id = spirv[offset + 5];
+            uint32_t rows = 0, cols = 0;
+            bool rows_ok = false, cols_ok = false;
+
+            for (i = 0; i < tracked_const_count; i++)
+            {
+                if (tracked_consts[i].id == rows_id)
+                {
+                    rows = tracked_consts[i].value;
+                    rows_ok = true;
+                }
+                if (tracked_consts[i].id == cols_id)
+                {
+                    cols = tracked_consts[i].value;
+                    cols_ok = true;
+                }
+            }
+
+            if (!rows_ok || !cols_ok || !rows || !cols || (rows % 16u) != 0 || (cols % 16u) != 0)
+                meta |= VKD3D_SHADER_META_FLAG_USES_COOPERATIVE_MATRIX_SUB16;
         }
         else if (op == SpvOpFunction)
         {

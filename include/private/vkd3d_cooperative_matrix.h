@@ -159,6 +159,10 @@ struct vkd3d_cooperative_matrix_subgroup_caps
      * ANY scope. The FSR4 gate reads it: a driver may expose an 8-bit type only in a shape the engine
      * does not use, and that still means the type works. */
     uint8_t any_shape_use_mask[VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT];
+    /* Whether any reported subgroup-scope multiply has a dimension smaller than 16. Devices whose
+     * smallest native tile is 16x16x16 leave this false, so sub-16 shaders are rejected before driver
+     * NIR lowering. */
+    bool has_sub16;
 };
 
 struct vkd3d_cooperative_matrix_caps
@@ -250,6 +254,9 @@ static inline void vkd3d_cooperative_matrix_caps_add_entry(struct vkd3d_cooperat
     if (!entry->m || !entry->n || !entry->k)
         return;
 
+    if (entry->m < 16u || entry->n < 16u || entry->k < 16u)
+        bucket->has_sub16 = true;
+
     for (shape = 0; shape < VKD3D_COOPERATIVE_MATRIX_SHAPE_COUNT; shape++)
     {
         uint32_t size = vkd3d_cooperative_matrix_shape_size(shape);
@@ -285,6 +292,119 @@ static inline bool vkd3d_cooperative_matrix_caps_performs_multiply(
             acc_type);
 
     return !!(caps->subgroup[subgroup].mul[shape][a_type][b_type] & (1u << acc_type));
+}
+
+/* Smallest native square tile size (16 or 32) at which the subgroup supports the multiply, or 0 if
+ * unsupported. Prefers 16x16x16 whenever a reported shape divides 16 (including 8-bit types on
+ * hardware with native 16x16x16 tiles), falling back to 32x32x32 only for 8-bit rows that need a
+ * 32-element tile. */
+static inline uint32_t vkd3d_cooperative_matrix_caps_multiply_tile_size(
+        const struct vkd3d_cooperative_matrix_caps *caps, enum vkd3d_cooperative_matrix_subgroup subgroup,
+        enum vkd3d_cooperative_matrix_component a_type, enum vkd3d_cooperative_matrix_component b_type,
+        enum vkd3d_cooperative_matrix_component acc_type)
+{
+    enum vkd3d_cooperative_matrix_shape max_shape = vkd3d_cooperative_matrix_multiply_shape(a_type, b_type,
+            acc_type);
+
+    if (!caps->subgroup[subgroup].queried)
+        return 0u;
+    if (caps->subgroup[subgroup].mul[VKD3D_COOPERATIVE_MATRIX_SHAPE_16][a_type][b_type] & (1u << acc_type))
+        return 16u;
+    if (max_shape == VKD3D_COOPERATIVE_MATRIX_SHAPE_32 &&
+            (caps->subgroup[subgroup].mul[VKD3D_COOPERATIVE_MATRIX_SHAPE_32][a_type][b_type] & (1u << acc_type)))
+        return 32u;
+    return 0u;
+}
+
+static inline bool vkd3d_cooperative_matrix_subgroup_has_component_at_shape(
+        const struct vkd3d_cooperative_matrix_subgroup_caps *bucket,
+        enum vkd3d_cooperative_matrix_shape shape,
+        enum vkd3d_cooperative_matrix_component comp, uint8_t use_mask)
+{
+    unsigned int a, b;
+
+    if (comp == VKD3D_COOPERATIVE_MATRIX_COMPONENT_UNKNOWN || !use_mask)
+        return false;
+
+    if (use_mask & VKD3D_COOPERATIVE_MATRIX_USE_FLAG_A)
+    {
+        bool found = false;
+
+        for (b = 0; b < VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT && !found; b++)
+        {
+            if (bucket->mul[shape][comp][b])
+                found = true;
+        }
+        if (!found)
+            return false;
+    }
+
+    if (use_mask & VKD3D_COOPERATIVE_MATRIX_USE_FLAG_B)
+    {
+        bool found = false;
+
+        for (a = 0; a < VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT && !found; a++)
+        {
+            if (bucket->mul[shape][a][comp])
+                found = true;
+        }
+        if (!found)
+            return false;
+    }
+
+    if (use_mask & (VKD3D_COOPERATIVE_MATRIX_USE_FLAG_C | VKD3D_COOPERATIVE_MATRIX_USE_FLAG_RESULT))
+    {
+        uint32_t acc_bit = 1u << comp;
+        bool found = false;
+
+        for (a = 0; a < VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT && !found; a++)
+        {
+            for (b = 0; b < VKD3D_COOPERATIVE_MATRIX_COMPONENT_COUNT && !found; b++)
+            {
+                if (bucket->mul[shape][a][b] & acc_bit)
+                    found = true;
+            }
+        }
+        if (!found)
+            return false;
+    }
+
+    return true;
+}
+
+/* Smallest native square tile size (16 or 32) at which the subgroup supports constructing a matrix of
+ * this component type and use, or 0 if unsupported. */
+static inline uint32_t vkd3d_cooperative_matrix_caps_component_tile_size(
+        const struct vkd3d_cooperative_matrix_caps *caps, enum vkd3d_cooperative_matrix_subgroup subgroup,
+        enum vkd3d_cooperative_matrix_component comp, uint8_t use_mask)
+{
+    const struct vkd3d_cooperative_matrix_subgroup_caps *bucket = &caps->subgroup[subgroup];
+
+    if (!bucket->queried)
+        return 0u;
+    if (vkd3d_cooperative_matrix_subgroup_has_component_at_shape(bucket,
+            VKD3D_COOPERATIVE_MATRIX_SHAPE_16, comp, use_mask))
+        return 16u;
+    if (vkd3d_cooperative_matrix_component_shape(comp) == VKD3D_COOPERATIVE_MATRIX_SHAPE_32 &&
+            vkd3d_cooperative_matrix_subgroup_has_component_at_shape(bucket,
+                    VKD3D_COOPERATIVE_MATRIX_SHAPE_32, comp, use_mask))
+        return 32u;
+    return 0u;
+}
+
+static inline bool vkd3d_cooperative_matrix_caps_supports_sub16(
+        const struct vkd3d_cooperative_matrix_caps *caps)
+{
+    unsigned int subgroup;
+
+    if (!caps->supported)
+        return false;
+    for (subgroup = 0; subgroup < VKD3D_COOPERATIVE_MATRIX_SUBGROUP_COUNT; subgroup++)
+    {
+        if (caps->subgroup[subgroup].has_sub16)
+            return true;
+    }
+    return false;
 }
 
 static inline uint8_t vkd3d_cooperative_matrix_caps_use_mask(const struct vkd3d_cooperative_matrix_caps *caps,
