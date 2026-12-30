@@ -1179,6 +1179,7 @@ struct vkd3d_shader_node_input_data
     uint32_t dispatch_grid_components;
     uint32_t broadcast_grid[3]; /* For broadcast nodes. */
     uint32_t thread_group_size_spec_id[3];
+    uint32_t max_broadcast_grid_spec_id[3];
     uint32_t recursion_factor; /* [NodeMaxRecursionDepth] */
     uint32_t coalesce_factor;
     const char *node_share_input_id;

@@ -8100,3 +8100,227 @@ out_pso:
     ID3D12StateObject_Release(pso);
     destroy_workgraph_test_context(&context);
 }
+
+void test_workgraph_broadcast_grid_override(void)
+{
+    static const struct
+    {
+        const WCHAR *program_name;
+        const UINT grid[3];
+        bool has_override;
+        uint32_t expected_single;
+        uint32_t expected_double;
+        uint32_t expected_mask;
+    } cases[] =
+    {
+        { u"GridOverrideA", { 7, 1, 1 }, true,  7, 14, 0x7fu },
+        { u"GridOverrideB", { 3, 1, 1 }, true,  3,  6, 0x07u },
+        { u"GridDefault",   { 2, 1, 1 }, false, 2,  4, 0x03u },
+    };
+    static const D3D12_NODE_ID entry_id = { u"Launch", 0 };
+    D3D12_BROADCASTING_LAUNCH_OVERRIDES overrides[ARRAY_SIZE(cases)];
+    D3D12_WORK_GRAPH_DESC wg_descs[ARRAY_SIZE(cases)];
+    D3D12_NODE explicit_nodes[ARRAY_SIZE(cases)];
+    D3D12_STATE_SUBOBJECT subobjects[2 + ARRAY_SIZE(cases)];
+    D3D12_GLOBAL_ROOT_SIGNATURE grs_desc;
+    D3D12_DXIL_LIBRARY_DESC dxil_desc;
+    D3D12_STATE_OBJECT_DESC pso_desc;
+    ID3D12StateObjectProperties1 *props1 = NULL;
+    ID3D12WorkGraphProperties *wg_props = NULL;
+    struct test_context_workgraph context;
+    ID3D12StateObject *pso = NULL;
+    ID3D12Resource *output = NULL;
+    unsigned int i, rec_case;
+    HRESULT hr;
+
+#include "shaders/workgraph/headers/broadcast_grid_override.h"
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    memset(overrides, 0, sizeof(overrides));
+    memset(wg_descs, 0, sizeof(wg_descs));
+    memset(explicit_nodes, 0, sizeof(explicit_nodes));
+    memset(subobjects, 0, sizeof(subobjects));
+    memset(&dxil_desc, 0, sizeof(dxil_desc));
+    memset(&pso_desc, 0, sizeof(pso_desc));
+
+    dxil_desc.DXILLibrary = broadcast_grid_override_dxil;
+    grs_desc.pGlobalRootSignature = context.default_root_uav_rs;
+
+    subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+    subobjects[0].pDesc = &dxil_desc;
+    subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+    subobjects[1].pDesc = &grs_desc;
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++)
+    {
+        wg_descs[i].ProgramName = cases[i].program_name;
+        wg_descs[i].Flags = D3D12_WORK_GRAPH_FLAG_NONE;
+        wg_descs[i].NumEntrypoints = 1;
+        wg_descs[i].pEntrypoints = &entry_id;
+        if (cases[i].has_override)
+        {
+            overrides[i].pDispatchGrid = cases[i].grid;
+            explicit_nodes[i].NodeType = D3D12_NODE_TYPE_SHADER;
+            explicit_nodes[i].Shader.Shader = u"Launch";
+            explicit_nodes[i].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+            explicit_nodes[i].Shader.pBroadcastingLaunchOverrides = &overrides[i];
+            wg_descs[i].NumExplicitlyDefinedNodes = 1;
+            wg_descs[i].pExplicitlyDefinedNodes = &explicit_nodes[i];
+        }
+        subobjects[2 + i].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+        subobjects[2 + i].pDesc = &wg_descs[i];
+    }
+
+    pso_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+    pso_desc.NumSubobjects = ARRAY_SIZE(subobjects);
+    pso_desc.pSubobjects = subobjects;
+
+    hr = ID3D12Device5_CreateStateObject(context.device, &pso_desc, &IID_ID3D12StateObject, (void **)&pso);
+    ok(hr == S_OK && pso, "Failed to create multi-program state object, hr %#x.\n", (int)hr);
+    if (FAILED(hr) || !pso)
+        goto done;
+
+    hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12StateObjectProperties1, (void **)&props1);
+    ok(hr == S_OK, "Failed to query ID3D12StateObjectProperties1, hr %#x.\n", (int)hr);
+    hr = ID3D12StateObject_QueryInterface(pso, &IID_ID3D12WorkGraphProperties, (void **)&wg_props);
+    ok(hr == S_OK, "Failed to query ID3D12WorkGraphProperties, hr %#x.\n", (int)hr);
+    if (!props1 || !wg_props)
+        goto done;
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++)
+    {
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        ID3D12Resource *backing;
+        UINT wg_index, entry_index;
+
+        ident = ID3D12StateObjectProperties1_GetProgramIdentifier(props1, cases[i].program_name);
+        wg_index = ID3D12WorkGraphProperties_GetWorkGraphIndex(wg_props, cases[i].program_name);
+        ID3D12WorkGraphProperties_GetWorkGraphMemoryRequirements(wg_props, wg_index, &wg_reqs);
+        entry_index = ID3D12WorkGraphProperties_GetEntrypointIndex(wg_props, wg_index, entry_id);
+        ok(entry_index != UINT_MAX, "Program %u missing Launch entry point.\n", i);
+        backing = workgraph_create_backing_memory(&context, &wg_reqs);
+
+        for (rec_case = 0; rec_case < 2; rec_case++)
+        {
+            D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+            uint32_t values[4] = { 0, 0, 0, 0 };
+            uint32_t expected_count = rec_case == 0 ? cases[i].expected_single : cases[i].expected_double;
+
+            output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+            memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+            dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+            dispatch_desc.NodeCPUInput.EntrypointIndex = entry_index;
+            dispatch_desc.NodeCPUInput.NumRecords = rec_case == 0 ? 1 : 2;
+
+            workgraph_record_dispatch(&context, context.context.list, &ident, backing, wg_reqs.MinSizeInBytes,
+                    output, &dispatch_desc);
+            workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+            ID3D12Resource_Release(output);
+            output = NULL;
+
+            ok(values[0] == expected_count && values[1] == cases[i].expected_mask,
+                    "Program %u (records=%u): got count=%u mask=%#x, expected count=%u mask=%#x.\n",
+                    i, dispatch_desc.NodeCPUInput.NumRecords, values[0], values[1],
+                    expected_count, cases[i].expected_mask);
+        }
+
+        if (backing)
+            ID3D12Resource_Release(backing);
+    }
+
+    /* Validate static vs dynamic grid override compatibility and 64-bit bounds. */
+    {
+        static const struct
+        {
+            const char *label;
+            const WCHAR *shader_name;
+            bool set_dispatch_grid;
+            bool set_max_grid;
+            UINT grid[3];
+            HRESULT expected_hr;
+        } validation_cases[] =
+        {
+            { "max_grid_on_static",     u"Launch",    false, true,  { 4, 1, 1 },         E_INVALIDARG },
+            { "dispatch_grid_on_dyn",   u"LaunchDyn", true,  false, { 4, 1, 1 },         E_INVALIDARG },
+            { "axis_over_65535",        u"Launch",    true,  false, { 65536, 1, 1 },     E_INVALIDARG },
+            { "product_over_24bit",     u"Launch",    true,  false, { 4096, 4096, 1 },   E_INVALIDARG },
+            { "zero_axis",              u"Launch",    true,  false, { 0, 1, 1 },         E_INVALIDARG },
+            { "dyn_product_over_24bit", u"LaunchDyn", false, true,  { 4096, 4096, 1 },   E_INVALIDARG },
+            { "both_grid_overrides",    u"Launch",    true,  true,  { 4, 1, 1 },         E_INVALIDARG },
+            { "valid_max_grid_on_dyn",  u"LaunchDyn", false, true,  { 4, 1, 1 },         S_OK },
+        };
+
+        for (i = 0; i < ARRAY_SIZE(validation_cases); i++)
+        {
+            D3D12_BROADCASTING_LAUNCH_OVERRIDES val_override;
+            D3D12_STATE_SUBOBJECT val_subobjects[3];
+            D3D12_WORK_GRAPH_DESC val_wg;
+            D3D12_STATE_OBJECT_DESC val_desc;
+            D3D12_NODE_ID val_entry;
+            D3D12_NODE val_node;
+            ID3D12StateObject *val_pso = NULL;
+            BOOL is_entry_true = TRUE;
+
+            memset(&val_override, 0, sizeof(val_override));
+            memset(&val_subobjects, 0, sizeof(val_subobjects));
+            memset(&val_wg, 0, sizeof(val_wg));
+            memset(&val_desc, 0, sizeof(val_desc));
+            memset(&val_node, 0, sizeof(val_node));
+
+            if (validation_cases[i].set_dispatch_grid)
+                val_override.pDispatchGrid = validation_cases[i].grid;
+            if (validation_cases[i].set_max_grid)
+                val_override.pMaxDispatchGrid = validation_cases[i].grid;
+            val_override.pProgramEntry = &is_entry_true;
+
+            val_node.NodeType = D3D12_NODE_TYPE_SHADER;
+            val_node.Shader.Shader = validation_cases[i].shader_name;
+            val_node.Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH;
+            val_node.Shader.pBroadcastingLaunchOverrides = &val_override;
+
+            val_entry.Name = validation_cases[i].shader_name;
+            val_entry.ArrayIndex = 0;
+
+            val_wg.ProgramName = u"GridValidation";
+            val_wg.Flags = D3D12_WORK_GRAPH_FLAG_NONE;
+            val_wg.NumEntrypoints = 1;
+            val_wg.pEntrypoints = &val_entry;
+            val_wg.NumExplicitlyDefinedNodes = 1;
+            val_wg.pExplicitlyDefinedNodes = &val_node;
+
+            val_subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
+            val_subobjects[0].pDesc = &dxil_desc;
+            val_subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
+            val_subobjects[1].pDesc = &grs_desc;
+            val_subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH;
+            val_subobjects[2].pDesc = &val_wg;
+
+            val_desc.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
+            val_desc.NumSubobjects = ARRAY_SIZE(val_subobjects);
+            val_desc.pSubobjects = val_subobjects;
+
+            hr = ID3D12Device5_CreateStateObject(context.device, &val_desc,
+                    &IID_ID3D12StateObject, (void **)&val_pso);
+            ok(hr == validation_cases[i].expected_hr,
+                    "Validation case %s: got hr %#x, expected %#x.\n",
+                    validation_cases[i].label, (int)hr, (int)validation_cases[i].expected_hr);
+            if (val_pso)
+                ID3D12StateObject_Release(val_pso);
+        }
+    }
+
+done:
+    if (output)
+        ID3D12Resource_Release(output);
+    if (wg_props)
+        ID3D12WorkGraphProperties_Release(wg_props);
+    if (props1)
+        ID3D12StateObjectProperties1_Release(props1);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}

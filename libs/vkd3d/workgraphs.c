@@ -481,9 +481,16 @@ struct d3d12_wg_output_range
     bool sparse, missing_tail, shared_budget, overridden;
 };
 
+struct d3d12_wg_node_broadcast
+{
+    uint32_t grid[3];
+    bool is_upper_bound;
+};
+
 struct d3d12_wg_node_link
 {
     struct d3d12_wg_output_range *outputs;
+    uint32_t local_root_arguments_table_index;
     bool is_entry;
 };
 
@@ -614,6 +621,7 @@ struct d3d12_wg_state_object_program
     unsigned int *node_order;
     unsigned int node_order_count;
     bool *node_in_graph;
+    struct d3d12_wg_node_broadcast *node_broadcast;
     struct d3d12_wg_node_link *links;
     bool needs_presence_table;
     VkDeviceAddress presence_va;
@@ -707,6 +715,7 @@ static void d3d12_wg_state_object_free_programs(
         vkd3d_free(programs[i].recursion_slot_base);
         vkd3d_free(programs[i].node_order);
         vkd3d_free(programs[i].node_in_graph);
+        vkd3d_free(programs[i].node_broadcast);
         d3d12_wg_free_links(&programs[i]);
     }
     vkd3d_free(programs);
@@ -1080,14 +1089,20 @@ static HRESULT d3d12_wg_init_links(const struct d3d12_wg_state_object_data *data
 
     if (!(program->links = vkd3d_calloc(max(program->num_nodes, 1u), sizeof(*program->links))))
         return E_OUTOFMEMORY;
+    if (!(program->node_broadcast = vkd3d_calloc(max(program->num_nodes, 1u), sizeof(*program->node_broadcast))))
+        return E_OUTOFMEMORY;
 
     for (i = 0; i < program->num_nodes; i++)
     {
         entry = &data->entry_points[i];
         if (!entry->node_input)
             continue;
+        memcpy(program->node_broadcast[i].grid, entry->node_input->broadcast_grid,
+                sizeof(program->node_broadcast[i].grid));
+        program->node_broadcast[i].is_upper_bound = entry->node_input->dispatch_grid_is_upper_bound;
         link = &program->links[i];
         link->is_entry = entry->node_input->is_program_entry;
+        link->local_root_arguments_table_index = entry->node_input->local_root_arguments_table_index;
         if (!entry->node_outputs_count)
             continue;
         if (!(link->outputs = vkd3d_calloc(entry->node_outputs_count, sizeof(*link->outputs))))
@@ -1504,6 +1519,15 @@ static HRESULT d3d12_wg_apply_output_overrides(const struct d3d12_wg_state_objec
     return S_OK;
 }
 
+static bool d3d12_wg_validate_broadcast_grid(const UINT grid[3])
+{
+    if (!grid[0] || !grid[1] || !grid[2])
+        return false;
+    if (grid[0] > UINT16_MAX || grid[1] > UINT16_MAX || grid[2] > UINT16_MAX)
+        return false;
+    return (uint64_t)grid[0] * grid[1] * grid[2] <= 0xffffffull;
+}
+
 static HRESULT d3d12_wg_state_object_apply_node_overrides(
         struct d3d12_wg_state_object_data *data,
         struct d3d12_wg_state_object_program *program)
@@ -1550,6 +1574,7 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
             case D3D12_NODE_OVERRIDES_TYPE_BROADCASTING_LAUNCH:
             {
                 const D3D12_BROADCASTING_LAUNCH_OVERRIDES *override = shader_node->pBroadcastingLaunchOverrides;
+                struct d3d12_wg_node_broadcast *broadcast = &program->node_broadcast[entry - data->entry_points];
                 if (FAILED(hr = d3d12_wg_apply_output_overrides(data, entry, link,
                         override->NumOutputOverrides, override->pOutputOverrides)))
                     return hr;
@@ -1569,26 +1594,47 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
                         FIXME("NameView overrides not supported yet.\n");
                 }
 
+                if (override->pDispatchGrid && override->pMaxDispatchGrid)
+                    return E_INVALIDARG;
+
                 if (override->pDispatchGrid)
                 {
-                    memcpy(entry->node_input->broadcast_grid, override->pDispatchGrid, sizeof(UINT) * 3);
-                    entry->node_input->dispatch_grid_is_upper_bound = false;
+                    bool has_dynamic_grid = entry->node_input->dispatch_grid_components != 0 ||
+                            entry->node_input->dispatch_grid_is_upper_bound;
+                    if (has_dynamic_grid || !d3d12_wg_validate_broadcast_grid(override->pDispatchGrid))
+                    {
+                        WARN("Invalid pDispatchGrid override [%u, %u, %u] on export %s.\n",
+                                override->pDispatchGrid[0], override->pDispatchGrid[1],
+                                override->pDispatchGrid[2], debugstr_w(shader_node->Shader));
+                        return E_INVALIDARG;
+                    }
+                    memcpy(broadcast->grid, override->pDispatchGrid, sizeof(UINT) * 3);
+                    broadcast->is_upper_bound = false;
                     TRACE("Overriding export %s dispatch grid [%u, %u, %u]\n",
                             debugstr_w(shader_node->Shader),
-                            entry->node_input->broadcast_grid[0],
-                            entry->node_input->broadcast_grid[1],
-                            entry->node_input->broadcast_grid[2]);
+                            broadcast->grid[0],
+                            broadcast->grid[1],
+                            broadcast->grid[2]);
                 }
 
                 if (override->pMaxDispatchGrid)
                 {
-                    memcpy(entry->node_input->broadcast_grid, override->pMaxDispatchGrid, sizeof(UINT) * 3);
-                    entry->node_input->dispatch_grid_is_upper_bound = true;
+                    bool has_dynamic_grid = entry->node_input->dispatch_grid_components != 0 ||
+                            entry->node_input->dispatch_grid_is_upper_bound;
+                    if (!has_dynamic_grid || !d3d12_wg_validate_broadcast_grid(override->pMaxDispatchGrid))
+                    {
+                        WARN("Invalid pMaxDispatchGrid override [%u, %u, %u] on export %s.\n",
+                                override->pMaxDispatchGrid[0], override->pMaxDispatchGrid[1],
+                                override->pMaxDispatchGrid[2], debugstr_w(shader_node->Shader));
+                        return E_INVALIDARG;
+                    }
+                    memcpy(broadcast->grid, override->pMaxDispatchGrid, sizeof(UINT) * 3);
+                    broadcast->is_upper_bound = true;
                     TRACE("Overriding export %s max dispatch grid [%u, %u, %u]\n",
                             debugstr_w(shader_node->Shader),
-                            entry->node_input->broadcast_grid[0],
-                            entry->node_input->broadcast_grid[1],
-                            entry->node_input->broadcast_grid[2]);
+                            broadcast->grid[0],
+                            broadcast->grid[1],
+                            broadcast->grid[2]);
                 }
 
                 if (override->pProgramEntry)
@@ -1600,9 +1646,9 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
 
                 if (override->pLocalRootArgumentsTableIndex)
                 {
-                    entry->node_input->local_root_arguments_table_index = *override->pLocalRootArgumentsTableIndex;
+                    link->local_root_arguments_table_index = *override->pLocalRootArgumentsTableIndex;
                     TRACE("Overriding export %s LocalRootArgumentsTableIndex %u\n",
-                            debugstr_w(shader_node->Shader), entry->node_input->local_root_arguments_table_index);
+                            debugstr_w(shader_node->Shader), link->local_root_arguments_table_index);
                 }
 
                 break;
@@ -1643,9 +1689,9 @@ static HRESULT d3d12_wg_state_object_apply_node_overrides(
 
                 if (override->pLocalRootArgumentsTableIndex)
                 {
-                    entry->node_input->local_root_arguments_table_index = *override->pLocalRootArgumentsTableIndex;
+                    link->local_root_arguments_table_index = *override->pLocalRootArgumentsTableIndex;
                     TRACE("Overriding export %s LocalRootArgumentsTableIndex %u\n",
-                            debugstr_w(shader_node->Shader), entry->node_input->local_root_arguments_table_index);
+                            debugstr_w(shader_node->Shader), link->local_root_arguments_table_index);
                 }
 
                 break;
@@ -2065,7 +2111,7 @@ static HRESULT d3d12_wg_state_object_assign_local_root_table_indices(
 
     for (i = 0; i < count; i++)
         if (in_program[i] && data->entry_points[i].node_input)
-            indices[i] = data->entry_points[i].node_input->local_root_arguments_table_index;
+            indices[i] = program->links[i].local_root_arguments_table_index;
 
     /* The runtime assigned the indices of a graph of the DDI: a node without one has no local root signature. */
     if (program->flags & VKD3D_WORK_GRAPH_FLAG_DDI_ORDER_AMDGPU_WDDM)
@@ -3200,7 +3246,7 @@ static HRESULT d3d12_wg_prepare_spec(struct d3d12_wg_state_object_program *progr
     uint32_t i, index;
     HRESULT hr;
 
-    if (entry->node_outputs_count > (UINT32_MAX / sizeof(uint32_t) - WG_SPEC_COUNT_BROADCAST - 1) / 3)
+    if (entry->node_outputs_count > (UINT32_MAX / sizeof(uint32_t) - WG_SPEC_COUNT_BROADCAST - 4) / 3)
         return E_INVALIDARG;
     tmp->spec_data_count = 2 * entry->node_outputs_count;
     for (i = 0; i < entry->node_outputs_count; i++)
@@ -3209,6 +3255,15 @@ static HRESULT d3d12_wg_prepare_spec(struct d3d12_wg_state_object_program *progr
     /* Workgroup size is also a spec constant. */
     if (entry->node_input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_THREAD)
         tmp->spec_data_count += 1;
+
+    if (is_broadcast)
+    {
+        for (i = 0; i < 3; i++)
+        {
+            if (input->max_broadcast_grid_spec_id[i] != UINT32_MAX)
+                tmp->spec_data_count += 1;
+        }
+    }
 
     tmp->spec_data_count += is_broadcast ? WG_SPEC_COUNT_BROADCAST : WG_SPEC_COUNT_NON_BROADCAST;
 
@@ -3223,6 +3278,15 @@ static HRESULT d3d12_wg_prepare_spec(struct d3d12_wg_state_object_program *progr
         return hr;
     if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_THREAD)
         d3d12_wg_set_spec(tmp, &index, input->thread_group_size_spec_id[0], THREAD_COALESCE_COUNT);
+    if (is_broadcast)
+    {
+        const struct d3d12_wg_node_broadcast *broadcast = &program->node_broadcast[program->slot_entry[slot]];
+        for (i = 0; i < 3; i++)
+        {
+            if (input->max_broadcast_grid_spec_id[i] != UINT32_MAX)
+                d3d12_wg_set_spec(tmp, &index, input->max_broadcast_grid_spec_id[i], broadcast->grid[i]);
+        }
+    }
 
     /* Each pipeline variant changes only the trailing mode values. */
     *mode_offset = index;
@@ -3315,7 +3379,7 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     if (is_broadcast)
     {
         tmp->spec_data[spec_constant_index +
-                WG_SPEC_IS_GRID_IS_UPPER_BOUND] = entry->node_input->dispatch_grid_is_upper_bound;
+                WG_SPEC_IS_GRID_IS_UPPER_BOUND] = program->node_broadcast[program->slot_entry[entry_point_index]].is_upper_bound;
         tmp->spec_data[spec_constant_index + WG_SPEC_IS_STATIC_BROADCAST] = 0;
     }
 
@@ -3335,7 +3399,7 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     if (is_broadcast)
     {
         tmp->spec_data[spec_constant_index +
-                WG_SPEC_IS_GRID_IS_UPPER_BOUND] = entry->node_input->dispatch_grid_is_upper_bound;
+                WG_SPEC_IS_GRID_IS_UPPER_BOUND] = program->node_broadcast[program->slot_entry[entry_point_index]].is_upper_bound;
         tmp->spec_data[spec_constant_index + WG_SPEC_IS_STATIC_BROADCAST] = 0;
     }
 
@@ -3355,7 +3419,7 @@ static HRESULT d3d12_wg_state_object_compile_pipeline(
     if (is_broadcast)
     {
         tmp->spec_data[spec_constant_index +
-                WG_SPEC_IS_GRID_IS_UPPER_BOUND] = entry->node_input->dispatch_grid_is_upper_bound;
+                WG_SPEC_IS_GRID_IS_UPPER_BOUND] = program->node_broadcast[program->slot_entry[entry_point_index]].is_upper_bound;
         tmp->spec_data[spec_constant_index + WG_SPEC_IS_STATIC_BROADCAST] = 0;
     }
 
@@ -3392,7 +3456,7 @@ static bool d3d12_wg_state_object_program_can_compact_broadcast_nodes(
         {
             node_index = program->levels[level].shared_nodes[i].node_payload_index;
             node_input = data->entry_points[program->slot_entry[node_index]].node_input;
-            if (node_input && node_input->dispatch_grid_is_upper_bound)
+            if (node_input && program->node_broadcast[program->slot_entry[node_index]].is_upper_bound)
                 return false;
         }
 
@@ -3400,7 +3464,7 @@ static bool d3d12_wg_state_object_program_can_compact_broadcast_nodes(
         {
             node_index = program->levels[level].nodes[i];
             node_input = data->entry_points[program->slot_entry[node_index]].node_input;
-            if (node_input && node_input->dispatch_grid_is_upper_bound)
+            if (node_input && program->node_broadcast[program->slot_entry[node_index]].is_upper_bound)
                 can_compact = true;
         }
     }
@@ -3546,11 +3610,12 @@ static bool d3d12_wg_state_object_program_record_demand(const struct d3d12_wg_st
         items = 1;
         if (input && input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_BROADCASTING)
         {
-            for (j = 0; j < ARRAY_SIZE(input->broadcast_grid); j++)
+            const struct d3d12_wg_node_broadcast *broadcast = &program->node_broadcast[program->slot_entry[reader]];
+            for (j = 0; j < ARRAY_SIZE(broadcast->grid); j++)
             {
-                if (input->broadcast_grid[j] && items > UINT64_MAX / input->broadcast_grid[j])
+                if (broadcast->grid[j] && items > UINT64_MAX / broadcast->grid[j])
                     return false;
-                items *= input->broadcast_grid[j];
+                items *= broadcast->grid[j];
             }
         }
         for (c = 0; c < D3D12_WG_POOL_COMPONENT_COUNT; c++)
@@ -4075,6 +4140,7 @@ static HRESULT d3d12_wg_state_object_compile_program(
     for (i = 0; i < program->num_pipelines; i++)
     {
         const struct vkd3d_shader_node_input_data *node_input = data->entry_points[program->slot_entry[i]].node_input;
+        const struct d3d12_wg_node_broadcast *broadcast = &program->node_broadcast[program->slot_entry[i]];
         struct d3d12_wg_payload_expander_meta *meta;
         uint32_t node_index;
 
@@ -4085,10 +4151,10 @@ static HRESULT d3d12_wg_state_object_compile_program(
         {
             case VKD3D_SHADER_NODE_LAUNCH_TYPE_BROADCASTING:
             {
-                uint32_t max_amplification = node_input->broadcast_grid[0] * node_input->broadcast_grid[1] * node_input->broadcast_grid[2];
+                uint32_t max_amplification = broadcast->grid[0] * broadcast->grid[1] * broadcast->grid[2];
                 max_amplification = min(max_amplification, MAX_AMPLIFICATION_RATE);
                 /* Mark high bit to make sure we're not compacting. */
-                if (!node_input->dispatch_grid_is_upper_bound)
+                if (!broadcast->is_upper_bound)
                     max_amplification |= 1u << 30;
                 program->coalesce_dividers_or_amp[i] = -(int)max_amplification;
                 break;
@@ -4109,27 +4175,27 @@ static HRESULT d3d12_wg_state_object_compile_program(
         meta = &program->payload_expander_meta[i];
         meta->payload_stride = node_input->payload_stride;
 
-        if (node_input->dispatch_grid_is_upper_bound)
+        if (broadcast->is_upper_bound)
         {
             meta->grid_offset_or_count = (int)node_input->dispatch_grid_offset;
         }
         else
         {
-            uint32_t total_wgs = node_input->broadcast_grid[0] *
-                    node_input->broadcast_grid[1] *
-                    node_input->broadcast_grid[2];
+            uint32_t total_wgs = broadcast->grid[0] *
+                    broadcast->grid[1] *
+                    broadcast->grid[2];
             meta->grid_offset_or_count = -(int)total_wgs;
         }
 
         if (node_input->node_track_rw_input_sharing ||
-                (node_input->dispatch_grid_is_upper_bound && program->compact_broadcast_nodes_with_max_grid))
+                (broadcast->is_upper_bound && program->compact_broadcast_nodes_with_max_grid))
         {
             meta->group_components_u32 = node_input->dispatch_grid_type_bits == 32;
             meta->group_components = node_input->dispatch_grid_components;
         }
 
         meta->rw_group_tracking = node_input->node_track_rw_input_sharing;
-        meta->group_compact_broadcast = node_input->dispatch_grid_is_upper_bound &&
+        meta->group_compact_broadcast = broadcast->is_upper_bound &&
                 program->compact_broadcast_nodes_with_max_grid;
 
         if (i < program->num_nodes && node_input->node_share_input_id && *node_input->node_share_input_id != '\0')
@@ -4475,8 +4541,8 @@ static HRESULT d3d12_wg_state_object_compile_programs(
     {
         struct d3d12_wg_state_object_program *program = &object->programs[i];
 
-        /* Output links and entry status are program-local. Broadcast grid and
-         * local root overrides are still stored on the shared entry point. */
+        /* Output links, entry status, and broadcast grid overrides are program-local.
+         * Local root overrides are still stored on the shared entry point. */
         if (FAILED(hr = d3d12_wg_state_object_program_init_slots(program, data)))
             return hr;
         if (FAILED(hr = d3d12_wg_init_links(data, program)))
@@ -4880,10 +4946,11 @@ static bool d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
     {
         /* Common case for entry nodes that just kick off a large amount of work over a grid using a single record.
          * TODO: Can also unroll (few) multiple records if we run into that case in the wild. */
+        const struct d3d12_wg_node_broadcast *broadcast = &program->node_broadcast[program->slot_entry[node_index]];
         uint32_t num_wgx[3];
         uint32_t i;
 
-        if (node_input->dispatch_grid_is_upper_bound && node_input->dispatch_grid_components != 0)
+        if (broadcast->is_upper_bound && node_input->dispatch_grid_components != 0)
         {
             const uint8_t *records = desc->pRecords;
             for (i = 0; i < 3; i++)
@@ -4908,7 +4975,7 @@ static bool d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
         else
         {
             for (i = 0; i < 3; i++)
-                num_wgx[i] = node_input->broadcast_grid[i];
+                num_wgx[i] = broadcast->grid[i];
         }
 
         if (list->device->vk_info.EXT_debug_utils)
@@ -4922,15 +4989,16 @@ static bool d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
     }
     else if (node_input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_BROADCASTING)
     {
-        uint32_t num_x = node_input->broadcast_grid[0];
-        uint32_t num_y = node_input->broadcast_grid[1];
-        uint32_t num_z = node_input->broadcast_grid[2];
+        const struct d3d12_wg_node_broadcast *broadcast = &program->node_broadcast[program->slot_entry[node_index]];
+        uint32_t num_x = broadcast->grid[0];
+        uint32_t num_y = broadcast->grid[1];
+        uint32_t num_z = broadcast->grid[2];
 
         uint32_t amplification;
         uint32_t i, j;
 
         /* CPU entry nodes are likely to have a very large MaxDispatchGrid since it functions like a vkCmdDispatch(). Resolve it here. */
-        if (node_input->dispatch_grid_is_upper_bound && node_input->dispatch_grid_components != 0)
+        if (broadcast->is_upper_bound && node_input->dispatch_grid_components != 0)
         {
             const uint8_t *records = desc->pRecords;
             uint32_t max_dispatch[3] = { 1, 1, 1 };
@@ -5505,7 +5573,8 @@ static void d3d12_wg_fill_indirect_tables(const struct d3d12_wg_state_object *wg
             coalesce_divider_or_amp = 1;
         else if (input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_BROADCASTING)
         {
-            max_amplification = input->broadcast_grid[0] * input->broadcast_grid[1] * input->broadcast_grid[2];
+            const struct d3d12_wg_node_broadcast *broadcast = &program->node_broadcast[program->slot_entry[i]];
+            max_amplification = broadcast->grid[0] * broadcast->grid[1] * broadcast->grid[2];
             max_amplification = min(max_amplification, MAX_AMPLIFICATION_RATE);
             coalesce_divider_or_amp = -(int)max_amplification;
         }
