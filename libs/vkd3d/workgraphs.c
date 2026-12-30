@@ -3665,6 +3665,9 @@ static bool d3d12_wg_state_object_program_compute_v1_slot_w(
     return ok;
 }
 
+/* This layout sizes the physical backing for shared-input owners and readers.
+ * It does not enforce the separate D3D12 node-output definition limit that
+ * multiplies an output's cost by the number of nodes sharing its target input. */
 static HRESULT d3d12_wg_state_object_program_build_v1_layout(
         struct d3d12_wg_state_object_program *program,
         const struct d3d12_wg_state_object_data *data)
