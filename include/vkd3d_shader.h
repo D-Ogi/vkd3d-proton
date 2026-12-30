@@ -1168,6 +1168,7 @@ struct vkd3d_shader_node_input_push_signature
     /* Used by heap path. */
     VkDeviceAddress root_parameter_bda;
     VkDeviceAddress node_presence_bda;
+    VkDeviceAddress node_broadcast_slice_bda;
 };
 
 struct vkd3d_shader_node_input_data

@@ -20,6 +20,23 @@
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 #include "vkd3d_private.h"
 #include "vkd3d_string.h"
+#include "vkd3d_wg_v1_layout.h"
+
+STATIC_ASSERT(offsetof(struct vkd3d_shader_node_input_push_signature, node_broadcast_slice_bda) == 80);
+STATIC_ASSERT(sizeof(struct vkd3d_shader_node_input_push_signature) == 88);
+STATIC_ASSERT(sizeof(struct vkd3d_wg_broadcast_slice) == 16);
+STATIC_ASSERT(sizeof(struct vkd3d_wg_v1_sched_header) == 64);
+STATIC_ASSERT(sizeof(struct vkd3d_wg_v1_entry_cursor) == 128);
+STATIC_ASSERT(offsetof(struct vkd3d_wg_v1_entry_cursor, slot_entry_point) == 32);
+STATIC_ASSERT(sizeof(struct vkd3d_wg_v1_level_cursor) == 32);
+STATIC_ASSERT(sizeof(struct vkd3d_wg_v1_slot_meta) == 64);
+STATIC_ASSERT(sizeof(struct vkd3d_wg_v1_level_desc) == 32);
+STATIC_ASSERT(sizeof(struct vkd3d_wg_v1_owner_entry) == 24);
+STATIC_ASSERT(sizeof(struct vkd3d_wg_v1_reader_entry) == 8);
+STATIC_ASSERT(sizeof(struct vkd3d_wg_v1_pool_caps) == 32);
+STATIC_ASSERT(sizeof(struct vkd3d_wg_v1_loop_targets) == 32);
+STATIC_ASSERT(sizeof(struct vkd3d_workgraph_output_guard) == 32);
+STATIC_ASSERT(offsetof(struct vkd3d_workgraph_output_guard, empty_counts_word_offset) == 12);
 
 #define WG_TRACE TRACE
 
@@ -75,8 +92,6 @@ static const uint32_t d3d12_wg_pool_alignment[D3D12_WG_POOL_COMPONENT_COUNT] = {
 
 /* One producer item of a thread launch node is one wave of up to 64 threads. */
 #define D3D12_WG_POOL_THREAD_ITEM 64u
-/* The node output allocator charges each empty record 4 bytes of the payload capacity (dxil-spirv). */
-#define D3D12_WG_POOL_EMPTY_RECORD_BYTES 4u
 
 struct d3d12_wg_drain_region
 {
@@ -483,7 +498,7 @@ STATIC_ASSERT(offsetof(struct d3d12_wg_payload_expander_meta, grid_offset_or_cou
  * The declared DXIL size stays intact, including UINT32_MAX for unbounded outputs. */
 struct d3d12_wg_output_range
 {
-    uint32_t base, span, max_records;
+    uint32_t base, span, max_records, shared_owner;
     bool sparse, missing_tail, shared_budget, overridden;
 };
 
@@ -632,6 +647,16 @@ struct d3d12_wg_state_object_program
     struct d3d12_wg_node_link *links;
     bool needs_presence_table;
     VkDeviceAddress presence_va;
+
+    /* Variant 1 single-buffered deepest-first scheduler metadata and layout requirements. */
+    struct vkd3d_wg_v1_requirements v1_req;
+    struct vkd3d_wg_v1_slot_meta *v1_slot_meta;
+    struct vkd3d_wg_v1_level_desc v1_level_desc[MAX_WORKGRAPH_LEVELS];
+    struct vkd3d_wg_v1_owner_entry *v1_level_owners;
+    uint32_t v1_level_owners_count;
+    struct vkd3d_wg_v1_reader_entry *v1_owner_readers;
+    uint32_t v1_owner_readers_count;
+    uint32_t v1_total_occurrences;
 };
 
 struct d3d12_wg_state_object_module
@@ -724,6 +749,9 @@ static void d3d12_wg_state_object_free_programs(
         vkd3d_free(programs[i].node_order);
         vkd3d_free(programs[i].node_in_graph);
         vkd3d_free(programs[i].node_broadcast);
+        vkd3d_free(programs[i].v1_slot_meta);
+        vkd3d_free(programs[i].v1_level_owners);
+        vkd3d_free(programs[i].v1_owner_readers);
         d3d12_wg_free_links(&programs[i]);
     }
     vkd3d_free(programs);
@@ -1056,6 +1084,7 @@ static HRESULT d3d12_wg_resolve_output(const struct d3d12_wg_state_object_data *
         return E_INVALIDARG;
 
     range->max_records = output->max_records;
+    range->shared_owner = UINT32_MAX;
     /* DXIL reflection gives us zero for MaxRecordsSharedWith, without an owner index. */
     range->shared_budget = !output->max_records;
     range->sparse = output->sparse_array || size == UINT32_MAX;
@@ -1535,9 +1564,13 @@ static HRESULT d3d12_wg_apply_output_overrides(const struct d3d12_wg_state_objec
         {
             range->max_records = *o->pMaxRecords;
             range->shared_budget = false;
+            range->shared_owner = UINT32_MAX;
         }
         else if (o->pMaxRecordsSharedWithOutputIndex)
+        {
             range->shared_budget = true;
+            range->shared_owner = *o->pMaxRecordsSharedWithOutputIndex;
+        }
     }
 
     /* A shared budget must refer directly to a private budget. Resolve it only
@@ -1551,6 +1584,7 @@ static HRESULT d3d12_wg_apply_output_overrides(const struct d3d12_wg_state_objec
         if (owner >= entry->node_outputs_count || link->outputs[owner].shared_budget)
             return E_INVALIDARG;
         link->outputs[o->OutputIndex].max_records = link->outputs[owner].max_records;
+        link->outputs[o->OutputIndex].shared_owner = owner;
     }
     return S_OK;
 }
@@ -3727,7 +3761,8 @@ static bool d3d12_wg_state_object_program_item_w(const struct d3d12_wg_state_obj
     uint32_t node_index, largest = 0;
     uint64_t records, stride, max_stride, payload;
     unsigned int i, j, c;
-    bool empty;
+    bool empty = false;
+    (void)empty;
 
     for (c = 0; c < D3D12_WG_POOL_COMPONENT_COUNT; c++)
         w[c] = 0;
@@ -3757,13 +3792,13 @@ static bool d3d12_wg_state_object_program_item_w(const struct d3d12_wg_state_obj
                 empty = true;
             max_stride = max(max_stride, stride);
         }
-        if (!max_stride && !empty)
+        if (!max_stride)
             continue;
 
         records = range->shared_budget && !range->max_records ? largest : range->max_records;
         if (program->pool_test_records)
             records = program->pool_test_records;
-        payload = records * (max_stride ? max_stride : D3D12_WG_POOL_EMPTY_RECORD_BYTES);
+        payload = records * max_stride;
         if (entry->node_input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_THREAD)
         {
             if (payload > UINT64_MAX / D3D12_WG_POOL_THREAD_ITEM)
@@ -4154,6 +4189,216 @@ static void d3d12_wg_state_object_program_compute_pools(struct d3d12_wg_state_ob
             program->num_levels, program->pool_min_size, program->pool_max_size);
 }
 
+static bool d3d12_wg_state_object_program_compute_v1_slot_w(
+        const struct d3d12_wg_state_object_program *program,
+        const struct d3d12_wg_state_object_data *data,
+        unsigned int slot, unsigned int producer_level,
+        uint64_t w_total[VKD3D_WG_V1_COMP_COUNT],
+        uint64_t (*w_per_target)[VKD3D_WG_V1_COMP_COUNT])
+{
+    const struct vkd3d_shader_library_entry_point *entry = &data->entry_points[program->slot_entry[slot]];
+    struct vkd3d_wg_v1_output_desc stack_outputs[16], *outputs = stack_outputs;
+    const struct vkd3d_shader_node_input_data *target;
+    const struct d3d12_wg_output_range *range;
+    unsigned int i, j;
+    bool ok;
+
+    if (!entry->node_input || !entry->node_outputs_count)
+        return vkd3d_wg_v1_compute_slot_w(NULL, 0, w_total, w_per_target);
+
+    if (entry->node_outputs_count > ARRAY_SIZE(stack_outputs))
+    {
+        if (!(outputs = vkd3d_calloc(entry->node_outputs_count, sizeof(*outputs))))
+            return false;
+    }
+    else
+    {
+        memset(outputs, 0, entry->node_outputs_count * sizeof(*outputs));
+    }
+
+    for (i = 0; i < entry->node_outputs_count; i++)
+    {
+        uint32_t max_stride = 0;
+        bool has_live = false;
+
+        range = &program->links[program->slot_entry[slot]].outputs[i];
+        for (j = 0; j < range->span; j++)
+        {
+            uint32_t node_index = range->base + j;
+            if (!program->node_in_graph[node_index])
+                continue;
+            target = data->entry_points[node_index].node_input;
+            if (node_index == program->slot_entry[slot] && program->slot_depth[slot] >= target->recursion_factor)
+                continue;
+            has_live = true;
+            if (target->payload_stride > max_stride)
+                max_stride = target->payload_stride;
+        }
+
+        outputs[i].max_records = range->max_records;
+        outputs[i].max_target_stride = max_stride;
+        outputs[i].shared_owner = range->shared_owner;
+        outputs[i].target_level = producer_level + 1;
+        outputs[i].shared_budget = range->shared_budget;
+        outputs[i].has_live_target = has_live;
+    }
+
+    ok = vkd3d_wg_v1_compute_slot_w(outputs, entry->node_outputs_count, w_total, w_per_target);
+    if (outputs != stack_outputs)
+        vkd3d_free(outputs);
+    return ok;
+}
+
+static HRESULT d3d12_wg_state_object_program_build_v1_layout(
+        struct d3d12_wg_state_object_program *program,
+        const struct d3d12_wg_state_object_data *data)
+{
+    uint64_t p_min[VKD3D_WG_V1_MAX_LEVELS], e_min[VKD3D_WG_V1_MAX_LEVELS], o_min[VKD3D_WG_V1_MAX_LEVELS];
+    uint64_t w_per_target[VKD3D_WG_V1_MAX_LEVELS][VKD3D_WG_V1_COMP_COUNT];
+    uint64_t w_total[VKD3D_WG_V1_COMP_COUNT];
+    struct vkd3d_wg_v1_fixed_params fixed_params;
+    uint32_t level, i, j, t, occ_cursor = 0, owner_cursor = 0, reader_cursor = 0;
+    uint64_t max_l0_record_size = 0;
+
+    memset(&fixed_params, 0, sizeof(fixed_params));
+    memset(p_min, 0, sizeof(p_min));
+    memset(e_min, 0, sizeof(e_min));
+    memset(o_min, 0, sizeof(o_min));
+    memset(program->v1_level_desc, 0, sizeof(program->v1_level_desc));
+
+    fixed_params.num_levels = program->num_levels;
+    fixed_params.num_pipelines = program->num_pipelines;
+
+    for (level = 0; level < program->num_levels; level++)
+    {
+        const struct d3d12_workgraph_level_execution *exec = &program->levels[level];
+        uint32_t empty_cnt = 0;
+
+        fixed_params.level_owner_counts[level] = (uint32_t)exec->nodes_count;
+        fixed_params.total_owners += (uint32_t)exec->nodes_count;
+        fixed_params.total_readers += (uint32_t)exec->shared_nodes_count;
+        fixed_params.total_occurrences += (uint32_t)(exec->nodes_count + exec->shared_nodes_count);
+
+        for (i = 0; i < exec->nodes_count; i++)
+        {
+            const struct vkd3d_shader_node_input_data *inp =
+                    data->entry_points[program->slot_entry[exec->nodes[i]]].node_input;
+            if (inp && !inp->payload_stride)
+                empty_cnt++;
+            if (level == 0 && inp && inp->record_size > max_l0_record_size)
+                max_l0_record_size = inp->record_size;
+        }
+        fixed_params.level_empty_counts[level] = empty_cnt;
+    }
+
+    program->v1_slot_meta = vkd3d_calloc(max(program->num_pipelines, 1u), sizeof(*program->v1_slot_meta));
+    program->v1_level_owners = vkd3d_calloc(max(fixed_params.total_owners, 1u), sizeof(*program->v1_level_owners));
+    program->v1_owner_readers = vkd3d_calloc(max(fixed_params.total_readers, 1u), sizeof(*program->v1_owner_readers));
+    if (!program->v1_slot_meta || !program->v1_level_owners || !program->v1_owner_readers)
+        return E_OUTOFMEMORY;
+
+    program->v1_level_owners_count = fixed_params.total_owners;
+    program->v1_owner_readers_count = fixed_params.total_readers;
+    program->v1_total_occurrences = fixed_params.total_occurrences;
+
+    for (i = 0; i < program->num_pipelines; i++)
+    {
+        const struct vkd3d_shader_node_input_data *inp = data->entry_points[program->slot_entry[i]].node_input;
+        const struct d3d12_wg_node_broadcast *bc = &program->node_broadcast[program->slot_entry[i]];
+        struct vkd3d_wg_v1_slot_meta *meta = &program->v1_slot_meta[i];
+
+        if (!inp)
+            continue;
+
+        meta->launch_type = inp->launch_type;
+        if (inp->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_COALESCING)
+            meta->coalesce_factor = max(inp->coalesce_factor, 1u);
+        else if (inp->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_THREAD)
+            meta->coalesce_factor = THREAD_COALESCE_COUNT;
+        else
+            meta->coalesce_factor = 1u;
+
+        meta->payload_stride = inp->payload_stride;
+        meta->record_size = inp->record_size;
+        meta->grid_x = bc->grid[0] ? bc->grid[0] : 1u;
+        meta->grid_y = bc->grid[1] ? bc->grid[1] : 1u;
+        meta->grid_z = bc->grid[2] ? bc->grid[2] : 1u;
+        meta->grid_flags = (bc->is_upper_bound ? 1u : 0u) |
+                ((inp->dispatch_grid_components & 3u) << 1) |
+                (inp->dispatch_grid_type_bits == 32 ? 8u : 0u);
+        meta->grid_offset = inp->dispatch_grid_offset;
+
+        if (!d3d12_wg_state_object_program_compute_v1_slot_w(program, data, i, 0, w_total, NULL))
+            return E_INVALIDARG;
+        meta->w_payload = w_total[VKD3D_WG_V1_COMP_PAYLOAD];
+        meta->w_entries = w_total[VKD3D_WG_V1_COMP_ENTRIES];
+        meta->w_offsets = w_total[VKD3D_WG_V1_COMP_OFFSETS];
+    }
+
+    for (level = 0; level < program->num_levels; level++)
+    {
+        const struct d3d12_workgraph_level_execution *exec = &program->levels[level];
+        struct vkd3d_wg_v1_level_desc *ld = &program->v1_level_desc[level];
+        uint32_t empty_local = 0;
+
+        ld->owner_table_offset = owner_cursor;
+        ld->owner_count = (uint32_t)exec->nodes_count;
+        ld->empty_count = fixed_params.level_empty_counts[level];
+        ld->occ_base = occ_cursor;
+        ld->occ_count = (uint32_t)(exec->nodes_count + exec->shared_nodes_count);
+
+        for (i = 0; i < exec->nodes_count; i++)
+        {
+            uint32_t slot = exec->nodes[i];
+            const struct vkd3d_shader_node_input_data *inp = data->entry_points[program->slot_entry[slot]].node_input;
+            struct vkd3d_wg_v1_owner_entry *oe = &program->v1_level_owners[owner_cursor++];
+
+            oe->slot = slot;
+            oe->occ_idx = occ_cursor + i;
+            oe->reader_table_offset = reader_cursor;
+            oe->reader_count = 0;
+            oe->empty_local_idx = (inp && !inp->payload_stride) ? empty_local++ : UINT32_MAX;
+
+            for (j = 0; j < exec->shared_nodes_count; j++)
+            {
+                if (exec->shared_nodes[j].node_payload_index == slot)
+                {
+                    struct vkd3d_wg_v1_reader_entry *re = &program->v1_owner_readers[reader_cursor++];
+                    re->slot = exec->shared_nodes[j].node_pipeline_index;
+                    re->occ_idx = occ_cursor + (uint32_t)exec->nodes_count + j;
+                    oe->reader_count++;
+                }
+            }
+        }
+
+        occ_cursor += ld->occ_count;
+
+        for (i = 0; i < exec->nodes_count + exec->shared_nodes_count; i++)
+        {
+            uint32_t slot = i < exec->nodes_count ?
+                    exec->nodes[i] : exec->shared_nodes[i - exec->nodes_count].node_pipeline_index;
+
+            if (!d3d12_wg_state_object_program_compute_v1_slot_w(program, data, slot, level, w_total, w_per_target))
+                return E_INVALIDARG;
+
+            for (t = level + 1; t < program->num_levels; t++)
+            {
+                p_min[t] = max(p_min[t], w_per_target[t][VKD3D_WG_V1_COMP_PAYLOAD]);
+                e_min[t] = max(e_min[t], w_per_target[t][VKD3D_WG_V1_COMP_ENTRIES]);
+                o_min[t] = max(o_min[t], w_per_target[t][VKD3D_WG_V1_COMP_OFFSETS]);
+            }
+        }
+    }
+
+    if (!vkd3d_wg_v1_compute_requirements(&fixed_params, p_min, e_min, o_min, max_l0_record_size, &program->v1_req))
+        return E_INVALIDARG;
+
+    for (level = 1; level < program->num_levels; level++)
+        program->v1_level_desc[level].pool_state_byte_off = program->v1_req.fixed.pool_state_level_offset[level];
+
+    return S_OK;
+}
+
 /* amdgpu-wddm fork: the required scratch memory of a program, each range 64-byte aligned, the output guard last, so
  * that it ends where the packed offsets start. With rings, the payload rings and the unrolled offsets are in it (the
  * layout of today). Without rings, it is the fixed bookkeeping of the pool layout, and the pools, the packed entries
@@ -4483,6 +4728,8 @@ static HRESULT d3d12_wg_state_object_compile_program(
     program->pool_test_stride = multi_input_config.pool_stride;
     d3d12_wg_state_object_program_compute_pools(program, data);
     d3d12_wg_state_object_program_init_pool_execution(object, data, program);
+    if (FAILED(hr = d3d12_wg_state_object_program_build_v1_layout(program, data)))
+        goto fail;
 
     for (level = 0; level < program->num_levels; level++)
     {

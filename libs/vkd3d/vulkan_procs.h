@@ -459,6 +459,10 @@ VK_DEVICE_EXT_PFN(vkGetImageOpaqueCaptureDataEXT)
 VK_DEVICE_EXT_PFN(vkRegisterCustomBorderColorEXT)
 VK_DEVICE_EXT_PFN(vkUnregisterCustomBorderColorEXT)
 
+/* VK_AMDGPU_conditional_loop */
+VK_DEVICE_EXT_PFN(vkCmdBeginConditionalLoopAMDGPU)
+VK_DEVICE_EXT_PFN(vkCmdEndConditionalLoopAMDGPU)
+
 #undef VK_INSTANCE_PFN
 #undef VK_INSTANCE_EXT_PFN
 #undef VK_DEVICE_PFN

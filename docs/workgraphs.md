@@ -348,18 +348,19 @@ The members are explained in more detail later.
 ```
 struct vkd3d_shader_node_input_push_signature
 {
-    VkDeviceAddress node_payload_bda;
-    VkDeviceAddress node_linear_offset_bda;
-    VkDeviceAddress node_total_nodes_bda;
-    VkDeviceAddress node_payload_stride_or_offsets_bda;
-    VkDeviceAddress node_payload_output_bda;
-    VkDeviceAddress node_payload_output_atomic_bda;
-    VkDeviceAddress local_root_signature_bda;
-    uint32_t node_payload_output_offset;
-    uint32_t node_remaining_recursion_levels;
-    VkDeviceAddress root_parameter_bda;
-    VkDeviceAddress node_presence_bda;
-};
+    VkDeviceAddress node_payload_bda;                     /* offset 0 */
+    VkDeviceAddress node_linear_offset_bda;               /* offset 8 */
+    VkDeviceAddress node_total_nodes_bda;                 /* offset 16 */
+    VkDeviceAddress node_payload_stride_or_offsets_bda;   /* offset 24 */
+    VkDeviceAddress node_payload_output_bda;              /* offset 32 */
+    VkDeviceAddress node_payload_output_atomic_bda;       /* offset 40 */
+    VkDeviceAddress local_root_signature_bda;             /* offset 48 */
+    uint32_t node_payload_output_offset;                  /* offset 56 */
+    uint32_t node_remaining_recursion_levels;             /* offset 60 */
+    VkDeviceAddress root_parameter_bda;                   /* offset 64 */
+    VkDeviceAddress node_presence_bda;                    /* offset 72 */
+    VkDeviceAddress node_broadcast_slice_bda;             /* offset 80 */
+}; /* 88 bytes total (matches dxil-spirv NodeDispatchRegisters) */
 ```
 
 ### Executing nodes

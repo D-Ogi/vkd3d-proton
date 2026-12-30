@@ -126,6 +126,19 @@ struct vkd3d_vk_global_procs
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
 };
 
+#ifndef VK_AMDGPU_CONDITIONAL_LOOP_EXTENSION_NAME
+#define VK_AMDGPU_CONDITIONAL_LOOP_SPEC_VERSION   1u
+#define VK_AMDGPU_CONDITIONAL_LOOP_EXTENSION_NAME "VK_AMDGPU_conditional_loop"
+#define VK_AMDGPU_CONDITIONAL_LOOP_IB_HDR         0xC0023F00u
+#define VK_AMDGPU_CONDITIONAL_LOOP_IB_CHAIN_VALID 0x00900000u
+
+typedef void (VKAPI_PTR *PFN_vkCmdBeginConditionalLoopAMDGPU)(VkCommandBuffer commandBuffer,
+        VkDeviceAddress trailerVa, uint32_t maxTrailerBytes);
+typedef void (VKAPI_PTR *PFN_vkCmdEndConditionalLoopAMDGPU)(VkCommandBuffer commandBuffer,
+        VkDeviceAddress *pLoopVaOut, uint32_t *pLoopCdwOut,
+        VkDeviceAddress *pExitVaOut, uint32_t *pExitCdwOut);
+#endif
+
 #define DECLARE_VK_PFN(name) PFN_##name name;
 struct vkd3d_vk_instance_procs
 {
@@ -265,6 +278,8 @@ struct vkd3d_vulkan_info
     bool VALVE_buffer_device_address_allocation_alignment;
     /* MESA extensions */
     bool MESA_image_alignment_control;
+    /* AMDGPU private extensions */
+    bool AMDGPU_conditional_loop;
 
     /* Optional extensions which are enabled externally as optional extensions
      * if swapchain/surface extensions are enabled. */
@@ -6341,7 +6356,8 @@ struct vkd3d_workgraph_output_guard
     uint32_t packed_capacity;
     /* VKD3D_WORKGRAPH_LOST_RECORDS_LOWER_BOUND if a dropped count is a lower bound. */
     uint32_t flags;
-    uint32_t reserved0;
+    /* Word offset from perNodeTotal[0] to 64-bit lo/hi empty_staging (0 for legacy 32-bit path). */
+    uint32_t empty_counts_word_offset;
     uint32_t dropped_records_lo;
     uint32_t dropped_records_hi;
     uint32_t sink[2];
@@ -7669,6 +7685,12 @@ struct d3d12_device
 
     HRESULT removed_reason;
 
+    /* Lazily allocated 16-byte HOST_VISIBLE | HOST_COHERENT work graph PM4 no-progress abort status. */
+    VkBuffer wg_abort_status_buffer;
+    struct vkd3d_device_memory_allocation wg_abort_status_allocation;
+    VkDeviceAddress wg_abort_status_va;
+    struct vkd3d_wg_v1_abort_status *wg_abort_status_ptr;
+
     const struct vkd3d_format *formats;
     const struct vkd3d_format *depth_stencil_formats;
     unsigned int format_compatibility_list_count;
@@ -7788,6 +7810,8 @@ void d3d12_device_mark_as_removed(struct d3d12_device *device, HRESULT reason,
 void d3d12_device_report_fault(struct d3d12_device *device, VkResult vr);
 VkResult d3d12_device_poll_device_faults(struct d3d12_device *device, uint64_t timeout);
 HRESULT d3d12_device_removed_reason(struct d3d12_device *device);
+HRESULT d3d12_device_ensure_workgraph_abort_status(struct d3d12_device *device);
+void d3d12_device_check_workgraph_abort(struct d3d12_device *device);
 
 VkPipeline d3d12_device_get_or_create_vertex_input_pipeline(struct d3d12_device *device,
         const struct vkd3d_vertex_input_pipeline_desc *desc);

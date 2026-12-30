@@ -20,6 +20,7 @@
 #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
 
 #include "vkd3d_private.h"
+#include "vkd3d_wg_v1_layout.h"
 #include "vkd3d_bc250_vrs.h"
 #include "vkd3d_tir.h"
 #include "vkd3d_predicated_transfers.h"
@@ -183,6 +184,8 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(VALVE_BUFFER_DEVICE_ADDRESS_ALLOCATION_ALIGNMENT, VALVE_buffer_device_address_allocation_alignment),
     /* MESA extensions */
     VK_EXTENSION(MESA_IMAGE_ALIGNMENT_CONTROL, MESA_image_alignment_control),
+    /* AMDGPU private extensions */
+    VK_EXTENSION(AMDGPU_CONDITIONAL_LOOP, AMDGPU_conditional_loop),
 };
 
 static const struct vkd3d_optional_extension_info optional_extensions_user[] =
@@ -4268,6 +4271,18 @@ static void d3d12_device_destroy(struct d3d12_device *device)
     d3d12_device_destroy_vkd3d_queues(device);
     VK_CALL(vkDestroySemaphore(device->vk_device, device->sparse_init_timeline, NULL));
     vkd3d_null_rtas_allocation_cleanup(&device->null_rtas_allocation, device);
+    if (device->wg_abort_status_buffer != VK_NULL_HANDLE)
+    {
+        if (device->wg_abort_status_ptr)
+        {
+            VK_CALL(vkUnmapMemory(device->vk_device, device->wg_abort_status_allocation.vk_memory));
+            device->wg_abort_status_ptr = NULL;
+        }
+        VK_CALL(vkDestroyBuffer(device->vk_device, device->wg_abort_status_buffer, NULL));
+        device->wg_abort_status_buffer = VK_NULL_HANDLE;
+        vkd3d_free_device_memory(device, &device->wg_abort_status_allocation);
+        device->wg_abort_status_va = 0;
+    }
     vkd3d_memory_allocator_cleanup(&device->memory_allocator, device);
     vkd3d_memory_transfer_queue_cleanup(&device->memory_transfers);
     vkd3d_global_descriptor_buffer_cleanup(&device->global_descriptor_buffer, device);
@@ -10499,15 +10514,24 @@ static void d3d12_device_caps_init_feature_options20(struct d3d12_device *device
 
 bool d3d12_device_supports_workgraphs(const struct d3d12_device *device)
 {
+    bool has_pm4_loop = device->vk_info.AMDGPU_conditional_loop &&
+            (device->caps_only ||
+            (device->vk_procs.vkCmdBeginConditionalLoopAMDGPU &&
+            device->vk_procs.vkCmdEndConditionalLoopAMDGPU));
+    bool has_cond_render = device->vk_info.EXT_conditional_rendering &&
+            device->device_info.conditional_rendering_features.conditionalRendering;
+
     /* Thread nodes currently need wave32 to function correctly since the API limits for thread nodes
      * match wave32 expectations (8 nodes per thread * 32 threads = 256 max nodes). */
     /* amdgpu-wddm fork: VKD3D_CONFIG=workgraphs enables work graphs alone. enable_experimental_features also
      * enables other features (SM 6.9, maintenance8 behaviour), which a device must not report for this one.
-     * The device conditions below stay the same for every switch. */
+     * Unbounded Variant 1 execution strictly requires VK_AMDGPU_conditional_loop and
+     * VK_EXT_conditional_rendering; devices lacking either report Tier NOT_SUPPORTED. */
     return (VKD3D_CONFIG_FLAG_IS_SET(ENABLE_EXPERIMENTAL_FEATURES) ||
             VKD3D_CONFIG_FLAG_IS_SET(WORKGRAPHS) ||
             vkd3d_debug_control_is_test_suite()) &&
             d3d12_device_use_descriptor_heap(device) &&
+            vkd3d_wg_v1_supports_scheduler_caps(false, has_pm4_loop, has_cond_render) &&
             device->device_info.shader_maximal_reconvergence_features.shaderMaximalReconvergence &&
             device->device_info.vulkan_1_2_features.vulkanMemoryModel &&
             device->device_info.vulkan_1_3_features.subgroupSizeControl &&
@@ -12257,8 +12281,89 @@ HRESULT d3d12_device_create(struct vkd3d_instance *instance,
     return S_OK;
 }
 
+HRESULT d3d12_device_ensure_workgraph_abort_status(struct d3d12_device *device)
+{
+    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+    struct vkd3d_device_memory_allocation alloc;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    void *ptr = NULL;
+    HRESULT hr = S_OK;
+    VkResult vr;
+
+    if (vkd3d_atomic_ptr_load_explicit(&device->wg_abort_status_ptr, vkd3d_memory_order_acquire))
+        return S_OK;
+
+    pthread_mutex_lock(&device->mutex);
+    if (device->wg_abort_status_ptr)
+    {
+        pthread_mutex_unlock(&device->mutex);
+        return S_OK;
+    }
+
+    memset(&alloc, 0, sizeof(alloc));
+    if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            sizeof(struct vkd3d_wg_v1_abort_status), "workgraph-abort-status", &buffer)))
+        goto out;
+
+    if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, buffer,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, &alloc)))
+    {
+        VK_CALL(vkDestroyBuffer(device->vk_device, buffer, NULL));
+        goto out;
+    }
+
+    if ((vr = VK_CALL(vkMapMemory(device->vk_device, alloc.vk_memory, 0, VK_WHOLE_SIZE, 0, &ptr))))
+    {
+        VK_CALL(vkDestroyBuffer(device->vk_device, buffer, NULL));
+        vkd3d_free_device_memory(device, &alloc);
+        hr = hresult_from_vk_result(vr);
+        goto out;
+    }
+
+    memset(ptr, 0, sizeof(struct vkd3d_wg_v1_abort_status));
+    device->wg_abort_status_buffer = buffer;
+    device->wg_abort_status_allocation = alloc;
+    device->wg_abort_status_va = vkd3d_get_buffer_device_address(device, buffer);
+    vkd3d_atomic_ptr_store_explicit(&device->wg_abort_status_ptr, ptr, vkd3d_memory_order_release);
+
+out:
+    pthread_mutex_unlock(&device->mutex);
+    return hr;
+}
+
+void d3d12_device_check_workgraph_abort(struct d3d12_device *device)
+{
+    struct vkd3d_wg_v1_abort_status *status =
+            vkd3d_atomic_ptr_load_explicit(&device->wg_abort_status_ptr, vkd3d_memory_order_acquire);
+    uint32_t flag;
+
+    if (!status)
+        return;
+
+    flag = vkd3d_atomic_uint32_load_explicit(&status->abort_flag, vkd3d_memory_order_acquire);
+    if (!flag)
+        return;
+
+    if (vkd3d_atomic_uint32_load_explicit((uint32_t *)&device->removed_reason, vkd3d_memory_order_acquire) == S_OK)
+    {
+        uint32_t round = status->abort_round;
+        uint32_t level = status->active_level;
+        uint32_t pending_mask = status->pending_mask;
+
+        ERR("Work Graph PM4 scheduler aborted after %u consecutive no-progress rounds "
+                "(round=%u, level=%u, pending=0x%x); marking device hung.\n",
+                VKD3D_WG_V1_NO_PROGRESS_LIMIT, round, level, pending_mask);
+        d3d12_device_mark_as_removed(device, DXGI_ERROR_DEVICE_HUNG,
+                "Work Graph PM4 scheduler aborted after %u consecutive no-progress rounds "
+                "(round=%u, level=%u, pending=0x%x)",
+                VKD3D_WG_V1_NO_PROGRESS_LIMIT, round, level, pending_mask);
+    }
+}
+
 HRESULT d3d12_device_removed_reason(struct d3d12_device *device)
 {
+    d3d12_device_check_workgraph_abort(device);
     return vkd3d_atomic_uint32_load_explicit((uint32_t*)&device->removed_reason, vkd3d_memory_order_acquire);
 }
 

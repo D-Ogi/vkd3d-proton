@@ -318,6 +318,14 @@ amdgpu_wddm_vkd3d_wg_share_input_test = executable(
   install             : false)
 test('ddi-wg-share-input', amdgpu_wddm_vkd3d_wg_share_input_test, timeout : 30)
 
+# P026.1 Variant 1 work graph layout, 64-bit W_unit, empty records, and 8-byte StartAddress; no GPU.
+amdgpu_wddm_vkd3d_wg_v1_layout_test = executable('amdgpu_wddm_vkd3d_wg_v1_layout_test',
+  'workgraph_v1_layout_test.c', vkd3d_build, vkd3d_version,
+  include_directories : vkd3d_private_includes,
+  dependencies        : [ vkd3d_dep, dxil_spirv_dep ],
+  install             : false)
+test('ddi-wg-v1-layout', amdgpu_wddm_vkd3d_wg_v1_layout_test, timeout : 30)
+
 # Process-termination DLL_PROCESS_DETACH entry wrapper RED->GREEN deadlock test,
 # shipped engine DLL smoke, and two-process shader disk cache durability test; no GPU.
 if vkd3d_compiler.get_argument_syntax() == 'msvc'

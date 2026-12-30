@@ -31,6 +31,11 @@
 #include <stdio.h>
 #include <dxil_spirv_c.h>
 
+STATIC_ASSERT(offsetof(struct vkd3d_shader_node_input_push_signature, node_broadcast_slice_bda) ==
+        DXIL_SPV_NODE_BROADCAST_SLICE_OFFSET);
+STATIC_ASSERT(sizeof(struct vkd3d_shader_node_input_push_signature) ==
+        DXIL_SPV_NODE_BROADCAST_SLICE_OFFSET + sizeof(uint64_t));
+
 static bool dxil_match_shader_visibility(enum vkd3d_shader_visibility visibility,
                                          dxil_spv_shader_stage stage)
 {
