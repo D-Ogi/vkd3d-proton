@@ -8421,6 +8421,165 @@ out_pso:
     destroy_workgraph_test_context(&context);
 }
 
+/* A ThreadLaunch entry coalesces 32 records per group. A split dispatch
+ * starts after 32768 groups, at CPU input record 1048577. Run each size on
+ * the release path and separately on the lab-only forced-divider path. */
+static void workgraph_run_thread_boundary(uint32_t count, bool force_divider)
+{
+#include "shaders/workgraph/headers/cpu_dispatch_offset.h"
+    static const D3D12_NODE_ID entry_ids[] =
+    {
+        { u"ThreadEmpty", 0 },
+        { u"ThreadRec", 0 },
+        { u"CoalesceEmpty", 0 },
+        { u"CoalesceRec", 0 },
+    };
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+    D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+    struct test_context_workgraph context;
+    struct workgraph_lost_records lost;
+    struct workgraph_slots slots;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    ID3D12Resource *backing = NULL;
+    ID3D12Resource *output = NULL;
+    ID3D12StateObject *pso = NULL;
+    const char *enabled = getenv("VKD3D_TEST_WORKGRAPH_V1");
+    const char *slot_error;
+    uint32_t *slot_words = NULL;
+    uint32_t *records = NULL;
+    uint32_t values[2];
+    uint32_t expected_sum;
+    unsigned int i;
+    UINT entry_index[ARRAY_SIZE(entry_ids)];
+    UINT size;
+    HRESULT hr;
+    bool ready;
+
+    if (!enabled || strcmp(enabled, "1"))
+    {
+        skip("Set VKD3D_TEST_WORKGRAPH_V1=1 to run this V1 boundary filter.\n");
+        return;
+    }
+
+    /* Only the lab DLL reads the override during device creation. */
+    if (force_divider)
+        workgraph_set_divider("1");
+    ready = init_workgraph_test_context(&context);
+    if (force_divider)
+        workgraph_set_divider(NULL);
+    if (!ready)
+    {
+        ok(false, "Required Work Graph context is unavailable.\n");
+        return;
+    }
+
+    hr = try_create_workgraph_pso(&context, cpu_dispatch_offset_dxil, NULL, &pso);
+    ok(hr == S_OK && pso, "Failed to create state object, hr %#x.\n", (int)hr);
+    if (!pso)
+        goto done;
+
+    if (force_divider)
+    {
+        /* A missing lab reply or a zero divider would make this arm
+         * inconclusive, so reject either before submitting work. */
+        slot_error = workgraph_get_slots(pso, &slots, &slot_words);
+        ok(!slot_error, "Slot reply: %s.\n", slot_error);
+        free(slot_words);
+        if (slot_error)
+            goto done;
+        ok(slots.wg_divider == 1, "Expected the divider, got %u.\n", slots.wg_divider);
+        if (slots.wg_divider != 1)
+            goto done;
+        trace("V1 divider confirmed for %u ThreadLaunch records.\n", count);
+    }
+
+    if (!workgraph_get_program(pso, &ident, &wg_reqs, entry_index, entry_ids, ARRAY_SIZE(entry_ids)))
+        goto done;
+    ok(wg_reqs.MinSizeInBytes > 0, "Expected nonzero backing memory.\n");
+    if (!wg_reqs.MinSizeInBytes)
+        goto done;
+
+    records = malloc((size_t)count * sizeof(*records));
+    ok(records != NULL, "Failed to allocate %u CPU records.\n", count);
+    if (!records)
+        goto done;
+    for (i = 0; i < count; i++)
+        records[i] = i + 1u;
+
+    backing = workgraph_create_backing_memory(&context, &wg_reqs);
+    ok(backing != NULL, "Failed to allocate backing memory.\n");
+    if (!backing)
+        goto done;
+    output = workgraph_create_zeroed_output(&context, 4096);
+
+    memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+    dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+    dispatch_desc.NodeCPUInput.EntrypointIndex = entry_index[1];
+    dispatch_desc.NodeCPUInput.NumRecords = count;
+    dispatch_desc.NodeCPUInput.pRecords = records;
+    dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(*records);
+    workgraph_record_dispatch(&context, context.context.list, &ident, backing, wg_reqs.MinSizeInBytes,
+            output, &dispatch_desc);
+    workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+    expected_sum = (uint32_t)(((uint64_t)count * (count + 1u)) / 2u);
+    ok(values[0] == count, "Expected %u invocations, got %u.\n", count, values[0]);
+    ok(values[1] == expected_sum, "Expected sum %u, got %u.\n", expected_sum, values[1]);
+
+    if (force_divider)
+    {
+        memset(&lost, 0, sizeof(lost));
+        size = sizeof(lost);
+        hr = ID3D12StateObject_GetPrivateData(pso, &workgraph_status_guid, &size, &lost);
+        ok(hr == S_OK && size == sizeof(lost), "Failed to read lost-record status, hr %#x.\n", (int)hr);
+        if (hr == S_OK && size == sizeof(lost))
+            ok(!lost.events && !lost.records, "Lost %"PRIu64" records in %"PRIu64" events.\n",
+                    lost.records, lost.events);
+    }
+
+done:
+    hr = ID3D12Device5_GetDeviceRemovedReason(context.device);
+    ok(hr == S_OK, "Device removed, hr %#x.\n", (int)hr);
+    if (output)
+        ID3D12Resource_Release(output);
+    if (backing)
+        ID3D12Resource_Release(backing);
+    free(records);
+    if (pso)
+        ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}
+
+void test_workgraph_thread_boundary_1048575(void)
+{
+    workgraph_run_thread_boundary(1048575u, false);
+}
+
+void test_workgraph_thread_boundary_1048576(void)
+{
+    workgraph_run_thread_boundary(1048576u, false);
+}
+
+void test_workgraph_thread_boundary_1048577(void)
+{
+    workgraph_run_thread_boundary(1048577u, false);
+}
+
+void test_workgraph_thread_divider_1048575(void)
+{
+    workgraph_run_thread_boundary(1048575u, true);
+}
+
+void test_workgraph_thread_divider_1048576(void)
+{
+    workgraph_run_thread_boundary(1048576u, true);
+}
+
+void test_workgraph_thread_divider_1048577(void)
+{
+    workgraph_run_thread_boundary(1048577u, true);
+}
+
 void test_workgraph_broadcast_grid_override(void)
 {
     static const struct
