@@ -7991,3 +7991,112 @@ void test_workgraph_shared_divider(void)
     vkd3d_test_set_context(NULL);
     free(values);
 }
+
+void test_workgraph_cpu_dispatch_offset(void)
+{
+#include "shaders/workgraph/headers/cpu_dispatch_offset.h"
+    static const D3D12_NODE_ID entry_ids[] =
+    {
+        { u"ThreadEmpty", 0 },
+        { u"ThreadRec", 0 },
+        { u"CoalesceEmpty", 0 },
+        { u"CoalesceRec", 0 },
+    };
+    static const struct
+    {
+        const char *name;
+        unsigned int entry;
+        uint32_t count;
+        bool has_records;
+    } cases[] =
+    {
+        { "thread empty 32767",   0, 32767, false },
+        { "thread empty 32768",   0, 32768, false },
+        { "thread empty 32769",   0, 32769, false },
+        { "thread empty 65536",   0, 65536, false },
+        { "thread rec 32767",     1, 32767, true  },
+        { "thread rec 32768",     1, 32768, true  },
+        { "thread rec 32769",     1, 32769, true  },
+        { "coalesce empty 32767", 2, 32767, false },
+        { "coalesce empty 32768", 2, 32768, false },
+        { "coalesce empty 32769", 2, 32769, false },
+        { "coalesce empty 65536", 2, 65536, false },
+        { "coalesce rec 32767",   3, 32767, true  },
+        { "coalesce rec 32768",   3, 32768, true  },
+        { "coalesce rec 32769",   3, 32769, true  },
+    };
+    D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+    struct test_context_workgraph context;
+    D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+    D3D12_PROGRAM_IDENTIFIER ident;
+    ID3D12Resource *backing = NULL;
+    ID3D12Resource *output = NULL;
+    ID3D12StateObject *pso = NULL;
+    UINT entry_index[ARRAY_SIZE(entry_ids)];
+    uint32_t *records = NULL;
+    uint32_t values[2];
+    unsigned int i;
+    HRESULT hr;
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    hr = try_create_workgraph_pso(&context, cpu_dispatch_offset_dxil, NULL, &pso);
+    ok(hr == S_OK, "Failed to create state object, hr #%x.\n", (int)hr);
+    if (!pso)
+    {
+        destroy_workgraph_test_context(&context);
+        return;
+    }
+
+    if (!workgraph_get_program(pso, &ident, &wg_reqs, entry_index, entry_ids, ARRAY_SIZE(entry_ids)))
+        goto out_pso;
+
+    records = malloc(32769u * sizeof(*records));
+    ok(records != NULL, "Failed to allocate CPU records.\n");
+    if (!records)
+        goto out_pso;
+    for (i = 0; i < 32769u; i++)
+        records[i] = i + 1u;
+
+    backing = workgraph_create_backing_memory(&context, &wg_reqs);
+
+    for (i = 0; i < ARRAY_SIZE(cases); i++)
+    {
+        uint32_t expected_sum = (uint32_t)(((uint64_t)cases[i].count * (cases[i].count + 1u)) / 2u);
+
+        vkd3d_test_set_context("%s", cases[i].name);
+        output = workgraph_create_zeroed_output(&context, 4 * 1024);
+
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = entry_index[cases[i].entry];
+        dispatch_desc.NodeCPUInput.NumRecords = cases[i].count;
+        if (cases[i].has_records)
+        {
+            dispatch_desc.NodeCPUInput.pRecords = records;
+            dispatch_desc.NodeCPUInput.RecordStrideInBytes = sizeof(*records);
+        }
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing, wg_reqs.MinSizeInBytes,
+                output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[0] == cases[i].count, "Expected %u invocations, got %u.\n", cases[i].count, values[0]);
+        if (cases[i].has_records)
+            ok(values[1] == expected_sum, "Expected sum %u, got %u.\n", expected_sum, values[1]);
+
+        ID3D12Resource_Release(output);
+    }
+    vkd3d_test_set_context(NULL);
+
+    hr = ID3D12Device5_GetDeviceRemovedReason(context.device);
+    ok(hr == S_OK, "Device removed, hr #%x.\n", (int)hr);
+
+    if (backing)
+        ID3D12Resource_Release(backing);
+    free(records);
+out_pso:
+    ID3D12StateObject_Release(pso);
+    destroy_workgraph_test_context(&context);
+}

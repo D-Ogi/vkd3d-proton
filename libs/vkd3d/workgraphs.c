@@ -4813,6 +4813,9 @@ static bool d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
     struct vkd3d_shader_node_input_push_signature push;
     struct vkd3d_scratch_allocation offset_scratch;
     VkPushDataInfoEXT push_info;
+    uint32_t coalesce_mult = 1u;
+    uint32_t num_wgs_x;
+    uint64_t secondary_offset;
     uint32_t table_index;
 
     memset(&push, 0, sizeof(push));
@@ -4834,8 +4837,16 @@ static bool d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
             VKD3D_SCRATCH_POOL_KIND_UNIFORM_UPLOAD, sizeof(uint32_t) * 3, sizeof(uint32_t), &offset_scratch))
         return false;
 
+    if (node_input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_COALESCING)
+        coalesce_mult = max(node_input->coalesce_factor, 1u);
+    else if (node_input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_THREAD)
+        coalesce_mult = THREAD_COALESCE_COUNT;
+
+    num_wgs_x = desc->NumRecords / coalesce_mult + (desc->NumRecords % coalesce_mult != 0u);
+    secondary_offset = (uint64_t)(num_wgs_x / WG_DIVIDER) * WG_DIVIDER * coalesce_mult;
+
     ((uint32_t *)offset_scratch.host_ptr)[0] = 0; /* primary offset */
-    ((uint32_t *)offset_scratch.host_ptr)[1] = desc->NumRecords & ~(WG_DIVIDER - 1u); /* secondary offset */
+    ((uint32_t *)offset_scratch.host_ptr)[1] = (uint32_t)min(secondary_offset, (uint64_t)desc->NumRecords);
     ((uint32_t *)offset_scratch.host_ptr)[2] = desc->NumRecords; /* total nodes */
     push.node_linear_offset_bda = offset_scratch.va;
     push.node_total_nodes_bda = offset_scratch.va + 2 * sizeof(uint32_t);
@@ -4915,7 +4926,6 @@ static bool d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
         uint32_t num_y = node_input->broadcast_grid[1];
         uint32_t num_z = node_input->broadcast_grid[2];
 
-        uint32_t num_wgs_x = desc->NumRecords;
         uint32_t amplification;
         uint32_t i, j;
 
@@ -4974,17 +4984,16 @@ static bool d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
         if (num_wgs_x >= WG_DIVIDER)
             VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, WG_DIVIDER, num_wgs_x / WG_DIVIDER, amplification));
 
-        push.node_linear_offset_bda += sizeof(uint32_t);
-        VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &push_info));
-
         /* Secondary offset */
         if (num_wgs_x % WG_DIVIDER)
+        {
+            push.node_linear_offset_bda += sizeof(uint32_t);
+            VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &push_info));
             VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, num_wgs_x % WG_DIVIDER, 1, amplification));
+        }
     }
     else
     {
-        uint32_t num_wgs_x;
-
         if (list->device->vk_info.EXT_debug_utils)
         {
             char buf[256];
@@ -4992,21 +5001,17 @@ static bool d3d12_command_list_workgraph_execute_node_cpu_entry(struct d3d12_com
             d3d12_command_list_debug_mark_label(list, buf, 1.0f, 0.8f, 0.8f, 1.0f);
         }
 
-        if (node_input->launch_type == VKD3D_SHADER_NODE_LAUNCH_TYPE_COALESCING)
-            num_wgs_x = (desc->NumRecords + node_input->coalesce_factor - 1) / node_input->coalesce_factor;
-        else
-            num_wgs_x = align(desc->NumRecords, THREAD_COALESCE_COUNT) / THREAD_COALESCE_COUNT;
-
         /* Primary offset. */
         if (num_wgs_x >= WG_DIVIDER)
             VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, WG_DIVIDER, num_wgs_x / WG_DIVIDER, 1));
 
-        push.node_linear_offset_bda += sizeof(uint32_t);
-        VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &push_info));
-
         /* Secondary offset */
         if (num_wgs_x % WG_DIVIDER)
+        {
+            push.node_linear_offset_bda += sizeof(uint32_t);
+            VK_CALL(vkCmdPushDataEXT(list->cmd.vk_command_buffer, &push_info));
             VK_CALL(vkCmdDispatch(list->cmd.vk_command_buffer, num_wgs_x % WG_DIVIDER, 1, 1));
+        }
     }
 
     VKD3D_BREADCRUMB_AUX32(0);
