@@ -163,7 +163,7 @@ void main()
 					(!has_dem || (max_grid > 0ul && max_u >= max_grid)))
 			{
 				uint64_t fit = has_dem ? min(rem_rec, max_u / max_grid) : rem_rec;
-				uint k = uint(min(fit, 0xfffffffful));
+				uint k = uint(v1_limit_indirect_groups(fit));
 				if (k == 0u)
 					break;
 				if (has_dem)
@@ -240,8 +240,8 @@ void main()
 		else if (rm.launch_type == V1_LAUNCH_COALESCING)
 		{
 			uint cf = max(rm.coalesce_factor, 1u);
-			uint64_t rem_g = (rem_rec + uint64_t(cf) - 1ul) / uint64_t(cf);
-			uint64_t g = min(min(rem_g, max_u), uint64_t(0xffffffffu / cf));
+			uint64_t rem_g = v1_div_round_up_u64(rem_rec, uint64_t(cf));
+			uint64_t g = min(v1_limit_indirect_groups(min(rem_g, max_u)), uint64_t(0xffffffffu / cf));
 			if (g == 0ul)
 				break;
 			uint k = uint(min(rem_rec, g * uint64_t(cf)));
@@ -262,7 +262,7 @@ void main()
 		else
 		{
 			uint cf = max(rm.coalesce_factor, 1u);
-			uint k = uint(min(rem_rec, min(max_u, 0xfffffffful)));
+			uint k = uint(v1_limit_indirect_records(min(rem_rec, min(max_u, 0xfffffffful)), uint64_t(cf)));
 			if (k == 0u)
 				break;
 			if (has_dem)

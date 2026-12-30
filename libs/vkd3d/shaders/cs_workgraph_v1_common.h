@@ -5,11 +5,13 @@
 #define CS_WORKGRAPH_V1_COMMON_H_
 
 #include "cs_workgraph_data_structures.h"
+#define VKD3D_WG_V1_GLSL
+#include "cs_workgraph_v1_dispatch_limit.h"
+#undef VKD3D_WG_V1_GLSL
 
 const uint V1_LAUNCH_BROADCASTING = 1u;
 const uint V1_LAUNCH_COALESCING   = 2u;
 const uint V1_LAUNCH_THREAD       = 3u;
-const uint V1_WG_DIVIDER          = 32768u;
 const uint V1_MAX_AMP             = 1024u;
 const uint V1_AMP_EXTRA_SHIFT     = 2u;
 
@@ -410,8 +412,8 @@ IndirectCommands v1_make_indirect(uint wg_count, uint linear_base, uint end_elem
 
 	if (require_divider)
 	{
-		uint py = wg_count / V1_WG_DIVIDER;
-		uint spilled = wg_count % V1_WG_DIVIDER;
+		uint py = uint(v1_indirect_primary_y(uint64_t(wg_count)));
+		uint spilled = uint(v1_indirect_secondary_x(uint64_t(wg_count)));
 		cmd.primary_execute = py != 0u ? uvec3(V1_WG_DIVIDER, py, amp) : uvec3(0u);
 		cmd.secondary_execute = spilled != 0u ? uvec3(spilled, 1u, amp) : uvec3(0u);
 		cmd.primary_linear_offset = linear_base;

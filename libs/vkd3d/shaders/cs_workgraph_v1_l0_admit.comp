@@ -371,6 +371,7 @@ void main()
 
 	// Fast path: admit all readers of active_entry over the entire batch in one pass.
 	if (ec.active_reader == 0u && ec.batch_record_cursor == 0u && ec.group_cursor == 0ul &&
+			ec.batch_num_records <= V1_MAX_INDIRECT_GROUPS &&
 			v1_l0_all_readers_fit(ctx, oe, ec.batch_num_records, fp, fe, fo))
 	{
 		uint k_rec = ec.batch_num_records;
@@ -448,7 +449,7 @@ void main()
 				(!has_dem || (max_grid > 0ul && max_u >= max_grid)))
 		{
 			uint64_t fit = has_dem ? min(uint64_t(rem_rec), max_u / max_grid) : uint64_t(rem_rec);
-			uint k = uint(min(fit, 0xfffffffful));
+			uint k = uint(v1_limit_indirect_groups(fit));
 			slices.data[r_slot] = BroadcastSlice(0ul, 0u, 0u);
 			ec.slot_entry_point = e;
 			ec.slot_num_records = k;
@@ -506,7 +507,7 @@ void main()
 	{
 		uint cf = max(rm.coalesce_factor, 1u);
 		uint64_t rem_g = uint64_t(v1_div_round_up_u32(rem_rec, cf));
-		uint64_t g = min(min(rem_g, max_u), uint64_t(0xffffffffu / cf));
+		uint64_t g = min(v1_limit_indirect_groups(min(rem_g, max_u)), uint64_t(0xffffffffu / cf));
 		uint k = uint(min(uint64_t(rem_rec), g * uint64_t(cf)));
 		slices.data[r_slot] = BroadcastSlice(0ul, 0u, 0u);
 		ec.slot_entry_point = e;
@@ -520,7 +521,7 @@ void main()
 	else
 	{
 		uint cf = max(rm.coalesce_factor, 1u);
-		uint k = uint(min(uint64_t(rem_rec), min(max_u, 0xfffffffful)));
+		uint k = uint(v1_limit_indirect_records(min(uint64_t(rem_rec), min(max_u, 0xfffffffful)), uint64_t(cf)));
 		uint wg = v1_div_round_up_u32(k, cf);
 		slices.data[r_slot] = BroadcastSlice(0ul, 0u, 0u);
 		ec.slot_entry_point = e;

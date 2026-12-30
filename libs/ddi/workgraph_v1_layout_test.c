@@ -24,6 +24,7 @@
 
 #include "../vkd3d/vkd3d_private.h"
 #include "../vkd3d/vkd3d_wg_v1_layout.h"
+#include "../vkd3d/shaders/cs_workgraph_v1_dispatch_limit.h"
 #include <dxil_spirv_c.h>
 
 STATIC_ASSERT(offsetof(struct vkd3d_shader_node_input_push_signature, node_broadcast_slice_bda) ==
@@ -447,6 +448,102 @@ static void test_64bit_broadcast_slice_and_empty_carry(void)
             CHECK(drained == empty_count - 0xffffff00ull,
                     "drained %"PRIu64" != expected %"PRIu64, drained, empty_count - 0xffffff00ull);
         }
+    }
+}
+
+static void test_indirect_dispatch_batch_bound(void)
+{
+    static const uint64_t group_counts[] = {
+        0ull, 1ull, 0xfffffeull, 0xffffffull, 0x1000000ull,
+        0x7fffffffull, 0x80000000ull, 0xffffffffull,
+    };
+    static const uint32_t records_per_group[] = { 1u, 32u, 256u, UINT32_MAX };
+    const uint64_t total = 0x100000000ull;
+    size_t i, j;
+
+    CHECK(V1_WG_DIVIDER == 32768u, "indirect split divider changed");
+    CHECK(v1_div_round_up_u64(0ull, 2ull) == 0ull,
+            "u64 ceil-div failed for zero records");
+    CHECK(v1_div_round_up_u64(UINT64_MAX - 1ull, 2ull) == 0x7fffffffffffffffull,
+            "u64 ceil-div failed immediately below the overflow boundary");
+    CHECK(v1_div_round_up_u64(UINT64_MAX, 2ull) == 0x8000000000000000ull,
+            "u64 ceil-div wrapped at UINT64_MAX/cf=2");
+    CHECK(v1_limit_indirect_groups(v1_div_round_up_u64(UINT64_MAX, 2ull)) == 0xffffffull,
+            "coalescing failed to admit a bounded batch at UINT64_MAX/cf=2");
+    for (i = 0; i < ARRAY_SIZE(group_counts); i++)
+    {
+        uint64_t bounded = v1_limit_indirect_groups(group_counts[i]);
+        uint64_t y = v1_indirect_primary_y(bounded);
+        uint64_t secondary_x = v1_indirect_secondary_x(bounded);
+
+        CHECK(bounded <= VKD3D_WORKGRAPH_MAX_WGX_NO_PRIMARY_EXECUTION_THRESHOLD,
+                "unsplit indirect X=%"PRIu64" exceeds portable threshold", bounded);
+        CHECK(y <= 65535ull && secondary_x < V1_WG_DIVIDER,
+                "split indirect groups=%"PRIu64" produce Y=%"PRIu64", secondary X=%"PRIu64,
+                bounded, y, secondary_x);
+        CHECK(y * V1_WG_DIVIDER + secondary_x == bounded,
+                "split indirect commands do not conserve groups=%"PRIu64, bounded);
+        CHECK(bounded == (group_counts[i] < 0xffffffull ? group_counts[i] : 0xffffffull),
+                "unexpected admitted group count for requested=%"PRIu64": got %"PRIu64,
+                group_counts[i], bounded);
+    }
+
+    /* Each launch type limits its group count before advancing the record cursor.
+     * Exercise both the L0-sized UINT32 batch and a 64-bit inner empty pool. */
+    for (j = 0; j < ARRAY_SIZE(records_per_group); j++)
+    {
+        uint64_t cursor = 0ull;
+        uint64_t rounds = 0ull;
+        uint64_t cf = records_per_group[j];
+        uint64_t l0_fast_groups = (V1_MAX_INDIRECT_GROUPS + cf - 1ull) / cf;
+
+        CHECK(l0_fast_groups <= V1_MAX_INDIRECT_GROUPS,
+                "L0 fast reader cf=%"PRIu64" groups=%"PRIu64" exceed the batch cap",
+                cf, l0_fast_groups);
+
+        while (cursor < total)
+        {
+            uint64_t remaining = total - cursor;
+            uint64_t admitted = v1_limit_indirect_records(remaining, cf);
+            uint64_t groups;
+
+            if (admitted > UINT32_MAX)
+                admitted = UINT32_MAX;
+            groups = admitted / cf + !!(admitted % cf);
+            CHECK(admitted != 0ull && groups <= V1_MAX_INDIRECT_GROUPS,
+                    "cf=%"PRIu64" admitted=%"PRIu64" groups=%"PRIu64,
+                    cf, admitted, groups);
+            CHECK(groups == v1_limit_indirect_groups(groups),
+                    "cf=%"PRIu64" group count not bounded", cf);
+            cursor += admitted;
+            rounds++;
+            if (rounds > 4096ull)
+            {
+                CHECK(false, "cf=%"PRIu64" did not make bounded progress", cf);
+                break;
+            }
+        }
+        CHECK(cursor == total && rounds > 1ull,
+                "cf=%"PRIu64" lost records: cursor=%"PRIu64" rounds=%"PRIu64,
+                cf, cursor, rounds);
+    }
+
+    /* Fixed broadcasting can resume with a 64-bit record cursor past 2^31. */
+    {
+        uint64_t cursor = 0x80000000ull - 3ull;
+        uint64_t end = total + 7ull;
+        uint64_t rounds = 0ull;
+
+        while (cursor < end)
+        {
+            uint64_t admitted = v1_limit_indirect_groups(end - cursor);
+            CHECK(admitted > 0ull && admitted <= 0xffffffull,
+                    "fixed broadcast admitted %"PRIu64" records", admitted);
+            cursor += admitted;
+            if (++rounds > 4096ull)
+                break;
+        }
+        CHECK(cursor == end, "fixed broadcast record cursor lost work at %"PRIu64, cursor);
     }
 }
 
@@ -1506,6 +1603,7 @@ int main(void)
     test_8byte_start_address_and_scaling();
     test_overflow_rejection();
     test_64bit_broadcast_slice_and_empty_carry();
+    test_indirect_dispatch_batch_bound();
     test_tier10_capability_gate();
     test_no_progress_safety_guard();
     test_worst_case_quantitative_model();
