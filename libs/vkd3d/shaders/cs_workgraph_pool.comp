@@ -67,10 +67,17 @@ layout(buffer_reference, buffer_reference_align = 4, std430) writeonly buffer Ta
 	uint data[];
 };
 
-// struct d3d12_wg_payload_expander_meta: the payload stride is the low 16 bits of the second word.
-layout(buffer_reference, buffer_reference_align = 8, std430) readonly buffer NodeTypeMeta
+// struct d3d12_wg_payload_expander_meta: 3 words per slot; payload stride is the low 16 bits of word 1.
+struct NodeMeta
 {
-	uvec2 data[];
+	uint packed_control;
+	uint payload_stride_and_flags;
+	uint grid_offset_or_count;
+};
+
+layout(buffer_reference, buffer_reference_align = 4, std430) readonly buffer NodeTypeMeta
+{
+	NodeMeta data[];
 };
 
 layout(buffer_reference, buffer_reference_align = 4, std430) readonly buffer NodeShareMapping
@@ -170,7 +177,7 @@ PoolState pool_state(LevelArgs args, uint level)
 
 uint payload_stride(LevelArgs args, uint node_index)
 {
-	return args.meta.data[node_index].y & 0xffffu;
+	return args.meta.data[node_index].payload_stride_and_flags & 0xffffu;
 }
 
 uint64_t free_capacity(uint cap, uint64_t used)

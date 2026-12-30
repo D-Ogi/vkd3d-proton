@@ -47,10 +47,11 @@ layout(buffer_reference, buffer_reference_align = 4, std430) buffer Payload16
 struct NodeMeta
 {
 	uint packed_control;
-	uint payload_stride_grid_offset_or_count;
+	uint payload_stride_and_flags;
+	uint grid_offset_or_count;
 };
 
-layout(buffer_reference, buffer_reference_align = 8, std430) restrict readonly buffer NodeTypeMeta
+layout(buffer_reference, buffer_reference_align = 4, std430) restrict readonly buffer NodeTypeMeta
 {
 	NodeMeta data[];
 };
@@ -71,8 +72,9 @@ void process_node_index(uint node_index, uint payload_offset, uint count)
 	bool group_components_u32 = bitfieldExtract(node_meta.packed_control, 8, 8) != 0;
 	bool rw_group_tracking = bitfieldExtract(node_meta.packed_control, 16, 8) != 0;
 	bool group_compact_broadcast = bitfieldExtract(node_meta.packed_control, 24, 8) != 0;
-	int grid_offset_or_count = bitfieldExtract(int(node_meta.payload_stride_grid_offset_or_count), 16, 16);
-	uint payload_stride = bitfieldExtract(node_meta.payload_stride_grid_offset_or_count, 0, 16);
+	uint payload_stride = bitfieldExtract(node_meta.payload_stride_and_flags, 0, 16);
+	bool grid_is_upper_bound = bitfieldExtract(node_meta.payload_stride_and_flags, 16, 16) != 0u;
+	uint grid_offset_or_count = node_meta.grid_offset_or_count;
 
 	bool should_compact_broadcast = group_compact_broadcast;
 	if (should_compact_broadcast)
@@ -135,7 +137,7 @@ void process_node_index(uint node_index, uint payload_offset, uint count)
 					// We only take this path for broadcast nodes with MaxGrid size.
 					grid_count = 1u;
 
-					if (grid_offset_or_count >= 0)
+					if (grid_is_upper_bound)
 					{
 						// For [NodeMaxDispatchGrid].
 						if (group_components_u32)
@@ -154,7 +156,7 @@ void process_node_index(uint node_index, uint payload_offset, uint count)
 					else
 					{
 						// For [NodeDispatchGrid]. Ignore any grids.
-						grid_count = -grid_offset_or_count;
+						grid_count = grid_offset_or_count;
 					}
 
 					if (rw_group_tracking)
@@ -193,33 +195,35 @@ void process_node_index(uint node_index, uint payload_offset, uint count)
 				uint unrolled_offset = wave_payload_offset + payload_stride * packed_index;
 				registers.unrolled_offsets.data[output_offset + packed_index] = unrolled_offset;
 
-				if (group_components > 0)
+				if (rw_group_tracking)
 				{
 					uint grid_count = 1u;
-					if (grid_offset_or_count >= 0)
+					if (grid_is_upper_bound)
 					{
 						// For [NodeMaxDispatchGrid].
-						if (group_components_u32)
+						if (group_components > 0)
 						{
-							uint u32_grid_offset = (unrolled_offset + grid_offset_or_count) >> 2u;
-							for (int i = 0; i < group_components; i++)
-								grid_count *= registers.payload.data[u32_grid_offset + i];
-						}
-						else
-						{
-							uint u16_grid_offset = (unrolled_offset + grid_offset_or_count) >> 1u;
-							for (int i = 0; i < group_components; i++)
-								grid_count *= uint(Payload16(registers.payload).data[u16_grid_offset + i]);
+							if (group_components_u32)
+							{
+								uint u32_grid_offset = (unrolled_offset + grid_offset_or_count) >> 2u;
+								for (int i = 0; i < group_components; i++)
+									grid_count *= registers.payload.data[u32_grid_offset + i];
+							}
+							else
+							{
+								uint u16_grid_offset = (unrolled_offset + grid_offset_or_count) >> 1u;
+								for (int i = 0; i < group_components; i++)
+									grid_count *= uint(Payload16(registers.payload).data[u16_grid_offset + i]);
+							}
 						}
 					}
 					else
 					{
 						// For [NodeDispatchGrid]. Ignore any grids.
-						grid_count = -grid_offset_or_count;
+						grid_count = grid_offset_or_count;
 					}
 
-					if (rw_group_tracking)
-						registers.payload.data[(unrolled_offset + payload_stride - 4u) >> 2u] = grid_count;
+					registers.payload.data[(unrolled_offset + payload_stride - 4u) >> 2u] = grid_count;
 				}
 			}
 

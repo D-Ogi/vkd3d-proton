@@ -487,6 +487,7 @@ decl_test(test_workgraph_node_order);
 decl_test(test_workgraph_ddi_order);
 decl_test(test_workgraph_output_validity);
 decl_test(test_workgraph_broadcast_grid_override);
+decl_test(test_workgraph_cross_group_sharing_counter);
 decl_test(test_workgraph_array_self_recursion);
 decl_test(test_workgraph_empty_cpu_input);
 decl_test(test_workgraph_cpu_input_extent);

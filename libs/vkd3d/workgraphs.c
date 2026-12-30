@@ -467,8 +467,14 @@ struct d3d12_wg_payload_expander_meta
     uint8_t rw_group_tracking;
     uint8_t group_compact_broadcast;
     uint16_t payload_stride;
-    int16_t grid_offset_or_count;
+    uint16_t grid_is_upper_bound;
+    uint32_t grid_offset_or_count;
 };
+
+STATIC_ASSERT(sizeof(struct d3d12_wg_payload_expander_meta) == 12);
+STATIC_ASSERT(offsetof(struct d3d12_wg_payload_expander_meta, payload_stride) == 4);
+STATIC_ASSERT(offsetof(struct d3d12_wg_payload_expander_meta, grid_is_upper_bound) == 6);
+STATIC_ASSERT(offsetof(struct d3d12_wg_payload_expander_meta, grid_offset_or_count) == 8);
 
 /* Many similarities to ray-tracing state objects, but the implementations are vastly different
  * to the point that there will just be more of a headache to try merging the two implementations into one.
@@ -4174,17 +4180,18 @@ static HRESULT d3d12_wg_state_object_compile_program(
 
         meta = &program->payload_expander_meta[i];
         meta->payload_stride = node_input->payload_stride;
+        meta->grid_is_upper_bound = broadcast->is_upper_bound ? 1 : 0;
 
         if (broadcast->is_upper_bound)
         {
-            meta->grid_offset_or_count = (int)node_input->dispatch_grid_offset;
+            meta->grid_offset_or_count = node_input->dispatch_grid_offset;
         }
         else
         {
             uint32_t total_wgs = broadcast->grid[0] *
                     broadcast->grid[1] *
                     broadcast->grid[2];
-            meta->grid_offset_or_count = -(int)total_wgs;
+            meta->grid_offset_or_count = total_wgs;
         }
 
         if (node_input->node_track_rw_input_sharing ||

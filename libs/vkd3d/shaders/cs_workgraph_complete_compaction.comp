@@ -14,10 +14,11 @@ layout(buffer_reference, buffer_reference_align = 16, std430) buffer IndirectCom
 struct NodeMeta
 {
 	uint packed_control;
-	uint payload_stride_grid_offset_or_count;
+	uint payload_stride_and_flags;
+	uint grid_offset_or_count;
 };
 
-layout(buffer_reference, buffer_reference_align = 8, std430) restrict readonly buffer NodeTypeMeta
+layout(buffer_reference, buffer_reference_align = 4, std430) restrict readonly buffer NodeTypeMeta
 {
 	NodeMeta data[];
 };

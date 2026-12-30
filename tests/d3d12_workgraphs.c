@@ -8324,3 +8324,79 @@ done:
         ID3D12StateObject_Release(pso);
     destroy_workgraph_test_context(&context);
 }
+
+void test_workgraph_cross_group_sharing_counter(void)
+{
+    static const struct
+    {
+        const char *label;
+        const WCHAR *producer;
+        uint32_t expected_launches;
+    } variants[] =
+    {
+        { "fixed",    u"ProducerFixed",    4u },
+        { "field",    u"ProducerField",    4u },
+        { "big",      u"ProducerBig",      65536u },
+        { "bigfield", u"ProducerBigField", 65536u },
+    };
+    struct test_context_workgraph context;
+    unsigned int i;
+
+#include "shaders/workgraph/headers/cross_group_sharing_counter.h"
+
+    if (!init_workgraph_test_context(&context))
+        return;
+
+    for (i = 0; i < ARRAY_SIZE(variants); i++)
+    {
+        D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS wg_reqs;
+        D3D12_DISPATCH_GRAPH_DESC dispatch_desc;
+        D3D12_PROGRAM_IDENTIFIER ident;
+        D3D12_NODE_ID entry_id;
+        ID3D12StateObject *pso = NULL;
+        ID3D12Resource *backing = NULL;
+        ID3D12Resource *output = NULL;
+        uint32_t values[4] = { 0, 0, 0, 0 };
+        UINT entry_index = 0;
+        HRESULT hr;
+
+        vkd3d_test_set_context("%s", variants[i].label);
+        entry_id.Name = variants[i].producer;
+        entry_id.ArrayIndex = 0;
+
+        hr = try_create_workgraph_pso(&context, cross_group_sharing_counter_dxil, variants[i].producer, &pso);
+        ok(hr == S_OK && pso, "Failed to create state object, hr %#x.\n", (int)hr);
+        if (FAILED(hr) || !pso)
+            continue;
+
+        if (!workgraph_get_program(pso, &ident, &wg_reqs, &entry_index, &entry_id, 1))
+        {
+            ID3D12StateObject_Release(pso);
+            continue;
+        }
+
+        backing = workgraph_create_backing_memory(&context, &wg_reqs);
+        output = workgraph_create_zeroed_output(&context, sizeof(values));
+
+        memset(&dispatch_desc, 0, sizeof(dispatch_desc));
+        dispatch_desc.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch_desc.NodeCPUInput.EntrypointIndex = entry_index;
+        dispatch_desc.NodeCPUInput.NumRecords = 1;
+
+        workgraph_record_dispatch(&context, context.context.list, &ident, backing, wg_reqs.MinSizeInBytes,
+                output, &dispatch_desc);
+        workgraph_read_output(&context, output, values, ARRAY_SIZE(values));
+
+        ok(values[0] == 1u && values[1] == variants[i].expected_launches,
+                "%s: got finished=%u launches=%u, expected finished=1 launches=%u.\n",
+                variants[i].label, values[0], values[1], variants[i].expected_launches);
+
+        ID3D12Resource_Release(output);
+        if (backing)
+            ID3D12Resource_Release(backing);
+        ID3D12StateObject_Release(pso);
+    }
+
+    vkd3d_test_set_context(NULL);
+    destroy_workgraph_test_context(&context);
+}
