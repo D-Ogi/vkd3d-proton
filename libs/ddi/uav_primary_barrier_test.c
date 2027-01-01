@@ -716,6 +716,7 @@ static void init_mock_compute_pso(struct d3d12_pipeline_state *pso, VkPipeline v
 static void record_dispatch(struct d3d12_command_list *list, struct d3d12_pipeline_state *pso)
 {
     list->state = pso;
+    list->active_pipeline_type = pso->pipeline_type;
     list->current_pipeline = VK_NULL_HANDLE;
     list->command_buffer_pipeline = VK_NULL_HANDLE;
     ID3D12GraphicsCommandList10_Dispatch(&list->ID3D12GraphicsCommandList_iface, 1, 1, 1);
